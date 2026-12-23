@@ -265,6 +265,7 @@ pub fn tick(
     enabled: bool,
     icon: Icon,
     name: &str,
+    note: &str,
 ) -> Response {
     let sense = if enabled {
         Sense::click()
@@ -320,7 +321,59 @@ pub fn tick(
         FontId::proportional(14.5),
         if *on { p.text } else { p.dim },
     );
+    ui.painter().text(
+        r.right_center() - vec2(10.0, 0.0),
+        Align2::RIGHT_CENTER,
+        note,
+        FontId::proportional(12.0),
+        p.dim,
+    );
     resp
+}
+
+/// Shows or hides what is in a folder. Only takes up space if there is nothing
+/// to show.
+pub fn arrow(ui: &mut Ui, shown: bool, open: bool, name: &str) -> bool {
+    let (r, resp) = ui.allocate_exact_size(
+        vec2(24.0, 36.0),
+        if shown {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if !shown {
+        return false;
+    }
+    resp.widget_info(|| {
+        WidgetInfo::labeled(
+            Role::Button,
+            true,
+            format!(
+                "{} the folders in {name}",
+                if open { "Hide" } else { "Show" }
+            ),
+        )
+    });
+    let p = pal(ui);
+    let (c, ink) = (
+        r.center(),
+        if resp.hovered() || resp.has_focus() {
+            p.accent
+        } else {
+            p.dim
+        },
+    );
+    let pts = if open {
+        [vec2(-5.0, -2.5), vec2(0.0, 2.5), vec2(5.0, -2.5)]
+    } else {
+        [vec2(-2.5, -5.0), vec2(2.5, 0.0), vec2(-2.5, 5.0)]
+    };
+    ui.painter().add(Shape::line(
+        pts.iter().map(|v| c + *v).collect(),
+        Stroke::new(1.8, ink),
+    ));
+    resp.clicked()
 }
 
 /// One choice out of a few, side by side.

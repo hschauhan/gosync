@@ -82,6 +82,13 @@ pub fn drive() -> Fake {
     fake
 }
 
+#[cfg(test)]
+pub fn quick() -> Fake {
+    let d = drive();
+    d.d().delay = Duration::from_millis(1);
+    d
+}
+
 /// Does what a button says.
 pub fn play(op: DemoOp, fake: &Fake, folder: &Path) {
     let mut d = fake.d();

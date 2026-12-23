@@ -75,12 +75,12 @@ impl Cloud {
             _ if attention => {
                 return self.alert(size, Color32::from_rgb(0xDC, 0x26, 0x26))
             }
-            Phase::Idle => return self.rgba(size),
+            Phase::Idle | Phase::Setup => return self.rgba(size),
             Phase::Syncing => Color32::from_rgb(0x25, 0x63, 0xEB),
             Phase::Paused | Phase::Offline => {
                 Color32::from_rgb(0x6B, 0x72, 0x80)
             }
-            Phase::Stuck => {
+            Phase::Stuck | Phase::SignedOut => {
                 return self.alert(size, Color32::from_rgb(0xDC, 0x26, 0x26))
             }
         };

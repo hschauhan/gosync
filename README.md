@@ -5,20 +5,36 @@
 A Google Drive sync client, being rewritten in Rust to replace the Python version.
 Meant for FreeBSD, Linux, Windows and macOS.
 
-**Status: demo only.** The window, the tray icon and the sync engine work, but only
-with a pretend Drive and made-up files. It cannot talk to Google yet.
-So far it has only been built and tested on FreeBSD.
+> [!WARNING]
+> ## No warranty. Use at your own risk.
+> GoSync is provided "as is", without warranty of any kind. As far as the law
+> allows, the authors are not responsible for any damage from using it, including
+> lost or damaged files. Syncing is not a backup: keep a separate copy of files
+> you cannot lose. See sections 11 and 12 of the [LICENSE](LICENSE).
+
+**Status: early.** Signing in and syncing are written and tested against a
+stand-in for Google's servers. They have not been used with the real Google Drive yet.
+So far GoSync has only been built and tested on FreeBSD.
 
     cargo run --release            # the window; closing it leaves the tray icon
-    cargo run --release -- --hidden
+    cargo run --release -- --demo  # a pretend Drive with made-up files
 
 | Part | State |
 |---|---|
-| Sync engine (`crates/gosync-core`) | working, tested |
-| Google Drive connection (API v3) | next |
-| Window and tray icon (`crates/gosync-app`) | working as a demo |
-| Choosing which folders to sync | working |
+| Sync engine (`crates/gosync-core`) | working |
+| Google sign-in and Drive API v3 (`crates/gosync-google`) | written, not tried with Google |
+| Window and tray icon (`crates/gosync-app`) | working |
 | Windows and macOS | written for, never tried |
+
+## The Google key
+
+Every app needs a key from Google. To build GoSync with one, so that users only
+have to sign in:
+
+    GOSYNC_CLIENT_ID=... GOSYNC_CLIENT_SECRET=... cargo build --release
+
+Without it, GoSync guides each user through making their own.
+The sign-in is stored in the user's settings folder, in a file only they can read.
 
 The Python version (0.53) is kept in the branch `python-0.x`.
 
@@ -48,6 +64,10 @@ and edits in the middle of a sync, then checks that both sides match and that no
 text was lost. Set `GOSYNC_RUNS=30000` for a longer run.
 
 ## License
+
+Some libraries GoSync uses (winit, glutin) are under the Apache License 2.0, which
+fits GPL version 3 but not version 2. So the source code is "version 2 or later",
+and built programs that are passed on are under version 3 or later.
 
 The Noto Sans fonts in `assets/fonts` are under the SIL Open Font License, see `OFL.txt` there.
 

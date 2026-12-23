@@ -30,6 +30,8 @@ pub struct Options {
     pub deletes: Deletes,
     /// IDs of Drive folders that are not synced. Copies already here stay.
     pub excluded: HashSet<String>,
+    /// Downloads stop when the disk would have less than this many bytes left.
+    pub keep_free: u64,
 }
 
 /// What to do with deletions.
@@ -40,6 +42,15 @@ pub enum Deletes {
     Allow,
     /// Bring back whatever is missing on one side.
     Restore,
+}
+
+/// A Drive folder and what lies directly in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderInfo {
+    pub id: String,
+    pub path: String,
+    pub files: usize,
+    pub bytes: u64,
 }
 
 /// Passed to `Engine::progress` before every step.
@@ -59,6 +70,7 @@ impl Default for Options {
             delete_limit: 10,
             deletes: Deletes::Ask,
             excluded: HashSet::new(),
+            keep_free: 500_000_000,
         }
     }
 }
@@ -198,6 +210,11 @@ impl<R: Remote> Engine<R> {
         })
     }
 
+    /// Before the first pass only: where the files go.
+    pub fn set_folder(&mut self, folder: &Path) {
+        self.root = folder.to_path_buf();
+    }
+
     /// One complete pass. Stops early only when offline or when it is unsafe to
     /// go on.
     pub fn sync(&mut self) -> Result<Report> {
@@ -300,10 +317,15 @@ impl<R: Remote> Engine<R> {
                             ));
                         }
                     }
+                    Err(SyncError::Remote(RemoteError::Stopped)) => {
+                        return Err(SyncError::Stopped)
+                    }
                     Err(
                         e @ (SyncError::Interrupted
                         | SyncError::Record(_)
-                        | SyncError::Remote(RemoteError::Offline)),
+                        | SyncError::Remote(
+                            RemoteError::Offline | RemoteError::SignedOut,
+                        )),
                     ) => return Err(e),
                     Err(e) => {
                         skip.insert(format!("{a:?}"));
@@ -364,8 +386,9 @@ impl<R: Remote> Engine<R> {
         Ok(())
     }
 
-    /// All Drive folders, as (ID, path), whether synced or not.
-    pub fn folders(&mut self) -> Result<Vec<(String, String)>> {
+    /// All Drive folders, whether synced or not. The first one, with an empty
+    /// path, stands for the files that are in no folder.
+    pub fn folders(&mut self) -> Result<Vec<FolderInfo>> {
         self.fetch()?;
         let mirror = self.store.remote()?;
         let view = RemoteView::build(
@@ -375,12 +398,31 @@ impl<R: Remote> Engine<R> {
             self.options.names,
             &HashSet::new(),
         );
-        Ok(view
-            .by_path
-            .into_iter()
-            .filter(|(_, id)| mirror[id].kind == crate::remote::Kind::Folder)
-            .map(|(path, id)| (id, path))
-            .collect())
+        let mut out = vec![FolderInfo {
+            id: self.root_id.clone(),
+            ..Default::default()
+        }];
+        let mut at: HashMap<&str, usize> = HashMap::from([("", 0)]);
+        for (path, id) in &view.by_path {
+            let f = &mirror[id];
+            if f.kind == crate::remote::Kind::Folder {
+                at.insert(path, out.len());
+                out.push(FolderInfo {
+                    id: id.clone(),
+                    path: path.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+        for (path, id) in &view.by_path {
+            if let (crate::remote::Kind::File, Some(i)) =
+                (mirror[id].kind, at.get(parent(path)))
+            {
+                out[*i].files += 1;
+                out[*i].bytes += mirror[id].size;
+            }
+        }
+        Ok(out)
     }
 
     /// Brings the record of Drive up to date. Normally that is a short list of
@@ -713,6 +755,14 @@ impl<R: Remote> Engine<R> {
     /// Downloads beside the real file and swaps it in only once it is complete.
     fn download(&mut self, id: &str, path: &str, now: &Now) -> Result<Outcome> {
         let known = &now.mirror[id];
+        if fs4::available_space(&self.root)?
+            < known.size.saturating_add(self.options.keep_free)
+        {
+            return Err(RemoteError::Other(
+                "not enough free space on this disk".into(),
+            )
+            .into());
+        }
         let tmp = self.root.join(OWN_DIR).join("tmp").join("download");
         self.step()?;
         {

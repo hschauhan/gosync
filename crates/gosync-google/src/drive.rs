@@ -1,0 +1,782 @@
+//! `Remote` for Google Drive.
+
+use crate::auth::{ask_token, Account, TokenError};
+use crate::text::{encode, format_time, parse_time, query};
+use crate::Endpoints;
+use gosync_core::remote::{
+    Changes, Kind, Remote, RemoteError, RemoteFile, Result,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use ureq::http::{self, Method};
+
+/// Drive's type for folders.
+const FOLDER: &str = "application/vnd.google-apps.folder";
+/// What we want to know about each file. Google sends nothing else.
+const FIELDS: &str =
+    "id,name,parents,mimeType,md5Checksum,size,modifiedTime,trashed";
+/// Google wants multiples of 256 KiB.
+const CHUNK: u64 = 8 * 1024 * 1024;
+/// After so many failures in a row a request is given up.
+const TRIES: u32 = 6;
+
+/// A file as Google describes it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Item {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    parents: Vec<String>,
+    #[serde(default)]
+    mime_type: String,
+    md5_checksum: Option<String>,
+    size: Option<String>,
+    modified_time: Option<String>,
+    #[serde(default)]
+    trashed: bool,
+}
+
+impl From<Item> for RemoteFile {
+    fn from(i: Item) -> RemoteFile {
+        let kind = match i.mime_type.as_str() {
+            FOLDER => Kind::Folder,
+            m if m.starts_with("application/vnd.google-apps.") => Kind::Other,
+            _ => Kind::File,
+        };
+        RemoteFile {
+            id: i.id,
+            name: i.name,
+            parent: i.parents.into_iter().next(),
+            kind,
+            md5: i.md5_checksum,
+            size: i.size.and_then(|s| s.parse().ok()).unwrap_or(0),
+            modified_ms: i
+                .modified_time
+                .as_deref()
+                .and_then(parse_time)
+                .unwrap_or(0),
+            trashed: i.trashed,
+        }
+    }
+}
+
+/// Who is signed in, and how full the Drive is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct About {
+    pub name: String,
+    pub email: String,
+    pub used: u64,
+    /// None if the account has no limit.
+    pub limit: Option<u64>,
+}
+
+/// What came back from a request.
+struct Answer {
+    status: u16,
+    body: Vec<u8>,
+    /// Where to send the pieces of an upload.
+    location: Option<String>,
+}
+
+/// A connection to Google Drive.
+pub struct Google {
+    account: Account,
+    ep: Endpoints,
+    agent: ureq::Agent,
+    /// The current token and when it ends. It lasts about an hour.
+    access: Option<(String, Instant)>,
+    /// Set by the app to break off a transfer.
+    pub stop: Arc<AtomicBool>,
+    /// First wait after a refusal; it doubles each time.
+    pub patience: Duration,
+}
+
+/// For answers that are not what Google promises.
+fn odd(_: impl std::fmt::Debug) -> RemoteError {
+    RemoteError::Other(
+        "Google sent an answer that GoSync does not understand".into(),
+    )
+}
+
+/// Trouble with a file on this computer.
+fn local(e: std::io::Error) -> RemoteError {
+    RemoteError::Other(e.to_string())
+}
+
+/// Google's own word for what went wrong, and its explanation.
+fn reason(body: &[u8]) -> (String, String) {
+    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    (
+        s(&v["error"]["errors"][0]["reason"]),
+        s(&v["error"]["message"]),
+    )
+}
+
+/// Whether the same request can work in a moment.
+fn worth_retrying(status: u16, body: &[u8]) -> bool {
+    status == 429
+        || status >= 500
+        || status == 403
+            && matches!(
+                reason(body).0.as_str(),
+                "rateLimitExceeded" | "userRateLimitExceeded"
+            )
+}
+
+/// Turns a refusal into words for the user.
+fn problem(status: u16, body: &[u8]) -> RemoteError {
+    let (why, message) = reason(body);
+    match (status, why.as_str()) {
+        (404, _) => RemoteError::NotFound,
+        (409, _) => RemoteError::AlreadyExists,
+        (401, _) => RemoteError::SignedOut,
+        (403, "storageQuotaExceeded") => {
+            RemoteError::Other("your Google Drive is full".into())
+        }
+        (403, "accessNotConfigured") => RemoteError::Other(
+            "the Google Drive API is not switched on for this app key".into(),
+        ),
+        (403, "insufficientFilePermissions") => {
+            RemoteError::Other("you may not change this file on Drive".into())
+        }
+        (403, "cannotDownloadAbusiveFile") => RemoteError::Other(
+            "Google marked this file as harmful and does not hand it out"
+                .into(),
+        ),
+        _ if message.is_empty() => {
+            RemoteError::Other(format!("Google answered with error {status}"))
+        }
+        _ => RemoteError::Other(format!("Google says: {message}")),
+    }
+}
+
+impl Google {
+    /// Does not connect yet. The first request does.
+    pub fn new(account: Account, ep: Endpoints) -> Google {
+        Google {
+            account,
+            ep,
+            agent: crate::agent(),
+            access: None,
+            stop: Default::default(),
+            patience: Duration::from_secs(1),
+        }
+    }
+
+    /// An error if the user, or the engine, wants to break this off.
+    fn check_stop(&self) -> Result<()> {
+        if self.stop.load(Relaxed) {
+            Err(RemoteError::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Waits before try number `n`, longer each time and not in step with
+    /// others.
+    fn wait(&self, n: u32) -> Result<()> {
+        // A random part keeps several transfers from all trying again at once.
+        let mut r = [0u8; 1];
+        let _ = getrandom::fill(&mut r);
+        let full = self.patience * 2u32.pow(n.min(5));
+        let until = Instant::now() + full.mul_f32(0.75 + r[0] as f32 / 512.0);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            self.check_stop()?;
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+        Ok(())
+    }
+
+    /// The access token, renewed if it has run out.
+    fn token(&mut self) -> Result<String> {
+        if let Some((t, until)) = &self.access {
+            if Instant::now() < *until {
+                return Ok(t.clone());
+            }
+        }
+        let k = &self.account.key;
+        let mut form = vec![
+            ("client_id", k.id.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &self.account.refresh_token),
+        ];
+        if let Some(s) = &k.secret {
+            form.push(("client_secret", s))
+        }
+        let t =
+            ask_token(&self.agent, &self.ep, &form).map_err(|e| match e {
+                TokenError::Offline => RemoteError::Offline,
+                TokenError::SignedOut => RemoteError::SignedOut,
+                TokenError::Other(s) => RemoteError::Other(s),
+            })?;
+        // A minute early, so that it does not run out on the way.
+        let life = Duration::from_secs(t.expires_in.saturating_sub(60));
+        self.access = Some((t.access_token.clone(), Instant::now() + life));
+        Ok(t.access_token)
+    }
+
+    /// One request, without retries. A lost connection is `Offline`.
+    fn once(
+        &mut self,
+        method: &Method,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<http::Response<ureq::Body>> {
+        let token = self.token()?;
+        let mut r = http::Request::builder()
+            .method(method.clone())
+            .uri(url)
+            .header("Authorization", format!("Bearer {token}"));
+        for (k, v) in headers {
+            r = r.header(*k, v)
+        }
+        let bodyless = matches!(*method, Method::GET);
+        let sent = if bodyless {
+            self.agent.run(r.body(()).map_err(odd)?)
+        } else {
+            self.agent.run(r.body(body).map_err(odd)?)
+        };
+        sent.map_err(|_| RemoteError::Offline)
+    }
+
+    /// A request that is safe to repeat, with retries.
+    fn ask(
+        &mut self,
+        method: Method,
+        url: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<Answer> {
+        let mut renewed = false;
+        for n in 0.. {
+            self.check_stop()?;
+            let got =
+                self.once(&method, url, headers, body).and_then(|mut r| {
+                    let text = |h: &str| {
+                        r.headers()
+                            .get(h)
+                            .and_then(|v| v.to_str().ok())
+                            .map(String::from)
+                    };
+                    let (status, location) =
+                        (r.status().as_u16(), text("location"));
+                    let body = r
+                        .body_mut()
+                        .with_config()
+                        .limit(64 << 20)
+                        .read_to_vec()
+                        .map_err(|_| RemoteError::Offline)?;
+                    Ok(Answer {
+                        status,
+                        body,
+                        location,
+                    })
+                });
+            match got {
+                Ok(a) if a.status == 401 && !renewed => {
+                    self.access = None;
+                    renewed = true;
+                }
+                Ok(a) if !worth_retrying(a.status, &a.body) => return Ok(a),
+                Err(e) if e != RemoteError::Offline => return Err(e),
+                Ok(_) | Err(_) if n + 1 >= TRIES => {
+                    return Err(RemoteError::Offline)
+                }
+                _ => self.wait(n)?,
+            }
+        }
+        unreachable!()
+    }
+
+    /// A request with JSON in both directions.
+    fn json<T: for<'d> Deserialize<'d>>(
+        &mut self,
+        method: Method,
+        url: &str,
+        body: Option<Value>,
+    ) -> Result<T> {
+        let (headers, body) = match body {
+            Some(v) => (
+                vec![(
+                    "Content-Type",
+                    "application/json; charset=UTF-8".to_string(),
+                )],
+                v.to_string(),
+            ),
+            None => (vec![], String::new()),
+        };
+        let a = self.ask(method, url, &headers, body.as_bytes())?;
+        if a.status / 100 != 2 {
+            return Err(problem(a.status, &a.body));
+        }
+        serde_json::from_slice(&a.body).map_err(odd)
+    }
+
+    /// A request that is answered with one file.
+    fn file(
+        &mut self,
+        method: Method,
+        url: &str,
+        body: Option<Value>,
+    ) -> Result<RemoteFile> {
+        self.json::<Item>(method, url, body).map(Into::into)
+    }
+
+    /// All files that match a search, page by page. With a size of 1 only the
+    /// first page, to find out whether there is any.
+    fn list(&mut self, what: &str, size: u32) -> Result<Vec<RemoteFile>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            next_page_token: Option<String>,
+            #[serde(default)]
+            files: Vec<Item>,
+            #[serde(default)]
+            incomplete_search: bool,
+        }
+        let (mut out, mut next) = (vec![], None::<String>);
+        loop {
+            let fields =
+                format!("nextPageToken,incompleteSearch,files({FIELDS})");
+            let size_s = size.to_string();
+            let mut q = vec![
+                ("q", what),
+                ("pageSize", &size_s),
+                ("spaces", "drive"),
+                ("fields", &fields),
+            ];
+            if let Some(t) = &next {
+                q.push(("pageToken", t))
+            }
+            let url = format!("{}/files?{}", self.ep.api, query(&q));
+            let p: Page = self.json(Method::GET, &url, None)?;
+            // Missing files would look deleted.
+            if p.incomplete_search {
+                return Err(RemoteError::Other(
+                    "Google sent an incomplete list of files".into(),
+                ));
+            }
+            out.extend(p.files.into_iter().map(RemoteFile::from));
+            next = p.next_page_token;
+            if next.is_none() || size == 1 {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Asks whose Drive this is and how full it is.
+    pub fn about(&mut self) -> Result<About> {
+        let url = format!(
+            "{}/about?{}",
+            self.ep.api,
+            query(&[(
+                "fields",
+                "user(displayName,emailAddress),storageQuota(limit,usage)"
+            )])
+        );
+        let v: Value = self.json(Method::GET, &url, None)?;
+        let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+        Ok(About {
+            name: text(&v["user"]["displayName"]),
+            email: text(&v["user"]["emailAddress"]),
+            used: text(&v["storageQuota"]["usage"]).parse().unwrap_or(0),
+            limit: text(&v["storageQuota"]["limit"]).parse().ok(),
+        })
+    }
+
+    /// Sends a file in pieces, and picks up where it stopped if the connection
+    /// breaks.
+    fn upload(
+        &mut self,
+        method: Method,
+        url: &str,
+        mut meta: Value,
+        from: &Path,
+    ) -> Result<RemoteFile> {
+        let mut file = File::open(from).map_err(local)?;
+        let info = file.metadata().map_err(local)?;
+        let size = info.len();
+        let ms = info
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as i64);
+        meta["modifiedTime"] = json!(format_time(ms));
+        let headers = [
+            (
+                "Content-Type",
+                "application/json; charset=UTF-8".to_string(),
+            ),
+            ("X-Upload-Content-Length", size.to_string()),
+        ];
+        // Google opens a session for the file and tells us its address. The
+        // pieces go there one by one.
+        let mut restarts = 0;
+        'session: loop {
+            let a = self.ask(
+                method.clone(),
+                url,
+                &headers,
+                meta.to_string().as_bytes(),
+            )?;
+            if a.status != 200 {
+                return Err(problem(a.status, &a.body));
+            }
+            let session = a.location.ok_or_else(|| odd(()))?;
+            let (mut at, mut failed, mut lost) = (0u64, 0, false);
+            loop {
+                self.check_stop()?;
+                let len = (size - at).min(CHUNK);
+                let mut piece = vec![0; if lost { 0 } else { len as usize }];
+                file.seek(SeekFrom::Start(at)).map_err(local)?;
+                file.read_exact(&mut piece).map_err(|_| {
+                    RemoteError::Other(
+                        "the file changed while it was being uploaded".into(),
+                    )
+                })?;
+                // An empty piece asks how much has arrived.
+                let range = if piece.is_empty() {
+                    format!("bytes */{size}")
+                } else {
+                    format!("bytes {at}-{}/{size}", at + len - 1)
+                };
+                let got = self
+                    .once(
+                        &Method::PUT,
+                        &session,
+                        &[
+                            ("Content-Range", range),
+                            ("Content-Length", piece.len().to_string()),
+                        ],
+                        &piece,
+                    )
+                    .and_then(|mut r| {
+                        let range = r
+                            .headers()
+                            .get("range")
+                            .and_then(|v| v.to_str().ok())
+                            .map(String::from);
+                        let status = r.status().as_u16();
+                        r.body_mut()
+                            .read_to_vec()
+                            .map(|b| (status, range, b))
+                            .map_err(|_| RemoteError::Offline)
+                    });
+                match got {
+                    Ok((200 | 201, _, body)) => {
+                        return serde_json::from_slice::<Item>(&body)
+                            .map(Into::into)
+                            .map_err(odd)
+                    }
+                    // "Go on": Google says how much it has. That can be less
+                    // than we sent.
+                    Ok((308, range, _)) => {
+                        let have = range
+                            .and_then(|r| {
+                                r.rsplit('-').next()?.parse::<u64>().ok()
+                            })
+                            .map_or(0, |e| e + 1);
+                        if have > size {
+                            return Err(odd(have));
+                        }
+                        if have > at {
+                            failed = 0
+                        } else {
+                            failed += 1
+                        }
+                        (at, lost) = (have, false);
+                        if failed >= TRIES {
+                            return Err(RemoteError::Offline);
+                        }
+                    }
+                    // The session is gone. Open a new one and start over.
+                    Ok((404 | 410, ..)) if restarts < 3 => {
+                        restarts += 1;
+                        continue 'session;
+                    }
+                    // The token ran out on the way.
+                    Ok((401, ..)) if failed < 2 => {
+                        self.access = None;
+                        failed += 1;
+                    }
+                    Ok((s, _, body)) if !worth_retrying(s, &body) => {
+                        return Err(problem(s, &body))
+                    }
+                    Err(e) if e != RemoteError::Offline => return Err(e),
+                    _ => {
+                        failed += 1;
+                        if failed >= TRIES {
+                            return Err(RemoteError::Offline);
+                        }
+                        self.wait(failed)?;
+                        lost = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Remote for Google {
+    fn root_id(&mut self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Id {
+            id: String,
+        }
+        let url = format!("{}/files/root?fields=id", self.ep.api);
+        self.json::<Id>(Method::GET, &url, None).map(|i| i.id)
+    }
+
+    fn start_token(&mut self) -> Result<String> {
+        let url = format!("{}/changes/startPageToken", self.ep.api);
+        let v: Value = self.json(Method::GET, &url, None)?;
+        v["startPageToken"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| odd(()))
+    }
+
+    fn list_all(&mut self) -> Result<Vec<RemoteFile>> {
+        self.list("trashed = false", 1000)
+    }
+
+    fn changes(&mut self, token: &str) -> Result<Changes> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Change {
+            file_id: Option<String>,
+            #[serde(default)]
+            removed: bool,
+            file: Option<Item>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Page {
+            next_page_token: Option<String>,
+            new_start_page_token: Option<String>,
+            #[serde(default)]
+            changes: Vec<Change>,
+        }
+        let mut out = Changes::default();
+        let mut at = token.to_string();
+        loop {
+            let fields = format!(
+                "nextPageToken,newStartPageToken,changes(fileId,removed,\
+                    file({FIELDS}))"
+            );
+            let url = format!(
+                "{}/changes?{}",
+                self.ep.api,
+                query(&[
+                    ("pageToken", &at),
+                    ("pageSize", "1000"),
+                    ("spaces", "drive"),
+                    ("includeRemoved", "true"),
+                    ("fields", &fields),
+                ])
+            );
+            let a = self.ask(Method::GET, &url, &[], b"")?;
+            match a.status {
+                200 => {}
+                // Not documented for bad tokens. A full listing is always a
+                // safe answer.
+                400 | 404 | 410 => return Err(RemoteError::TokenExpired),
+                s => return Err(problem(s, &a.body)),
+            }
+            let p: Page = serde_json::from_slice(&a.body).map_err(odd)?;
+            for c in p.changes {
+                match (c.file, c.file_id) {
+                    (Some(f), _) if !c.removed => {
+                        // Oldest first: the last word on a file counts.
+                        out.removed.retain(|id| *id != f.id);
+                        out.updated.retain(|u: &RemoteFile| u.id != f.id);
+                        out.updated.push(f.into());
+                    }
+                    (_, Some(id)) if c.removed => {
+                        out.updated.retain(|u| u.id != id);
+                        out.removed.push(id);
+                    }
+                    _ => {}
+                }
+            }
+            match (p.next_page_token, p.new_start_page_token) {
+                (Some(n), _) => at = n,
+                (None, Some(t)) => {
+                    out.token = t;
+                    return Ok(out);
+                }
+                _ => return Err(odd(())),
+            }
+        }
+    }
+
+    fn get(&mut self, id: &str) -> Result<RemoteFile> {
+        let url =
+            format!("{}/files/{}?fields={FIELDS}", self.ep.api, encode(id));
+        self.file(Method::GET, &url, None)
+    }
+
+    fn has_children(&mut self, id: &str) -> Result<bool> {
+        self.list(&format!("'{id}' in parents and trashed = false"), 1)
+            .map(|l| !l.is_empty())
+    }
+
+    fn download(&mut self, id: &str, to: &mut File) -> Result<()> {
+        let url = format!("{}/files/{}?alt=media", self.ep.api, encode(id));
+        let (mut at, mut failed, mut renewed) = (0u64, 0, false);
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            self.check_stop()?;
+            let headers = if at > 0 {
+                vec![("Range", format!("bytes={at}-"))]
+            } else {
+                vec![]
+            };
+            let before = at;
+            match self.once(&Method::GET, &url, &headers, b"") {
+                Err(RemoteError::Offline) => {}
+                Err(e) => return Err(e),
+                Ok(mut r) => match r.status().as_u16() {
+                    s @ (200 | 206) => {
+                        // Google ignored the range and sends the file from the
+                        // start.
+                        if s == 200 {
+                            at = 0
+                        }
+                        to.set_len(at).map_err(local)?;
+                        to.seek(SeekFrom::Start(at)).map_err(local)?;
+                        let want = r
+                            .headers()
+                            .get("content-length")
+                            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                            .map(|n| at + n);
+                        let mut body = r.body_mut().as_reader();
+                        // Complete only if the promised number of bytes came
+                        // in.
+                        let whole = loop {
+                            self.check_stop()?;
+                            match body.read(&mut buf) {
+                                Ok(0) => break want.is_none_or(|w| w == at),
+                                Ok(n) => {
+                                    to.write_all(&buf[..n]).map_err(local)?;
+                                    at += n as u64;
+                                }
+                                Err(_) => break false,
+                            }
+                        };
+                        if whole {
+                            return Ok(());
+                        }
+                    }
+                    401 if !renewed => {
+                        self.access = None;
+                        renewed = true;
+                        continue;
+                    }
+                    // There is nothing after the part we have. Start over.
+                    416 => at = 0,
+                    s => {
+                        let body =
+                            r.body_mut().read_to_vec().unwrap_or_default();
+                        if !worth_retrying(s, &body) {
+                            return Err(problem(s, &body));
+                        }
+                    }
+                },
+            }
+            // As long as something arrives, the tries start counting anew.
+            failed = if at > before { 1 } else { failed + 1 };
+            if failed >= TRIES {
+                return Err(RemoteError::Offline);
+            }
+            self.wait(failed)?;
+        }
+    }
+
+    fn new_id(&mut self) -> Result<String> {
+        let url =
+            format!("{}/files/generateIds?count=1&space=drive", self.ep.api);
+        let v: Value = self.json(Method::GET, &url, None)?;
+        v["ids"][0]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| odd(()))
+    }
+
+    fn create_folder(
+        &mut self,
+        id: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<RemoteFile> {
+        let url = format!("{}/files?fields={FIELDS}", self.ep.api);
+        let folder = json!({
+            "id": id,
+            "name": name,
+            "parents": [parent],
+            "mimeType": FOLDER,
+        });
+        self.file(Method::POST, &url, Some(folder))
+    }
+
+    fn create_file(
+        &mut self,
+        id: &str,
+        parent: &str,
+        name: &str,
+        from: &Path,
+    ) -> Result<RemoteFile> {
+        let url = format!(
+            "{}/files?uploadType=resumable&fields={FIELDS}",
+            self.ep.upload
+        );
+        self.upload(
+            Method::POST,
+            &url,
+            json!({"id": id, "name": name, "parents": [parent]}),
+            from,
+        )
+    }
+
+    fn update_file(&mut self, id: &str, from: &Path) -> Result<RemoteFile> {
+        let url = format!(
+            "{}/files/{}?uploadType=resumable&fields={FIELDS}",
+            self.ep.upload,
+            encode(id)
+        );
+        self.upload(Method::PATCH, &url, json!({}), from)
+    }
+
+    fn move_to(
+        &mut self,
+        id: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<RemoteFile> {
+        let now = self.get(id)?;
+        let mut q = vec![("fields", FIELDS)];
+        // Drive wants to know the old folder too, or the file would be in both.
+        if let Some(old) = now.parent.as_deref().filter(|p| *p != parent) {
+            q.extend([("addParents", parent), ("removeParents", old)]);
+        }
+        let url = format!("{}/files/{}?{}", self.ep.api, encode(id), query(&q));
+        self.file(Method::PATCH, &url, Some(json!({"name": name})))
+    }
+
+    fn trash(&mut self, id: &str) -> Result<RemoteFile> {
+        let url =
+            format!("{}/files/{}?fields={FIELDS}", self.ep.api, encode(id));
+        self.file(Method::PATCH, &url, Some(json!({"trashed": true})))
+    }
+}

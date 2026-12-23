@@ -374,9 +374,9 @@ fn unselected_folders_are_left_alone_on_both_sides() {
         e.folders()
             .unwrap()
             .iter()
-            .map(|f| f.1.as_str())
+            .map(|f| (f.path.as_str(), f.files))
             .collect::<Vec<_>>(),
-        ["never", "papers"]
+        [("", 2), ("never", 2), ("papers", 1)]
     );
 }
 
@@ -403,4 +403,18 @@ fn progress_counts_and_can_stop() {
         (0..6).map(|i| (i, 6)).collect::<Vec<_>>()
     );
     same(&w);
+}
+
+#[test]
+fn a_full_disk_is_never_filled_up() {
+    let w = World::new();
+    w.drive.d().add("root", "a.txt", "aaa");
+    let mut e = w.engine();
+    e.options.keep_free = u64::MAX / 2;
+    let r = e.sync().unwrap();
+    assert!(
+        r.failed.len() == 1 && r.failed[0].1.contains("free space"),
+        "{r:?}"
+    );
+    assert!(!w.at("a.txt").exists());
 }

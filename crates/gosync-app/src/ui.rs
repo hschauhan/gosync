@@ -3,13 +3,17 @@
 use crate::art::Cloud;
 use crate::demo::{DemoOp, OPS};
 use crate::icons::{self, Icon};
+use crate::settings::{Env, Settings, SignedIn, THEMES};
 use crate::theme::*;
 use crate::tray::{Look, Tray, TrayEvent};
-use crate::worker::{describe, Cmd, Phase, View, Worker};
+use crate::welcome::{folder_tree, Signing};
+use crate::worker::{describe, Cmd, Phase, View, Wake, Worker};
 use eframe::egui::{self, *};
 use gosync_core::{Action, Deletes, Mode};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The pages in the sidebar.
@@ -31,7 +35,35 @@ const PAGES: &[(Page, Icon, &str)] = &[
 
 /// The window and everything it remembers between two frames.
 pub struct Gui {
-    pub worker: Worker,
+    /// None until the user has signed in or started the demo.
+    pub worker: Option<Worker>,
+    /// Where files and services are.
+    pub env: Env,
+    /// Draws the window again when a thread has news.
+    pub wake: Wake,
+    /// Who is signed in. None in the demo too.
+    pub who: Option<SignedIn>,
+    /// A sign-in that is waiting for the browser.
+    pub signing: Option<Signing>,
+    /// Shown in a card until the user presses OK.
+    pub problem: String,
+    /// On the page for the user's own Google key.
+    pub own_key: bool,
+    /// What has been typed there.
+    pub key_text: String,
+    /// The folder typed in before the first sync.
+    pub where_to: String,
+    /// Folders opened (or closed) in the tree.
+    pub open: HashSet<String>,
+    pub big_logo: Option<TextureHandle>,
+    /// A worker that is ending after signing out.
+    pub closing: Option<JoinHandle<()>>,
+    /// The folder of the demo, while that is running.
+    pub demo_home: Option<PathBuf>,
+    /// Asking whether the user really wants to sign out.
+    confirm_out: bool,
+    /// The settings as they are on disk.
+    saved: Option<Settings>,
     pub page: Page,
     events: Receiver<TrayEvent>,
     tray: Option<Tray>,
@@ -39,7 +71,7 @@ pub struct Gui {
     look: Option<Look>,
     logo: Option<TextureHandle>,
     /// Folder choice not applied yet.
-    draft: Option<HashSet<String>>,
+    pub draft: Option<HashSet<String>>,
     /// Closing the window now really ends the program.
     quitting: bool,
     /// Frames left in which to hide the window: eframe always shows it after
@@ -58,7 +90,8 @@ fn ago(t: Instant) -> String {
     }
 }
 
-fn size(b: u64) -> String {
+/// A size in the units that Google uses: 1 MB is a million bytes.
+pub fn size(b: u64) -> String {
     match b {
         0..=999_999 => format!("{:.0} KB", b as f64 / 1e3),
         1_000_000..=999_999_999 => format!("{:.1} MB", b as f64 / 1e6),
@@ -66,7 +99,8 @@ fn size(b: u64) -> String {
     }
 }
 
-fn count(n: usize, one: &str, many: &str) -> String {
+/// "1 file", "2 files"
+pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
@@ -94,6 +128,11 @@ fn headline(v: &View) -> (String, String) {
             "GoSync tries again every 30 seconds".into(),
         ),
         Phase::Stuck => ("Sync has stopped".into(), v.error.clone()),
+        Phase::SignedOut => (
+            "Please sign in again".into(),
+            "Google no longer accepts the old sign-in".into(),
+        ),
+        Phase::Setup => ("Almost ready".into(), "Choose what to sync".into()),
         Phase::Idle if !v.held.is_empty() => {
             ("Waiting for your decision".into(), last)
         }
@@ -120,9 +159,24 @@ fn headline(v: &View) -> (String, String) {
 }
 
 impl Gui {
-    pub fn new(worker: Worker, events: Receiver<TrayEvent>) -> Gui {
+    /// An empty window. `resume` or `start_demo` brings it to life.
+    pub fn new(env: Env, wake: Wake, events: Receiver<TrayEvent>) -> Gui {
         Gui {
-            worker,
+            worker: None,
+            env,
+            wake,
+            who: None,
+            signing: None,
+            problem: String::new(),
+            own_key: false,
+            key_text: String::new(),
+            where_to: String::new(),
+            open: HashSet::new(),
+            big_logo: None,
+            closing: None,
+            demo_home: None,
+            confirm_out: false,
+            saved: None,
             page: Page::Status,
             events,
             tray: None,
@@ -134,6 +188,99 @@ impl Gui {
         }
     }
 
+    /// Carries on where the last run ended.
+    pub fn resume(&mut self) {
+        if let Some(who) = self.env.load_account() {
+            self.worker = Some(Worker::google(
+                &self.env,
+                &who,
+                &self.env.load_settings(),
+                self.wake.clone(),
+            ));
+            self.who = Some(who);
+        }
+    }
+
+    /// Starts the pretend Drive, in a temporary folder.
+    pub fn start_demo(&mut self, quick: bool) {
+        let home = std::env::temp_dir()
+            .join(format!("gosync-demo-{}", std::process::id()));
+        let drive = crate::demo::drive();
+        if quick {
+            drive.d().delay = Duration::from_millis(1)
+        }
+        self.worker =
+            Some(Worker::demo(drive, home.clone(), self.wake.clone()));
+        self.demo_home = Some(home);
+        self.page = Page::Status;
+    }
+
+    /// Ends the demo and removes its files.
+    pub fn leave_demo(&mut self) {
+        if let Some(home) = self.demo_home.take() {
+            self.worker = None;
+            // only the demo's own made-up files
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
+
+    /// Forgets the account. The synced files stay where they are.
+    pub fn sign_out(&mut self) {
+        let (Some(who), worker) = (self.who.take(), self.worker.take()) else {
+            return;
+        };
+        let env = self.env.clone();
+        let _ = env.save_settings(&Settings {
+            theme: env.load_settings().theme,
+            ..Default::default()
+        });
+        self.saved = None;
+        self.draft = None;
+        self.where_to.clear();
+        self.page = Page::Status;
+        let wake = self.wake.clone();
+        self.closing = Some(std::thread::spawn(move || {
+            drop(worker); // waits until a transfer has been broken off
+            env.forget(&who.email);
+            gosync_google::auth::sign_out(&who.account, &env.google);
+            wake();
+        }));
+    }
+
+    /// The worker, on pages that are only shown when there is one.
+    pub fn w(&self) -> &Worker {
+        self.worker
+            .as_ref()
+            .expect("only pages with a worker ask for it")
+    }
+
+    /// Writes the settings whenever they have changed.
+    pub fn autosave(&mut self, ctx: &egui::Context) {
+        let theme = ctx.options(|o| o.theme_preference);
+        let theme = THEMES
+            .iter()
+            .find(|t| t.0 == theme)
+            .map_or("system", |t| t.1)
+            .to_string();
+        let mut s = self
+            .saved
+            .clone()
+            .unwrap_or_else(|| self.env.load_settings());
+        s.theme = theme;
+        if let (Some(w), Some(_)) = (&self.worker, &self.who) {
+            let v = w.view();
+            (s.two_way, s.every_min, s.notify, s.ready) =
+                (v.two_way, v.every_min, v.notify, v.ready);
+            (s.folder, s.excluded) = (v.folder.clone(), v.excluded.clone());
+        }
+        if self.saved.as_ref() != Some(&s) {
+            if let Err(e) = self.env.save_settings(&s) {
+                self.problem = format!("The settings could not be saved: {e}")
+            }
+            self.saved = Some(s);
+        }
+    }
+
     /// Adds the tray icon, if this desktop has a tray.
     pub fn with_tray(mut self, tray: Option<Tray>) -> Gui {
         self.tray = tray;
@@ -142,13 +289,39 @@ impl Gui {
 
     /// Opens the synced folder in the file manager.
     fn open_folder(&self) {
-        let _ = open::that_detached(self.worker.view().folder.clone());
+        let _ = open::that_detached(self.w().view().folder.clone());
     }
 
     /// Draws one frame: the welcome, the first choices, or the sidebar and a
     /// page.
     pub fn draw(&mut self, ui: &mut Ui) {
+        self.poll_sign_in();
         let p = pal(ui);
+        let ready = self.worker.as_ref().map(|w| w.view().ready);
+        if ready != Some(true) {
+            CentralPanel::default()
+                .frame(Frame::new().fill(p.back))
+                .show(ui, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("start")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            let side = ((ui.available_width() - 720.0) / 2.0)
+                                .max(26.0);
+                            Frame::new()
+                                .inner_margin(Margin::symmetric(side as i8, 28))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    if ready.is_none() {
+                                        self.welcome(ui)
+                                    } else {
+                                        self.setup(ui)
+                                    }
+                                });
+                        });
+                });
+            return;
+        }
         Panel::left("side")
             .exact_size(204.0)
             .resizable(false)
@@ -199,7 +372,7 @@ impl Gui {
         ui.add_space(14.0);
         ui.spacing_mut().item_spacing.y = 4.0;
         let alerts = {
-            let v = self.worker.view();
+            let v = self.w().view();
             v.issues.len() + v.held.len().min(1)
         };
         for (page, icon, name) in PAGES {
@@ -269,6 +442,17 @@ impl Gui {
             }
         }
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            if self.demo_home.is_none() {
+                let email = self.w().view().about.email.clone();
+                ui.add(
+                    Label::new(RichText::new(email).size(12.0).color(p.dim))
+                        .truncate(),
+                );
+                return;
+            }
+            if ui.button("Leave the demo").clicked() {
+                return self.leave_demo();
+            }
             ui.label(
                 RichText::new("Pretend Drive, made-up files")
                     .size(12.0)
@@ -290,7 +474,7 @@ impl Gui {
     fn hero(&mut self, ui: &mut Ui) {
         let c = Color32::from_rgb;
         let (phase, waiting, progress, (head, sub)) = {
-            let v = self.worker.view();
+            let v = self.w().view();
             (
                 v.phase,
                 !v.held.is_empty(),
@@ -302,7 +486,9 @@ impl Gui {
             Phase::Paused | Phase::Offline => {
                 (c(0x4B, 0x55, 0x63), c(0x6B, 0x72, 0x80))
             }
-            Phase::Stuck => (c(0x99, 0x1B, 0x1B), c(0xC5, 0x30, 0x30)),
+            Phase::Stuck | Phase::SignedOut => {
+                (c(0x99, 0x1B, 0x1B), c(0xC5, 0x30, 0x30))
+            }
             _ => (c(0xB8, 0x3A, 0x08), c(0xE8, 0x6A, 0x22)),
         };
         let (r, _) = ui.allocate_exact_size(
@@ -342,7 +528,7 @@ impl Gui {
                 let sign = match phase {
                     Phase::Paused => Icon::Pause,
                     Phase::Offline => Icon::NoSignal,
-                    Phase::Stuck => Icon::Warn,
+                    Phase::Stuck | Phase::SignedOut => Icon::Warn,
                     _ if waiting => Icon::Question,
                     _ => Icon::Check,
                 };
@@ -371,19 +557,23 @@ impl Gui {
             );
             ui.add_space(9.0);
             ui.horizontal(|ui| {
-                if self.worker.paused() {
+                if phase == Phase::SignedOut {
+                    if on_colour(ui, "Sign in", true).clicked() {
+                        self.sign_in_button()
+                    }
+                } else if self.w().paused() {
                     if on_colour(ui, "Resume", true).clicked() {
-                        self.worker.pause(false)
+                        self.w().pause(false)
                     }
                 } else {
                     if phase != Phase::Syncing
                         && on_colour(ui, "Sync now", true).clicked()
                     {
-                        self.worker.sync_now()
+                        self.w().sync_now()
                     }
                     if on_colour(ui, "Pause", phase == Phase::Syncing).clicked()
                     {
-                        self.worker.pause(true)
+                        self.w().pause(true)
                     }
                 }
                 if on_colour(ui, "Open folder", false).clicked() {
@@ -397,7 +587,10 @@ impl Gui {
     fn status(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         self.hero(ui);
-        let held = self.worker.view().held.clone();
+        self.signing_card(ui);
+        self.problem_card(ui);
+        // A large deletion waits for an answer.
+        let held = self.w().view().held.clone();
         if !held.is_empty() {
             card(ui, |ui| {
                 let here = held
@@ -442,19 +635,19 @@ impl Gui {
                 });
                 ui.horizontal(|ui| {
                     if primary(ui, "Bring them back").clicked() {
-                        self.worker.send(Cmd::Deletes(Deletes::Restore))
+                        self.w().send(Cmd::Deletes(Deletes::Restore))
                     }
                     if ui
                         .button(RichText::new("Delete them").color(p.red))
                         .clicked()
                     {
-                        self.worker.send(Cmd::Deletes(Deletes::Allow))
+                        self.w().send(Cmd::Deletes(Deletes::Allow))
                     }
                     dim(ui, "Deleted items go to the trash");
                 });
             });
         }
-        let issues = self.worker.view().issues.clone();
+        let issues = self.w().view().issues.clone();
         if !issues.is_empty() {
             card(ui, |ui| {
                 heading(ui, "Could not be synced");
@@ -466,31 +659,34 @@ impl Gui {
                 }
             });
         }
-        card(ui, |ui| {
-            heading(ui, "Try it out");
-            dim(
-                ui,
-                "These buttons act like someone using Drive. You can also \
-                    change files in the folder yourself, then press Sync \
-                    now.",
-            );
-            let offline = self.worker.view().offline_demo;
-            ui.horizontal_wrapped(|ui| {
-                for (op, name) in OPS {
-                    let name = if *op == DemoOp::Connection && offline {
-                        "Reconnect"
-                    } else {
-                        name
-                    };
-                    if ui.button(name).clicked() {
-                        self.worker.send(Cmd::Demo(*op))
+        // Buttons that play the other side, only in the demo.
+        if self.demo_home.is_some() {
+            card(ui, |ui| {
+                heading(ui, "Try it out");
+                dim(
+                    ui,
+                    "These buttons act like someone using Drive. You can also \
+                        change files in the folder yourself, then press \
+                        Sync now.",
+                );
+                let offline = self.w().view().offline_demo;
+                ui.horizontal_wrapped(|ui| {
+                    for (op, name) in OPS {
+                        let name = if *op == DemoOp::Connection && offline {
+                            "Reconnect"
+                        } else {
+                            name
+                        };
+                        if ui.button(name).clicked() {
+                            self.w().send(Cmd::Demo(*op))
+                        }
                     }
-                }
-            });
-        });
+                });
+            })
+        }
         card(ui, |ui| {
             heading(ui, "Recent activity");
-            let v = self.worker.view();
+            let v = self.w().view();
             if v.events.is_empty() {
                 dim(
                     ui,
@@ -562,48 +758,24 @@ impl Gui {
                 are kept.",
         );
         let (folders, now) = {
-            let v = self.worker.view();
+            let v = self.w().view();
             (v.folders.clone(), v.excluded.clone())
         };
         let mut draft = self.draft.take().unwrap_or_else(|| now.clone());
         card(ui, |ui| {
-            if folders.is_empty() {
+            if folders.len() < 2 {
                 dim(
                     ui,
                     "Your Drive folders show up here after the first sync.",
                 );
             }
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let mut off: Option<String> = None;
-            for (id, path) in &folders {
-                if off.as_ref().is_some_and(|o| !path.starts_with(o)) {
-                    off = None
-                }
-                let depth = path.matches('/').count();
-                let name = path.rsplit('/').next().unwrap_or(path);
-                ui.horizontal(|ui| {
-                    ui.add_space(depth as f32 * 26.0);
-                    let mut on = off.is_none() && !draft.contains(id);
-                    let c =
-                        tick(ui, &mut on, off.is_none(), Icon::Folder, name);
-                    if c.changed() {
-                        if on {
-                            draft.remove(id);
-                        } else {
-                            draft.insert(id.clone());
-                        }
-                    }
-                });
-                if off.is_none() && draft.contains(id) {
-                    off = Some(format!("{path}/"))
-                }
-            }
+            folder_tree(ui, &folders, &mut draft, &mut self.open);
         });
         let changed = draft != now;
         ui.horizontal(|ui| {
             ui.add_enabled_ui(changed, |ui| {
                 if primary(ui, "Apply").clicked() {
-                    self.worker.send(Cmd::Exclude(draft.clone()))
+                    self.w().send(Cmd::Exclude(draft.clone()))
                 }
                 if ui.button("Undo").clicked() {
                     draft = now.clone()
@@ -622,7 +794,12 @@ impl Gui {
     fn account(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         title(ui, "Account", "");
-        let used = self.worker.view().used;
+        self.signing_card(ui);
+        self.problem_card(ui);
+        let (about, demo) = {
+            let v = self.w().view();
+            (v.about.clone(), v.demo)
+        };
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 let (r, _) =
@@ -634,10 +811,17 @@ impl Gui {
                     Color32::from_rgb(0xB8, 0x3A, 0x08),
                     Color32::from_rgb(0xE8, 0x6A, 0x22),
                 );
+                let first = about
+                    .name
+                    .chars()
+                    .next()
+                    .unwrap_or('G')
+                    .to_uppercase()
+                    .to_string();
                 ui.painter().text(
                     r.center(),
                     Align2::CENTER_CENTER,
-                    "D",
+                    first,
                     bold(26.0),
                     Color32::WHITE,
                 );
@@ -646,39 +830,90 @@ impl Gui {
                     ui.add_space(8.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(
-                        RichText::new("Demo account")
+                        RichText::new(&about.name)
                             .font(bold(18.0))
                             .color(p.text),
                     );
-                    dim(ui, "Not connected to Google");
+                    dim(
+                        ui,
+                        if demo {
+                            "Not connected to Google"
+                        } else {
+                            about.email.as_str()
+                        },
+                    );
                 });
             });
         });
         card(ui, |ui| {
-            const TOTAL: u64 = 15_000_000_000;
             heading(ui, "Drive storage");
-            let (r, _) = ui.allocate_exact_size(
-                vec2(ui.available_width(), 12.0),
-                Sense::hover(),
-            );
-            ui.painter().rect_filled(r, 6.0, p.line);
-            let w = (r.width() * used as f32 / TOTAL as f32).max(12.0);
-            ui.painter().rect_filled(
-                Rect::from_min_size(r.min, vec2(w, 12.0)),
-                6.0,
-                ORANGE,
-            );
-            dim(ui, format!("{} of {} used", size(used), size(TOTAL)));
+            match about.limit {
+                Some(total) => {
+                    let (r, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), 12.0),
+                        Sense::hover(),
+                    );
+                    ui.painter().rect_filled(r, 6.0, p.line);
+                    let w = (r.width()
+                        * (about.used as f32 / total.max(1) as f32).min(1.0))
+                    .max(12.0);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(r.min, vec2(w, 12.0)),
+                        6.0,
+                        ORANGE,
+                    );
+                    dim(
+                        ui,
+                        format!("{} of {} used", size(about.used), size(total)),
+                    );
+                }
+                None => dim(ui, format!("{} used", size(about.used))),
+            }
         });
+        let mut leave = false;
         card(ui, |ui| {
-            heading(ui, "Google account");
-            dim(
-                ui,
-                "Signing in with Google is the next part to be built. Until \
-                    then everything here is made up, and nothing leaves \
-                    this computer.",
-            );
+            if demo {
+                heading(ui, "Use your own Drive");
+                dim(
+                    ui,
+                    "Everything in the demo is made up, and nothing leaves \
+                        this computer.",
+                );
+                leave = primary(ui, "Leave the demo").clicked();
+            } else if self.confirm_out {
+                heading(ui, "Sign out?");
+                dim(
+                    ui,
+                    "Syncing stops. Your files stay on this computer and on \
+                        Drive.",
+                );
+                ui.horizontal(|ui| {
+                    if primary(ui, "Yes, sign out").clicked() {
+                        (leave, self.confirm_out) = (true, false)
+                    }
+                    if ui.button("Stay signed in").clicked() {
+                        self.confirm_out = false
+                    }
+                });
+            } else {
+                heading(ui, "Google account");
+                dim(
+                    ui,
+                    "The sign-in is stored on this computer, readable only by \
+                        you.",
+                );
+                if ui.button("Sign out").clicked() {
+                    self.confirm_out = true
+                }
+            }
         });
+        if leave {
+            if demo {
+                self.leave_demo()
+            } else {
+                self.sign_out()
+            }
+        }
     }
 
     /// The page with the settings. Every change counts at once.
@@ -716,7 +951,7 @@ impl Gui {
             ui.painter().rect_filled(r, 0.0, p.line);
         };
         card(ui, |ui| {
-            let mut two = self.worker.view().two_way;
+            let mut two = self.w().view().two_way;
             row(
                 ui,
                 "Direction",
@@ -727,7 +962,7 @@ impl Gui {
                         &mut two,
                         &[(false, "Download only"), (true, "Both ways")],
                     ) {
-                        self.worker.send(Cmd::Mode(if two {
+                        self.w().send(Cmd::Mode(if two {
                             Mode::TwoWay
                         } else {
                             Mode::DownloadOnly
@@ -736,7 +971,7 @@ impl Gui {
                 },
             );
             line(ui);
-            let mut every = self.worker.view().every_min;
+            let mut every = self.w().view().every_min;
             row(
                 ui,
                 "Check for changes",
@@ -761,13 +996,12 @@ impl Gui {
                         });
                 },
             );
-            let was =
-                std::mem::replace(&mut self.worker.view().every_min, every);
+            let was = std::mem::replace(&mut self.w().view().every_min, every);
             if was != every {
-                self.worker.send(Cmd::Sync)
+                self.w().send(Cmd::Sync)
             }
             line(ui);
-            let folder = self.worker.view().folder.display().to_string();
+            let folder = self.w().view().folder.display().to_string();
             row(ui, "Folder on this computer", &folder, |ui| {
                 if ui.button("Open").clicked() {
                     self.open_folder()
@@ -775,7 +1009,7 @@ impl Gui {
             });
         });
         card(ui, |ui| {
-            let mut notify = self.worker.view().notify;
+            let mut notify = self.w().view().notify;
             row(
                 ui,
                 "Notifications",
@@ -784,7 +1018,7 @@ impl Gui {
                     switch(ui, &mut notify, "Notifications");
                 },
             );
-            self.worker.view().notify = notify;
+            self.w().view().notify = notify;
             line(ui);
             let mut theme = ui.ctx().options(|o| o.theme_preference);
             row(
@@ -806,6 +1040,7 @@ impl Gui {
                 },
             );
         });
+        crate::welcome::disclaimer(ui);
         card(ui, |ui| {
             heading(ui, &format!("GoSync {}", env!("CARGO_PKG_VERSION")));
             dim(
@@ -823,8 +1058,16 @@ impl Gui {
 impl eframe::App for Gui {
     /// Also runs while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let look = {
-            let v = self.worker.view();
+        self.autosave(ctx);
+        // The tray icon shows the same state as the window.
+        let look = if self.worker.is_none() {
+            Look {
+                phase: Phase::Setup,
+                attention: false,
+                text: "Not signed in".into(),
+            }
+        } else {
+            let v = self.w().view();
             let (head, sub) = headline(&v);
             let text = if v.phase == Phase::Syncing {
                 head
@@ -855,9 +1098,11 @@ impl eframe::App for Gui {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
+                TrayEvent::OpenFolder | TrayEvent::Sync | TrayEvent::Pause
+                    if self.worker.is_none() => {}
                 TrayEvent::OpenFolder => self.open_folder(),
-                TrayEvent::Sync => self.worker.sync_now(),
-                TrayEvent::Pause => self.worker.pause(!self.worker.paused()),
+                TrayEvent::Sync => self.w().sync_now(),
+                TrayEvent::Pause => self.w().pause(!self.w().paused()),
                 TrayEvent::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -880,26 +1125,62 @@ impl eframe::App for Gui {
     }
 }
 
+impl Drop for Gui {
+    /// Waits until a transfer has been broken off properly.
+    fn drop(&mut self) {
+        self.leave_demo();
+        self.worker = None;
+        if let Some(c) = self.closing.take() {
+            let _ = c.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{demo, theme};
+    use crate::server;
+    use crate::theme;
     use egui_kittest::{kittest::Queryable, Harness};
     use std::sync::Arc;
 
     struct App {
         h: Harness<'static, Gui>,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     /// The real window contents, worker and demo Drive, without a screen.
     fn app() -> App {
         let dir = tempfile::tempdir().unwrap();
-        let drive = demo::drive();
-        drive.d().delay = Duration::from_millis(1);
-        let worker =
-            Worker::start(drive, dir.path().to_path_buf(), Arc::new(|| {}));
-        let gui = Gui::new(worker, std::sync::mpsc::channel().1);
+        let mut gui = Gui::new(
+            env(dir.path(), Default::default()),
+            Arc::new(|| {}),
+            std::sync::mpsc::channel().1,
+        );
+        let drive = crate::demo::quick();
+        gui.worker = Some(Worker::demo(
+            drive,
+            dir.path().join("demo"),
+            Arc::new(|| {}),
+        ));
+        gui.demo_home = Some(dir.path().join("demo"));
+        let mut a = show(gui, dir);
+        a.wait("first sync", |v| v.synced_at.is_some());
+        a
+    }
+
+    fn env(dir: &std::path::Path, google: gosync_google::Endpoints) -> Env {
+        Env {
+            google,
+            open: Arc::new(|_| {}),
+            config: dir.join("config"),
+            data: dir.join("data"),
+            folder: dir.join("Google Drive"),
+            downloads: Some(dir.join("Downloads")),
+        }
+    }
+
+    fn show(gui: Gui, dir: tempfile::TempDir) -> App {
         let mut ready = false;
         let h = Harness::builder()
             .with_size(vec2(860.0, 1400.0))
@@ -910,12 +1191,13 @@ mod tests {
                         ready = true;
                         return; // fonts are there from the next frame on
                     }
+                    g.autosave(ui.ctx());
                     g.draw(ui)
                 },
                 gui,
             );
-        let mut a = App { h, _dir: dir };
-        a.wait("first sync", |v| v.synced_at.is_some());
+        let mut a = App { h, dir };
+        a.h.run_steps(3);
         a
     }
 
@@ -924,7 +1206,7 @@ mod tests {
             let start = Instant::now();
             loop {
                 {
-                    let v = self.h.state().worker.view();
+                    let v = self.h.state().w().view();
                     if v.phase != Phase::Syncing && ok(&v) {
                         break;
                     }
@@ -962,7 +1244,7 @@ mod tests {
                     })
                     .sum()
             }
-            walk(&self.h.state().worker.view().folder.clone())
+            walk(&self.h.state().w().view().folder.clone())
         }
     }
 
@@ -991,7 +1273,7 @@ mod tests {
         assert_eq!(a.files(), 24);
         a.click("Bring them back");
         a.wait("answer", |v| v.held.is_empty());
-        assert_eq!((a.files(), a.h.state().worker.view().files), (24, 24));
+        assert_eq!((a.files(), a.h.state().w().view().files), (24, 24));
     }
 
     #[test]
@@ -1002,7 +1284,7 @@ mod tests {
         a.click("Delete them");
         a.wait("answer", |v| v.held.is_empty());
         assert!(a.files() < 24);
-        assert_eq!(a.files(), a.h.state().worker.view().files);
+        assert_eq!(a.files(), a.h.state().w().view().files);
     }
 
     #[test]
@@ -1011,7 +1293,7 @@ mod tests {
         a.click("What to sync?");
         a.click("Photos");
         assert!(
-            a.h.state().worker.view().excluded.is_empty(),
+            a.h.state().w().view().excluded.is_empty(),
             "nothing changes before Apply"
         );
         a.click("Apply");
@@ -1047,7 +1329,7 @@ mod tests {
     #[test]
     fn download_only_is_passed_on() {
         let mut a = app();
-        let folder = a.h.state().worker.view().folder.clone();
+        let folder = a.h.state().w().view().folder.clone();
         a.click("Settings");
         a.click("Download only");
         a.wait("mode", |v| !v.two_way);
@@ -1056,6 +1338,209 @@ mod tests {
         a.click("Sync now");
         a.wait("not sent", |v| v.not_sent == 1);
         assert!(a.sees("1 change here not sent"));
-        assert_eq!(a.h.state().worker.view().files, 24);
+        assert_eq!(a.h.state().w().view().files, 24);
+    }
+
+    /// A sign-in page that says yes at once.
+    fn google() -> (server::Server, Arc<dyn Fn(&str) + Send + Sync>) {
+        let s = server::Server::start();
+        let me = s.clone();
+        (
+            s,
+            Arc::new(move |url: &str| {
+                if !url.contains("/consent?") {
+                    return;
+                }
+                let q = server::pairs(url.split_once('?').unwrap().1);
+                me.code("good", &q["code_challenge"], &q["redirect_uri"]);
+                std::thread::spawn(move || {
+                    use std::io::{Read, Write};
+                    let mut c = std::net::TcpStream::connect(
+                        q["redirect_uri"].strip_prefix("http://").unwrap(),
+                    )
+                    .unwrap();
+                    write!(
+                        c,
+                        "GET /?state={}&code=good HTTP/1.1\r\n\r\n",
+                        q["state"]
+                    )
+                    .unwrap();
+                    let _ = c.read_to_string(&mut String::new());
+                });
+            }),
+        )
+    }
+
+    impl App {
+        fn until(&mut self, what: &str, ok: impl Fn(&Gui) -> bool) {
+            let start = Instant::now();
+            while !ok(self.h.state()) {
+                assert!(
+                    start.elapsed().as_secs() < 20,
+                    "waited too long: {what}: {}",
+                    self.h.state().problem
+                );
+                std::thread::sleep(Duration::from_millis(5));
+                self.h.run_steps(1);
+            }
+            self.h.run_steps(3);
+        }
+    }
+
+    #[test]
+    fn from_welcome_to_synced_and_back() {
+        let (s, open) = google();
+        {
+            let mut d = s.drive.d();
+            let (a, b) = (d.mkdir("root", "Keep"), d.mkdir("root", "Skip"));
+            let c = d.mkdir(&b, "Inner");
+            d.add(&a, "a.txt", "aaa");
+            d.add(&c, "b.txt", "bbb");
+            d.add("root", "c.txt", "ccc");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = env(dir.path(), s.endpoints());
+        e.open = open;
+        std::fs::create_dir(dir.path().join("Downloads")).unwrap();
+        let mut a = show(
+            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1),
+            dir,
+        );
+        assert!(a.sees("No warranty"));
+        a.click("Sign in with Google"); // no key in this build: the guide opens
+        assert!(a.sees("Your own Google key"));
+        a.click("Use this key and sign in");
+        assert!(a.sees("A client ID ends with"));
+        a.click("OK");
+        std::fs::write(
+            a.dir.path().join("Downloads/client_secret_1.json"),
+            r#"{"installed": {
+                "client_id": "x.apps.googleusercontent.com",
+                "client_secret": "y"
+            }}"#,
+        )
+        .unwrap();
+        a.h.run_steps(2);
+        a.click("Use the key file in Downloads");
+        a.until("folders", |g| {
+            g.worker.is_some() && !g.w().view().folders.is_empty()
+        });
+        assert!(a.sees("Signed in as test@example.com"));
+        assert!(!e.folder.exists(), "nothing happens before Start");
+        assert!(a.sees("No warranty"));
+        a.click("Skip");
+        a.click("Start");
+        a.wait("sync", |v| v.synced_at.is_some());
+        let names = |d: &std::path::Path| {
+            let mut n: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(&e.folder), [".gosync", "Keep", "c.txt"]);
+        // download only until told otherwise
+        std::fs::write(e.folder.join("mine.txt"), "mine").unwrap();
+        a.click("Sync now");
+        a.wait("not sent", |v| v.not_sent == 1);
+        assert_eq!(s.drive.d().writes, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in ["account.json", "key.json", "settings.json"] {
+                assert_eq!(
+                    std::fs::metadata(e.config.join(f))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600,
+                    "{f}"
+                );
+            }
+        }
+        // the next run carries on by itself
+        let dir = a.dir;
+        drop(a.h);
+        let mut g =
+            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1);
+        g.resume();
+        let mut a = show(g, dir);
+        a.wait("resumed", |v| v.synced_at.is_some());
+        assert_eq!(names(&e.folder), [".gosync", "Keep", "c.txt", "mine.txt"]);
+        a.click("Settings");
+        a.click("Both ways");
+        a.wait("both ways", |v| {
+            v.two_way && v.not_sent == 0 && v.files == 4
+        });
+        assert!(s.drive.d().tree().contains_key("mine.txt"));
+        a.click("Account");
+        a.click("Sign out");
+        a.click("Yes, sign out");
+        a.until("signed out", |g| g.closing.is_none());
+        assert!(a.sees("Your Google Drive, on this computer"));
+        assert!(
+            s.state.lock().unwrap().revoked
+                && e.load_account().is_none()
+                && !e.record("test@example.com").exists()
+        );
+        assert_eq!(names(&e.folder).len(), 4, "the files stay");
+        assert!(!e.load_settings().ready && !e.load_settings().two_way);
+    }
+
+    #[test]
+    fn signed_out_by_google_and_in_again() {
+        let (s, open) = google();
+        s.drive.d().add("root", "c.txt", "ccc");
+        s.state.lock().unwrap().token_uses = 25;
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = env(dir.path(), s.endpoints());
+        e.open = open;
+        e.save_key(&gosync_google::ClientKey {
+            id: "x".into(),
+            secret: None,
+        })
+        .unwrap();
+        let mut a = show(
+            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1),
+            dir,
+        );
+        a.click("Sign in with Google");
+        a.until("folders", |g| {
+            g.worker.is_some() && !g.w().view().folders.is_empty()
+        });
+        a.click("Start");
+        a.wait("sync", |v| v.synced_at.is_some());
+        s.state.lock().unwrap().revoked = true;
+        for _ in 0..12 {
+            if a.h.state().w().view().phase == Phase::SignedOut {
+                break;
+            }
+            a.h.state().w().sync_now();
+            std::thread::sleep(Duration::from_millis(150))
+        }
+        a.h.run_steps(3);
+        assert!(a.sees("Please sign in again"));
+        s.state.lock().unwrap().revoked = false;
+        s.state.lock().unwrap().token_uses = u32::MAX;
+        a.click("Sign in");
+        a.until("back", |g| {
+            g.signing.is_none() && g.w().view().synced_at.is_some()
+        });
+        assert!(
+            a.sees("Up to date with Drive")
+                || a.sees("Everything is up to date")
+        );
+    }
+
+    #[test]
+    fn only_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(dir.path(), Default::default());
+        let first = e.lock().unwrap();
+        assert!(first.is_some() && e.lock().unwrap().is_none());
+        drop(first);
+        assert!(e.lock().unwrap().is_some());
     }
 }

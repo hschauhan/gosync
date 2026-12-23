@@ -8,10 +8,16 @@
 
 mod art;
 mod demo;
+mod drives;
 mod icons;
+#[cfg(test)]
+#[path = "../../gosync-google/tests/server/mod.rs"]
+mod server;
+mod settings;
 mod theme;
 mod tray;
 mod ui;
+mod welcome;
 mod worker;
 
 use eframe::egui;
@@ -21,16 +27,39 @@ use std::sync::{Arc, OnceLock};
 /// Opens the window, or does what the command line says.
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(bad) = args.iter().find(|a| *a != "--hidden") {
+    if let Some(bad) = args
+        .iter()
+        .find(|a| !["--hidden", "--demo"].contains(&a.as_str()))
+    {
         eprintln!(
-            "gosync: unknown option {bad}\nusage: gosync [--hidden]   \
-                (--hidden starts in the tray)"
+            "gosync: unknown option {bad}\nusage: gosync [--hidden] \
+                [--demo]\n  --hidden  start in the tray\n  --demo    a \
+                pretend Drive with made-up files"
         );
         std::process::exit(2);
     }
-    let hidden = !args.is_empty();
-    let home = std::env::temp_dir()
-        .join(format!("gosync-demo-{}", std::process::id()));
+    let on = |name: &str| args.iter().any(|a| a == name);
+    let (hidden, demo) = (on("--hidden"), on("--demo"));
+    let env = settings::Env::real();
+    // The demo touches nothing real, so it may run next to the real thing.
+    let _lock = match if demo { Ok(None) } else { env.lock() } {
+        Ok(None) if !demo => {
+            let text =
+                "GoSync is already running. Look for the cloud in the tray.";
+            eprintln!("{text}");
+            let _ = notify_rust::Notification::new()
+                .summary("GoSync")
+                .appname("GoSync")
+                .body(text)
+                .show();
+            std::process::exit(1);
+        }
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("gosync: {}: {e}", env.data.display());
+            std::process::exit(1);
+        }
+    };
     let cloud = art::Cloud::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -45,8 +74,7 @@ fn main() -> eframe::Result {
             }),
         ..Default::default()
     };
-    let there = home.clone();
-    let result = eframe::run_native(
+    eframe::run_native(
         "GoSync",
         options,
         Box::new(move |cc| {
@@ -72,10 +100,20 @@ fn main() -> eframe::Result {
                     poke();
                 }),
             );
-            let worker = worker::Worker::start(demo::drive(), there, wake);
             // without a tray there would be no way in
             let hide = hidden && tray.is_some();
-            let mut gui = ui::Gui::new(worker, recv).with_tray(tray);
+            let saved = env.load_settings();
+            if let Some(t) =
+                settings::THEMES.iter().find(|t| t.1 == saved.theme)
+            {
+                cc.egui_ctx.set_theme(t.0)
+            }
+            let mut gui = ui::Gui::new(env, wake, recv).with_tray(tray);
+            if demo {
+                gui.start_demo(false)
+            } else {
+                gui.resume()
+            }
             gui.hide_frames = if hide { 3 } else { 0 };
             // For screenshots, for example GOSYNC_SHOW="settings dark"
             for word in std::env::var("GOSYNC_SHOW")
@@ -86,24 +124,23 @@ fn main() -> eframe::Result {
                     "folders" => gui.page = ui::Page::Folders,
                     "account" => gui.page = ui::Page::Account,
                     "settings" => gui.page = ui::Page::Settings,
+                    "key" => gui.own_key = true,
+                    "setup" => gui.w().view().ready = false, // with --demo
                     "dark" => cc.egui_ctx.set_theme(egui::Theme::Dark),
                     "light" => cc.egui_ctx.set_theme(egui::Theme::Light),
                     "delete" => gui
-                        .worker
+                        .w()
                         .send(worker::Cmd::Demo(demo::DemoOp::DeleteMany)),
-                    "conflict" => gui
-                        .worker
-                        .send(worker::Cmd::Demo(demo::DemoOp::Conflict)),
+                    "conflict" => {
+                        gui.w().send(worker::Cmd::Demo(demo::DemoOp::Conflict))
+                    }
                     "offline" => gui
-                        .worker
+                        .w()
                         .send(worker::Cmd::Demo(demo::DemoOp::Connection)),
                     _ => {}
                 }
             }
             Ok(Box::new(gui))
         }),
-    );
-    // Only the demo's own made-up files.
-    let _ = std::fs::remove_dir_all(&home);
-    result
+    )
 }

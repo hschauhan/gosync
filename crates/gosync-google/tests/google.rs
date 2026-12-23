@@ -1,0 +1,326 @@
+//! The Google part against a server on this computer that acts like Google,
+//! including its faults.
+
+mod server;
+
+use gosync_core::{
+    Action, Engine, Mode, Options, Remote, RemoteError, SyncError,
+};
+use gosync_google::{
+    auth, sign_in, About, Account, ClientKey, Google, SignInError,
+};
+use server::{pairs, Server};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+fn key() -> ClientKey {
+    ClientKey {
+        id: "abc.apps.googleusercontent.com".into(),
+        secret: Some("s".into()),
+    }
+}
+
+fn drive(s: &Server) -> Google {
+    let mut g = Google::new(
+        Account {
+            key: key(),
+            refresh_token: "refresh-1".into(),
+        },
+        s.endpoints(),
+    );
+    g.patience = Duration::from_millis(1);
+    g
+}
+
+fn visit(back: &str, args: &str) -> String {
+    let mut c =
+        TcpStream::connect(back.strip_prefix("http://").unwrap()).unwrap();
+    write!(c, "GET /?{args} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut t = String::new();
+    c.read_to_string(&mut t).unwrap();
+    t
+}
+
+/// Plays the browser: gets the address GoSync opens and answers as Google
+/// would.
+fn browser(
+    s: &Server,
+    answer: impl Fn(&str, &str) -> String + Send + 'static,
+) -> Result<Account, SignInError> {
+    let me = s.clone();
+    sign_in(
+        &key(),
+        &s.endpoints(),
+        move |url| {
+            let q = pairs(url.split_once('?').unwrap().1);
+            assert_eq!(
+                (
+                    q["scope"].as_str(),
+                    q["code_challenge_method"].as_str(),
+                    q["response_type"].as_str()
+                ),
+                (server::SCOPE, "S256", "code")
+            );
+            assert!(q["redirect_uri"].starts_with("http://127.0.0.1:"));
+            std::thread::spawn(move || {
+                me.code("good", &q["code_challenge"], &q["redirect_uri"]);
+                assert!(visit(&q["redirect_uri"], "code=evil&state=wrong")
+                    .contains("404"));
+                assert!(visit(
+                    &q["redirect_uri"],
+                    &answer(&q["state"], "good")
+                )
+                .contains("200"));
+            });
+        },
+        &AtomicBool::new(false),
+    )
+}
+
+#[test]
+fn signing_in() {
+    let s = Server::start();
+    let a = browser(&s, |state, code| {
+        format!("state={state}&code={code}&scope=x")
+    })
+    .unwrap();
+    assert!(
+        !format!("{a:?}").contains("refresh-1"),
+        "tokens must not get into logs"
+    );
+    let mut g = Google::new(a.clone(), s.endpoints());
+    assert_eq!(
+        g.about().unwrap(),
+        About {
+            name: "Test Person".into(),
+            email: "test@example.com".into(),
+            used: 123,
+            limit: Some(15_000_000_000)
+        }
+    );
+    assert!(auth::sign_out(&a, &s.endpoints()));
+    assert_eq!(
+        Google::new(a, s.endpoints()).root_id(),
+        Err(RemoteError::SignedOut)
+    );
+}
+
+#[test]
+fn not_signing_in() {
+    let s = Server::start();
+    assert_eq!(
+        browser(&s, |state, _| format!("error=access_denied&state={state}")),
+        Err(SignInError::Declined)
+    );
+    assert!(matches!(
+        browser(&s, |state, _| format!("code=stolen&state={state}")),
+        Err(SignInError::Other(_))
+    ));
+    s.state.lock().unwrap().scope = "email".into();
+    assert_eq!(
+        browser(&s, |state, code| format!("code={code}&state={state}")),
+        Err(SignInError::NoDriveAccess)
+    );
+    assert_eq!(
+        sign_in(&key(), &s.endpoints(), |_| {}, &AtomicBool::new(true)),
+        Err(SignInError::Cancelled)
+    );
+}
+
+#[test]
+fn key_files() {
+    let k = ClientKey::parse(
+        r#"{"installed": {
+            "client_id": "a.apps.googleusercontent.com",
+            "project_id": "p",
+            "client_secret": "x"
+        }}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        (k.id.as_str(), k.secret.as_deref()),
+        ("a.apps.googleusercontent.com", Some("x"))
+    );
+    assert_eq!(
+        ClientKey::parse(" a.apps.googleusercontent.com\n")
+            .unwrap()
+            .secret,
+        None
+    );
+    assert!(ClientKey::parse(
+        r#"{"web":{"client_id":"a","client_secret":"x"}}"#
+    )
+    .unwrap_err()
+    .contains("Desktop app"));
+    for bad in ["", "hello", "{}", "{", "a b.apps.googleusercontent.com"] {
+        assert!(ClientKey::parse(bad).is_err(), "{bad}");
+    }
+}
+
+/// Everything GoSync does with a Drive, over a connection that keeps failing.
+fn whole_sync(trouble: u64) {
+    let s = Server::start();
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("sync");
+    fs::create_dir_all(root.join("up/déjà vu")).unwrap();
+    let big: String = (0..2_700_000)
+        .map(|i| char::from(b'a' + (i * 7 % 26) as u8))
+        .collect::<String>()
+        .repeat(7); // 18.9 MB, three pieces
+    fs::write(root.join("up/big.bin"), &big).unwrap();
+    fs::write(root.join("up/empty"), "").unwrap();
+    fs::write(root.join("up/déjà vu/it's 100% & more?.txt"), "names").unwrap();
+    {
+        let mut d = s.drive.d();
+        let f = d.mkdir("root", "down");
+        for i in 0..23 {
+            d.add(&f, &format!("{i}.txt"), &format!("file {i}"));
+        }
+        d.add(&f, "large", &big[..900_000]);
+        d.add(&f, "none", "");
+    }
+    s.state.lock().unwrap().trouble = trouble;
+    s.state.lock().unwrap().token_uses = 40;
+    let sync = || {
+        for _ in 0..60 {
+            let o = Options {
+                mode: Mode::TwoWay,
+                ..Default::default()
+            };
+            let mut e =
+                Engine::new(drive(&s), &dir.path().join("record.db"), &root, o)
+                    .unwrap();
+            match e.sync() {
+                Ok(r) if r.failed.is_empty() => return r,
+                Ok(r) => println!("again: {:?}", r.failed),
+                Err(SyncError::Remote(RemoteError::Offline)) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        panic!("never finished")
+    };
+    let same = || {
+        let there = s.drive.d().tree();
+        let n = there
+            .iter()
+            .filter(|(p, text)| {
+                let p = root.join(p);
+                match text {
+                    Some(t) => fs::read_to_string(&p).unwrap() == **t,
+                    None => p.is_dir(),
+                }
+            })
+            .count();
+        assert_eq!(n, there.len());
+        there.len()
+    };
+    sync();
+    assert_eq!(same(), 31);
+    assert!(sync().done.is_empty());
+    fs::write(root.join("down/3.txt"), "edited here").unwrap();
+    fs::rename(root.join("down/4.txt"), root.join("up/four.txt")).unwrap();
+    fs::remove_file(root.join("down/5.txt")).unwrap();
+    let six = s.drive.d().id("down/6.txt");
+    let up = s.drive.d().id("up");
+    s.drive.d().edit(&six, b"edited there");
+    s.drive.d().mv(&up, "root", "UP");
+    let r = sync();
+    assert_eq!(same(), 30);
+    assert_eq!(
+        fs::read_to_string(root.join("down/6.txt")).unwrap(),
+        "edited there"
+    );
+    assert_eq!(s.drive.d().tree()["UP/four.txt"].as_deref(), Some("file 4"));
+    assert!(
+        trouble > 0
+            || r.done
+                .iter()
+                .any(|a| matches!(a, Action::MoveRemote { .. })),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn a_good_connection() {
+    whole_sync(0)
+}
+
+#[test]
+fn trouble_every_eleventh_request() {
+    whole_sync(11)
+}
+
+#[test]
+fn trouble_every_fifth_request() {
+    whole_sync(5)
+}
+
+#[test]
+fn trouble_every_third_request() {
+    whole_sync(3)
+}
+
+#[test]
+fn problems_are_told_apart() {
+    let s = Server::start();
+    let mut g = drive(&s);
+    assert_eq!(g.get("nothing"), Err(RemoteError::NotFound));
+    assert_eq!(g.changes("rubbish").unwrap_err(), RemoteError::TokenExpired);
+    let id = g.new_id().unwrap();
+    g.create_folder(&id, "root", "a").unwrap();
+    assert_eq!(
+        g.create_folder(&id, "root", "a"),
+        Err(RemoteError::AlreadyExists)
+    );
+    let f = tempfile::NamedTempFile::new().unwrap();
+    assert_eq!(
+        g.create_file(&id, "root", "a", f.path()),
+        Err(RemoteError::AlreadyExists)
+    );
+    s.state.lock().unwrap().full = true;
+    let before = s.state.lock().unwrap().hits.len();
+    assert_eq!(
+        g.update_file(&id, f.path()),
+        Err(RemoteError::Other("your Google Drive is full".into()))
+    );
+    assert_eq!(
+        s.state.lock().unwrap().hits.len(),
+        before + 1,
+        "no use in trying again"
+    );
+    s.state.lock().unwrap().revoked = true;
+    s.state.lock().unwrap().token_uses = 0;
+    let mut g = drive(&s);
+    assert_eq!(g.root_id(), Err(RemoteError::SignedOut));
+    let mut nowhere = s.endpoints();
+    nowhere.token = "http://127.0.0.1:1/token".into();
+    let mut g = Google::new(
+        Account {
+            key: key(),
+            refresh_token: "r".into(),
+        },
+        nowhere,
+    );
+    g.patience = Duration::from_millis(1);
+    assert_eq!(g.root_id(), Err(RemoteError::Offline));
+}
+
+#[test]
+fn a_wait_can_be_broken_off() {
+    let s = Server::start();
+    s.state.lock().unwrap().trouble = 1;
+    let mut g = drive(&s);
+    g.patience = Duration::from_secs(30);
+    let stop = g.stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        stop.store(true, Relaxed)
+    });
+    let t = Instant::now();
+    assert_eq!(g.root_id(), Err(RemoteError::Stopped));
+    assert!(t.elapsed() < Duration::from_secs(3));
+}

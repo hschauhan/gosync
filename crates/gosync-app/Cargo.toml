@@ -10,10 +10,15 @@ name = "gosync"
 path = "src/main.rs"
 
 [dependencies]
+dirs = "7.0.0"
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+fs4 = "1.1.1"
 gosync-core = { path = "../gosync-core" }
+gosync-google = { version = "1.0.0-alpha.1", path = "../gosync-google" }
 notify-rust = { version = "4.19.1", features = ["images"] }
 open = "5.4.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 ksni = { version = "0.3.9", features = ["blocking"] }
@@ -22,5 +27,7 @@ ksni = { version = "0.3.9", features = ["blocking"] }
 tray-icon = "0.29.0"
 
 [dev-dependencies]
+base64 = "0.23.1"
 egui_kittest = "0.38.1"
+sha2 = "0.11.3"
 tempfile = "3.27.0"

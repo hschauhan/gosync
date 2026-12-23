@@ -1,0 +1,216 @@
+//! What GoSync remembers between runs, and where.
+
+use eframe::egui::ThemePreference;
+use gosync_google::{About, Account, ClientKey, Endpoints};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Places and services outside the app. The tests bring their own.
+#[derive(Clone)]
+pub struct Env {
+    pub google: Endpoints,
+    /// Opens a link in the browser.
+    pub open: Arc<dyn Fn(&str) + Send + Sync>,
+    /// For the settings and the sign-in.
+    pub config: PathBuf,
+    /// For the sync record.
+    pub data: PathBuf,
+    /// The synced folder, unless the user chooses another.
+    pub folder: PathBuf,
+    /// Where a key file is likely to be.
+    pub downloads: Option<PathBuf>,
+}
+
+impl Env {
+    /// The usual places on this system.
+    pub fn real() -> Env {
+        let home = dirs::home_dir().unwrap_or_default();
+        Env {
+            google: Endpoints::default(),
+            open: Arc::new(|url| {
+                let _ = open::that_detached(url);
+            }),
+            config: dirs::config_dir()
+                .unwrap_or_else(|| home.join(".config"))
+                .join("gosync"),
+            data: dirs::data_local_dir()
+                .unwrap_or_else(|| home.join(".local/share"))
+                .join("gosync"),
+            folder: home.join("Google Drive"),
+            downloads: dirs::download_dir()
+                .or_else(|| Some(home.join("Downloads"))),
+        }
+    }
+
+    /// The sync record of one account.
+    pub fn record(&self, email: &str) -> PathBuf {
+        let safe: String = email
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "@.-_".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.data.join(format!("{safe}.db"))
+    }
+
+    /// Held while GoSync runs, so that two copies never sync the same folder.
+    pub fn lock(&self) -> io::Result<Option<File>> {
+        private_dir(&self.data)?;
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.data.join("lock"))?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(f)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+/// What the user has chosen. Missing values get their default, so files from
+/// older versions keep working.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The synced folder.
+    pub folder: PathBuf,
+    /// Off: only download, never change Drive.
+    pub two_way: bool,
+    /// Minutes between two passes.
+    pub every_min: u64,
+    pub notify: bool,
+    pub excluded: HashSet<String>,
+    /// The user has chosen folders and pressed Start.
+    pub ready: bool,
+    /// One of `THEMES`.
+    pub theme: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            folder: PathBuf::new(),
+            two_way: false,
+            every_min: 5,
+            notify: true,
+            excluded: HashSet::new(),
+            ready: false,
+            theme: "system".into(),
+        }
+    }
+}
+
+/// The themes and their names in the settings file.
+pub const THEMES: &[(ThemePreference, &str)] = &[
+    (ThemePreference::System, "system"),
+    (ThemePreference::Light, "light"),
+    (ThemePreference::Dark, "dark"),
+];
+
+/// Who is signed in. Kept apart from the settings because it gives access to
+/// the Drive.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignedIn {
+    pub account: Account,
+    pub email: String,
+    pub name: String,
+}
+
+impl SignedIn {
+    /// From a fresh sign-in.
+    pub fn new(account: Account, a: &About) -> SignedIn {
+        SignedIn {
+            account,
+            email: a.email.clone(),
+            name: a.name.clone(),
+        }
+    }
+}
+
+/// Makes a folder that only this user can open.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    fs::set_permissions(
+        dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    Ok(())
+}
+
+/// Written beside the old file and swapped in, readable only by this user.
+fn write(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    private_dir(path.parent().unwrap_or(Path::new(".")))?;
+    let tmp = path.with_extension("new");
+    let _ = fs::remove_file(&tmp);
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp)?;
+    f.write_all(&serde_json::to_vec_pretty(value)?)?;
+    f.sync_all()?;
+    fs::rename(tmp, path)
+}
+
+/// None if the file is missing or damaged.
+fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+impl Env {
+    /// The saved settings, or the defaults.
+    pub fn load_settings(&self) -> Settings {
+        let mut s: Settings =
+            read(&self.config.join("settings.json")).unwrap_or_default();
+        if s.folder.as_os_str().is_empty() {
+            s.folder = self.folder.clone()
+        }
+        s.every_min = s.every_min.clamp(1, 60);
+        s
+    }
+
+    /// Keeps the settings for the next run.
+    pub fn save_settings(&self, s: &Settings) -> io::Result<()> {
+        write(&self.config.join("settings.json"), s)
+    }
+
+    /// Who is signed in, if anybody.
+    pub fn load_account(&self) -> Option<SignedIn> {
+        read(&self.config.join("account.json"))
+    }
+
+    /// Keeps the sign-in for the next run.
+    pub fn save_account(&self, a: &SignedIn) -> io::Result<()> {
+        write(&self.config.join("account.json"), a)
+    }
+
+    /// The user's own app key, if they brought one.
+    pub fn load_key(&self) -> Option<ClientKey> {
+        read(&self.config.join("key.json"))
+    }
+
+    /// Keeps the user's own app key.
+    pub fn save_key(&self, k: &ClientKey) -> io::Result<()> {
+        write(&self.config.join("key.json"), k)
+    }
+
+    /// Forgets the account and its record. The synced files stay.
+    pub fn forget(&self, email: &str) {
+        let _ = fs::remove_file(self.config.join("account.json"));
+        let db = self.record(email);
+        for end in ["", "-wal", "-shm"] {
+            let _ = fs::remove_file(format!("{}{end}", db.display()));
+        }
+    }
+}

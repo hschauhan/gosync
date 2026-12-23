@@ -11,6 +11,8 @@ pub mod pretend;
 pub mod remote;
 pub mod store;
 
-pub use engine::{Deletes, Engine, Mode, Options, Progress, Report, SyncError};
+pub use engine::{
+    Deletes, Engine, FolderInfo, Mode, Options, Progress, Report, SyncError,
+};
 pub use plan::{Action, NameRules};
 pub use remote::{Changes, Kind, Remote, RemoteError, RemoteFile};

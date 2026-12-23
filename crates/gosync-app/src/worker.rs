@@ -1,11 +1,14 @@
 //! Runs the sync engine on its own thread and tells the window about it.
 
 use crate::demo::{self, DemoOp};
+use crate::drives::Drive;
 use crate::icons::Icon;
+use crate::settings::{Env, Settings, SignedIn};
 use gosync_core::pretend::Fake;
 use gosync_core::{
-    Action, Deletes, Engine, Kind, Mode, Options, RemoteError, SyncError,
+    Action, Deletes, Engine, Mode, Options, RemoteError, SyncError,
 };
+use gosync_google::{About, Google};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -21,6 +24,11 @@ pub enum Cmd {
     /// What to do with a large deletion that was held back.
     Deletes(Deletes),
     Exclude(HashSet<String>),
+    /// First run: folders chosen, go.
+    Start {
+        excluded: HashSet<String>,
+        folder: PathBuf,
+    },
     /// Download only, or both ways.
     Mode(Mode),
     /// A button of the demo.
@@ -38,6 +46,10 @@ pub enum Phase {
     Paused,
     /// No connection, or Google wants a break. It goes on by itself.
     Offline,
+    /// Signed in, but the user has not chosen folders yet.
+    Setup,
+    /// Google does not accept the sign-in any more.
+    SignedOut,
     /// The pass could not run at all; see `View::error`.
     Stuck,
 }
@@ -46,6 +58,64 @@ pub enum Phase {
 pub struct Event {
     pub what: Action,
     pub at: Instant,
+}
+
+/// A folder on Drive, with everything below it counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderRow {
+    pub id: String,
+    pub path: String,
+    pub own_bytes: u64,
+    /// Files on Drive that are in the chosen folders and the others.
+    pub files: usize,
+    pub bytes: u64,
+    pub has_folders: bool,
+}
+
+fn add_up(list: Vec<gosync_core::FolderInfo>) -> Vec<FolderRow> {
+    let mut rows: Vec<FolderRow> = list
+        .into_iter()
+        .map(|f| FolderRow {
+            id: f.id,
+            path: f.path,
+            own_bytes: f.bytes,
+            files: f.files,
+            bytes: f.bytes,
+            has_folders: false,
+        })
+        .collect();
+    let index: std::collections::HashMap<String, usize> = rows
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, r)| (r.path.clone(), i))
+        .collect();
+    // Longest paths first, so that each folder is complete before its parent
+    // takes it in.
+    let mut order: Vec<usize> = (1..rows.len()).collect();
+    order
+        .sort_by_key(|i| std::cmp::Reverse(rows[*i].path.matches('/').count()));
+    for i in order {
+        if let Some(&up) = rows[i]
+            .path
+            .rsplit_once('/')
+            .and_then(|(p, _)| index.get(p))
+        {
+            let (files, bytes) = (rows[i].files, rows[i].bytes);
+            rows[up].files += files;
+            rows[up].bytes += bytes;
+            rows[up].has_folders = true;
+        }
+    }
+    // Sorted as a tree: a folder comes right before what is in it.
+    rows.sort_by(|a, b| {
+        a.path
+            .split('/')
+            .map(str::to_lowercase)
+            .cmp(b.path.split('/').map(str::to_lowercase))
+            .then(a.path.cmp(&b.path))
+    });
+    rows
 }
 
 /// Everything the window shows.
@@ -65,15 +135,18 @@ pub struct View {
     /// Changes that stay here because of "Download only".
     pub not_sent: usize,
     pub synced_at: Option<Instant>,
-    pub folders: Vec<(String, String)>,
+    /// The first row stands for files that are in no folder.
+    pub folders: Arc<Vec<FolderRow>>,
     pub excluded: HashSet<String>,
     pub two_way: bool,
     pub notify: bool,
     pub every_min: u64,
     pub folder: PathBuf,
-    /// Files on Drive that are in the chosen folders and the others.
+    pub ready: bool,
     pub files: usize,
-    pub used: u64,
+    pub about: About,
+    /// A pretend Drive, not a real one.
+    pub demo: bool,
     pub offline_demo: bool,
 }
 
@@ -84,7 +157,8 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub struct Worker {
     pub view: Arc<Mutex<View>>,
     paused: Arc<AtomicBool>,
-    quitting: Arc<AtomicBool>,
+    /// Breaks off whatever is being transferred.
+    halt: Arc<AtomicBool>,
     send: Sender<Cmd>,
     thread: Option<JoinHandle<()>>,
 }
@@ -118,34 +192,91 @@ pub fn describe(a: &Action) -> Option<(Icon, &'static str, &str)> {
 }
 
 impl Worker {
-    pub fn start(drive: Fake, home: PathBuf, wake: Wake) -> Worker {
-        let folder = home.join("Google Drive");
-        let view = Arc::new(Mutex::new(View {
+    /// Syncs with the pretend Drive.
+    pub fn demo(drive: Fake, home: PathBuf, wake: Wake) -> Worker {
+        let view = View {
             two_way: true,
+            ready: true,
+            demo: true,
+            folder: home.join("Google Drive"),
             notify: true,
             every_min: 5,
-            folder,
             ..Default::default()
-        }));
+        };
+        let play = Some(drive.clone());
+        Worker::start(
+            Drive::Demo(drive),
+            home.join("record.db"),
+            view,
+            play,
+            Default::default(),
+            wake,
+        )
+    }
+
+    /// Syncs with the user's Google Drive.
+    pub fn google(
+        env: &Env,
+        who: &SignedIn,
+        s: &Settings,
+        wake: Wake,
+    ) -> Worker {
+        let g = Google::new(who.account.clone(), env.google.clone());
+        let halt = g.stop.clone();
+        let view = View {
+            two_way: s.two_way,
+            ready: s.ready,
+            folder: s.folder.clone(),
+            notify: s.notify,
+            every_min: s.every_min,
+            excluded: s.excluded.clone(),
+            about: About {
+                name: who.name.clone(),
+                email: who.email.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Worker::start(
+            Drive::Google(Box::new(g)),
+            env.record(&who.email),
+            view,
+            None,
+            halt,
+            wake,
+        )
+    }
+
+    /// Starts the thread. `play` is the pretend Drive in the demo, so that its
+    /// buttons can change it.
+    fn start(
+        drive: Drive,
+        record: PathBuf,
+        view: View,
+        play: Option<Fake>,
+        halt: Arc<AtomicBool>,
+        wake: Wake,
+    ) -> Worker {
+        let view = Arc::new(Mutex::new(view));
         let (send, recv) = channel();
         let mut w = Worker {
             view: view.clone(),
             paused: Default::default(),
-            quitting: Default::default(),
+            halt,
             send,
             thread: None,
         };
-        let (paused, quitting) = (w.paused.clone(), w.quitting.clone());
+        let (paused, halt) = (w.paused.clone(), w.halt.clone());
         w.thread = Some(std::thread::spawn(move || {
             Loop {
-                drive,
-                home,
+                record,
                 view,
+                play,
                 paused,
-                quitting,
+                halt,
                 wake,
             }
-            .run(recv)
+            .run(drive, recv)
         }));
         w
     }
@@ -169,6 +300,7 @@ impl Worker {
     /// Pauses, also in the middle of a transfer, or goes on.
     pub fn pause(&self, on: bool) {
         self.paused.store(on, Relaxed);
+        self.halt.store(on, Relaxed);
         self.view().phase = if on { Phase::Paused } else { Phase::Idle };
         if !on {
             self.send(Cmd::Sync);
@@ -188,7 +320,7 @@ impl Worker {
 impl Drop for Worker {
     /// Breaks off the transfers, and waits until the record is closed.
     fn drop(&mut self) {
-        self.quitting.store(true, Relaxed);
+        self.halt.store(true, Relaxed);
         self.send(Cmd::Quit);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -198,11 +330,11 @@ impl Drop for Worker {
 
 /// What the thread works with.
 struct Loop {
-    drive: Fake,
-    home: PathBuf,
+    record: PathBuf,
     view: Arc<Mutex<View>>,
+    play: Option<Fake>,
     paused: Arc<AtomicBool>,
-    quitting: Arc<AtomicBool>,
+    halt: Arc<AtomicBool>,
     wake: Wake,
 }
 
@@ -213,23 +345,30 @@ impl Loop {
         (self.wake)();
     }
 
-    fn run(self, recv: Receiver<Cmd>) {
-        let folder = self.view.lock().unwrap().folder.clone();
+    /// Opens the record with the settings from the view.
+    fn open(&self, drive: Drive) -> Result<Engine<Drive>, SyncError> {
+        let v = self.view.lock().unwrap();
         let options = Options {
-            mode: Mode::TwoWay,
+            mode: if v.two_way {
+                Mode::TwoWay
+            } else {
+                Mode::DownloadOnly
+            },
+            excluded: v.excluded.clone(),
             ..Default::default()
         };
-        let made = std::fs::create_dir_all(&folder)
-            .map_err(SyncError::from)
-            .and_then(|()| {
-                Engine::new(
-                    self.drive.clone(),
-                    &self.home.join("record.db"),
-                    &folder,
-                    options,
-                )
-            });
-        let mut engine = match made {
+        if self.play.is_some() {
+            std::fs::create_dir_all(&v.folder)?
+        }
+        if let Some(d) = self.record.parent() {
+            std::fs::create_dir_all(d)?
+        }
+        Engine::new(drive, &self.record, &v.folder, options)
+    }
+
+    /// The life of the thread: a pass when one is due, and commands in between.
+    fn run(self, drive: Drive, recv: Receiver<Cmd>) {
+        let mut engine = match self.open(drive) {
             Ok(e) => e,
             Err(e) => {
                 return self.set(|v| {
@@ -241,7 +380,12 @@ impl Loop {
         loop {
             if Instant::now() >= due {
                 if !self.paused.load(Relaxed) {
-                    self.pass(&mut engine);
+                    let ready = self.view.lock().unwrap().ready;
+                    if ready {
+                        self.pass(&mut engine)
+                    } else {
+                        self.prepare(&mut engine)
+                    }
                 }
                 let v = self.view.lock().unwrap();
                 // Seconds until the next pass. Offline: soon. A limit at
@@ -249,7 +393,7 @@ impl Loop {
                 let wait = if v.phase == Phase::Offline {
                     30
                 } else {
-                    v.every_min * 60
+                    v.every_min.max(1) * 60
                 };
                 due = Instant::now() + Duration::from_secs(wait);
             }
@@ -273,11 +417,32 @@ impl Loop {
                         engine.options.excluded = ids.clone();
                         self.set(|v| v.excluded = ids);
                     }
-                    Cmd::Demo(op) => {
-                        demo::play(op, &self.drive, &folder);
+                    Cmd::Start { excluded, folder } => {
+                        // Made only here: a folder that vanishes later must not
+                        // come back empty.
+                        if let Err(e) = std::fs::create_dir_all(&folder) {
+                            let why = format!("{}: {e}", folder.display());
+                            self.set(|v| v.error = why);
+                            continue;
+                        }
+                        engine.options.excluded = excluded.clone();
+                        engine.set_folder(&folder);
                         self.set(|v| {
-                            v.offline_demo = self.drive.d().fail_in.is_some()
+                            (v.excluded, v.folder, v.ready, v.phase) =
+                                (excluded, folder, true, Phase::Idle)
                         });
+                    }
+                    Cmd::Demo(op) => {
+                        if let Some(fake) = &self.play {
+                            demo::play(
+                                op,
+                                fake,
+                                &self.view.lock().unwrap().folder.clone(),
+                            );
+                            self.set(|v| {
+                                v.offline_demo = fake.d().fail_in.is_some()
+                            });
+                        }
                     }
                     Cmd::Quit => return,
                 }
@@ -285,13 +450,46 @@ impl Loop {
         }
     }
 
-    fn pass(&self, engine: &mut Engine<Fake>) {
+    /// Lists the Drive, so that the user can choose what to sync.
+    fn prepare(&self, engine: &mut Engine<Drive>) {
+        self.set(|v| (v.phase, v.error) = (Phase::Setup, String::new()));
+        let result = engine.folders();
+        let about = engine.remote.about();
+        self.set(|v| {
+            if let Some(a) = about {
+                v.about = a
+            }
+            match result {
+                Ok(f) => v.folders = Arc::new(add_up(f)),
+                Err(e) => self.failed(v, e),
+            }
+        });
+    }
+
+    /// Shows why a pass ended early.
+    fn failed(&self, v: &mut View, e: SyncError) {
+        v.phase = match e {
+            _ if self.paused.load(Relaxed) => Phase::Paused,
+            SyncError::Stopped | SyncError::Remote(RemoteError::Stopped) => {
+                Phase::Idle
+            }
+            SyncError::Remote(RemoteError::Offline) => Phase::Offline,
+            SyncError::Remote(RemoteError::SignedOut) => Phase::SignedOut,
+            e => {
+                v.error = e.to_string();
+                Phase::Stuck
+            }
+        };
+    }
+
+    /// One complete pass, with everything the window shows about it.
+    fn pass(&self, engine: &mut Engine<Drive>) {
         self.set(|v| {
             v.phase = Phase::Syncing;
             v.progress = None;
         });
         let (view, wake) = (self.view.clone(), self.wake.clone());
-        let (paused, quitting) = (self.paused.clone(), self.quitting.clone());
+        let halt = self.halt.clone();
         let mut before: Option<(usize, Action)> = None;
         let log = |v: &mut View, a: Action| {
             if describe(&a).is_some() {
@@ -318,29 +516,36 @@ impl Loop {
             before = Some((p.done, p.next.clone()));
             *last2.lock().unwrap() = before.clone();
             wake();
-            !paused.load(Relaxed) && !quitting.load(Relaxed)
+            !halt.load(Relaxed)
         }));
         let result = engine.sync();
         engine.progress = None;
         let folders = if result.is_ok() {
-            engine.folders().ok()
+            engine.folders().ok().map(add_up)
         } else {
             None
         };
-        let live = self.drive.d().live();
-        let (files, used) = (
-            live.iter().filter(|f| f.kind == Kind::File).count(),
-            live.iter().map(|f| f.size).sum(),
-        );
-        let mut message = None;
+        let about = if result.is_ok() {
+            engine.remote.about()
+        } else {
+            None
+        };
+        let (mut message, mut ok) = (None, false);
         self.set(|v| {
             v.progress = None;
             v.error.clear();
-            (v.files, v.used) = (files, used);
-            if let Some(f) = folders {
-                v.folders = f
+            if let Some(a) = about {
+                v.about = a
             }
-            v.phase = match &result {
+            if let Some(f) = folders {
+                v.files = f
+                    .iter()
+                    .filter(|r| !r.path.contains('/'))
+                    .map(|r| r.files)
+                    .sum();
+                v.folders = Arc::new(f);
+            }
+            match result {
                 Ok(r) => {
                     if let Some((n, a)) = last.lock().unwrap().take() {
                         if r.done.len() > n {
@@ -382,26 +587,22 @@ impl Loop {
                         format!("{}: {why}", describe(a).map_or("", |d| d.2))
                     }));
                     v.synced_at = Some(Instant::now());
-                    Phase::Idle
+                    v.phase = if self.paused.load(Relaxed) {
+                        Phase::Paused
+                    } else {
+                        Phase::Idle
+                    };
+                    ok = true;
                 }
-                Err(SyncError::Stopped) if self.paused.load(Relaxed) => {
-                    Phase::Paused
-                }
-                Err(SyncError::Stopped) => Phase::Idle,
-                Err(SyncError::Remote(RemoteError::Offline)) => Phase::Offline,
-                Err(e) => {
-                    v.error = e.to_string();
-                    Phase::Stuck
-                }
-            };
-            if self.paused.load(Relaxed) {
-                v.phase = Phase::Paused
+                Err(e) => self.failed(v, e),
             }
             if !v.notify {
                 message = None
             }
         });
-        if result.is_ok() {
+        // An answer to a large deletion counts once. The next one is asked
+        // about again.
+        if ok {
             engine.options.deletes = Deletes::Ask;
         }
         if let Some((note, text)) = message.filter(|_| !cfg!(test)) {

@@ -41,6 +41,10 @@ pub enum RemoteError {
     AlreadyExists,
     /// The change token is too old: a full listing is needed.
     TokenExpired,
+    /// The user has to sign in again.
+    SignedOut,
+    /// The user asked to stop in the middle of a transfer.
+    Stopped,
     Other(String),
 }
 
@@ -55,6 +59,8 @@ impl fmt::Display for RemoteError {
             RemoteError::TokenExpired => {
                 write!(f, "the change token has expired")
             }
+            RemoteError::SignedOut => write!(f, "signed out of the drive"),
+            RemoteError::Stopped => write!(f, "stopped"),
             RemoteError::Other(s) => write!(f, "{s}"),
         }
     }
