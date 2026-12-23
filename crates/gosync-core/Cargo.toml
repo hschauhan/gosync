@@ -1,0 +1,13 @@
+[package]
+name = "gosync-core"
+version = "1.0.0-alpha.1"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "The sync engine of GoSync. Knows nothing about Google or any GUI."
+
+[dependencies]
+md-5 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"

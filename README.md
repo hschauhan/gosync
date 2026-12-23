@@ -1,42 +1,49 @@
-                                      GOSYNC
+<img src="assets/GoSyncIcon-64.png" alt="" align="left" hspace="8">
 
-GoSync is an open source Google Drive client for Linux written in python language.
-It's not perfect yet but it does the job. GoSync is released under GNU GPL version 2.0.
+# GoSync
 
-What it does?
-=============
-It syncs everything from the Google Drive. By default, the sync is turned on. You can pause
-it by clicking "Pause/Resume Sync" menu item. GoSync also monitors for the file changes
-in the local mirror directory. When a new file is created in local mirror, it is
-immediately uploaded to the Google Drive.
+A Google Drive sync client, being rewritten in Rust to replace the Python version.
+Meant for FreeBSD, Linux, Windows and macOS.
 
-GoSync does the sync every 10 minutes. It is not configurable right now. This is called
-as "regular sync".
+**Status: not usable yet.** The sync engine works against a pretend Drive in the
+tests. It cannot talk to Google yet, and there is no window or tray icon.
+So far it has only been built and tested on FreeBSD.
 
-There are some limitations as of now:
-1. You cannot choose which directories to sync. It just syncs everything.
-2. While its calculating the drive usage, the progress is not shown. If the usage of drive is high, it takes time to calculate the total categorical usage.
+| Part | State |
+|---|---|
+| Sync engine (`crates/gosync-core`) | working, tested |
+| Google Drive connection (API v3) | next |
+| Tray icon and window, with the original icons (`assets/`) | after that |
+| Choosing which folders to sync | after that |
 
-This will be fixed in future versions.
+The Python version (0.53) is kept in the branch `python-0.x`.
 
-Installation
-============
-Starting from version 0.3, GoSync is available for installation via pip (including all dependencies). Simply run:
+## How it keeps files safe
 
-pip install GoSync
+- It remembers how every file looked when both sides last agreed, so it can tell
+  "edited here" from "changed on Drive".
+- If a file was changed on both sides, both versions are kept.
+- An edit wins over a deletion.
+- Deleted files go to Drive's trash, or to `.gosync/trash` in the synced folder.
+  That folder is not emptied automatically yet.
+- Downloads replace the old file only once they are complete and verified.
+- Deleting more than 10 items and a fifth of everything waits for approval.
+- If the synced folder is missing or its disk is not mounted, nothing happens.
+- It starts in download-only mode, which never changes anything on Drive.
 
-If you want to: 
+One gap cannot be closed fully: Drive has no "replace only if unchanged". If a file
+is edited on Drive in the instant between the last check and an upload, the upload
+wins. The other version should still be in Drive's version history.
 
-1. install the latest source from GitHub
-1. enable Google Drive API
+## Tests
 
-please use the following procedure :
+    cargo test --release
 
-https://github.com/arentoine/gosync/wiki
+`tests/random.rs` makes random edits on both sides with crashes, lost connections
+and edits in the middle of a sync, then checks that both sides match and that no
+text was lost. Set `GOSYNC_RUNS=30000` for a longer run.
 
-Requests
-========
-Please help in improving this project. You can send me patches at hschauhan at nulltrace dot org. If you
-can't write the code and you find something more or something non-functional, please create a bug on github
-page. I will see if I can fix that as soon as possible. Since I work on this project in my free time, I
-can't tell when exactly I will be able to honor your request. But rest assured I will.
+## License
+
+GPL version 2 or later, see `LICENSE`.
+Copyright (c) 2015 - 2026 Himanshu Chauhan, Alain Robillard

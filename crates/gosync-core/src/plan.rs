@@ -1,0 +1,704 @@
+//! Deciding what to do. Pure functions: nothing here touches a disk or a
+//! network.
+//!
+//! The plan is a list of phases. The engine runs the first phase that has
+//! something to do, looks at everything again, and repeats until nothing is
+//! left.
+
+use crate::local::{join, name, parent, within, Local, LocalEntry};
+use crate::remote::{Kind, RemoteFile};
+use crate::store::{Base, BaseEntry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+/// One step towards making both sides the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Both sides already match: only record it.
+    Adopt { id: String, path: String },
+    /// Drop the record only; the next round treats what is left as new.
+    Forget { id: String, path: String },
+    /// Makes a folder here that is new on Drive.
+    MakeLocalFolder { id: String, path: String },
+    /// Makes a folder on Drive that is new here.
+    MakeRemoteFolder { path: String },
+    /// Repeats a move or rename that was done on Drive.
+    MoveLocal { id: String, to: String },
+    /// Repeats a move or rename that was done here.
+    MoveRemote { id: String, to: String },
+    /// Gets a new file, or a new version of one, from Drive.
+    Download { id: String, path: String },
+    /// Sends a file that is not on Drive yet.
+    UploadNew { path: String },
+    /// Sends a new version of a file.
+    UploadEdit { id: String, path: String },
+    /// Moves to `.gosync/trash`.
+    TrashLocal { id: String, path: String },
+    /// Moves to Drive's trash.
+    TrashRemote { id: String, path: String },
+    /// Renames the local copy, so that both versions are kept.
+    KeepBoth { path: String },
+}
+
+impl Action {
+    /// Whether Drive is changed by this. Not done in download-only mode.
+    pub fn changes_remote(&self) -> bool {
+        use Action::*;
+        matches!(
+            self,
+            MakeRemoteFolder { .. }
+                | MoveRemote { .. }
+                | UploadNew { .. }
+                | UploadEdit { .. }
+                | TrashRemote { .. }
+        )
+    }
+
+    /// Whether something disappears on one side.
+    pub fn deletes(&self) -> bool {
+        matches!(self, Action::TrashLocal { .. } | Action::TrashRemote { .. })
+    }
+}
+
+/// What the local system cannot store.
+#[derive(Clone, Copy, Debug)]
+pub struct NameRules {
+    /// "A.txt" and "a.txt" are the same file (Windows, macOS).
+    pub ignore_case: bool,
+    /// Windows has more characters and names that are not allowed.
+    pub windows: bool,
+}
+
+impl Default for NameRules {
+    fn default() -> Self {
+        NameRules {
+            ignore_case: cfg!(any(windows, target_os = "macos")),
+            windows: cfg!(windows),
+        }
+    }
+}
+
+impl NameRules {
+    /// Two names with the same key cannot be in one folder.
+    fn key(&self, name: &str) -> String {
+        if self.ignore_case {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        }
+    }
+
+    /// Why a file with this name cannot be stored here, if that is so.
+    fn problem(&self, name: &str) -> Option<&'static str> {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains(['/', '\0'])
+        {
+            return Some("this name cannot be used on a computer");
+        }
+        if name.len() > 255 {
+            return Some("the name is too long");
+        }
+        if self.windows {
+            // Windows reserves CON, COM1 and so on, with any ending.
+            let stem = name
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .trim_end()
+                .to_ascii_uppercase();
+            let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                || (stem.len() == 4
+                    && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                    && stem.ends_with(|c: char| c.is_ascii_digit()));
+            if device
+                || name.ends_with(['.', ' '])
+                || name.contains(|c: char| c < ' ' || "<>:\"\\|?*".contains(c))
+            {
+                return Some("Windows does not allow this name");
+            }
+        }
+        None
+    }
+}
+
+/// Where an item on Drive belongs locally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    /// At this path.
+    At(String),
+    /// Exists, but cannot be placed locally. Never touched, never "deleted".
+    Held,
+    /// In the trash, or deleted.
+    Gone,
+}
+
+/// Drive as a tree of paths.
+#[derive(Debug, Default)]
+pub struct RemoteView {
+    /// The ID of what should be at each path.
+    pub by_path: BTreeMap<String, String>,
+    /// The state of every item by ID.
+    pub state: HashMap<String, State>,
+    /// The IDs in each folder.
+    pub children: HashMap<String, Vec<String>>,
+    /// What cannot be synced, in words for the user.
+    pub issues: Vec<String>,
+}
+
+impl RemoteView {
+    /// Turns the flat list of items into paths, from the root down. Drive
+    /// allows things that a file system does not, such as two files with one
+    /// name in a folder. Those are left alone and reported.
+    pub fn build(
+        mirror: &HashMap<String, RemoteFile>,
+        root: &str,
+        base: &Base,
+        rules: NameRules,
+    ) -> RemoteView {
+        let mut v = RemoteView::default();
+        for f in mirror.values().filter(|f| !f.trashed && f.id != root) {
+            if let Some(p) = &f.parent {
+                v.children.entry(p.clone()).or_default().push(f.id.clone());
+            }
+        }
+        let mut queue =
+            VecDeque::from([(root.to_string(), Some(String::new()))]);
+        while let Some((folder, at)) = queue.pop_front() {
+            let mut kids: Vec<&RemoteFile> = v
+                .children
+                .get(&folder)
+                .into_iter()
+                .flatten()
+                .map(|id| &mirror[id])
+                .collect();
+            // Of several items with one name, the one we already sync keeps it.
+            let here = |f: &RemoteFile| at.as_ref().map(|p| join(p, &f.name));
+            kids.sort_by_key(|f| {
+                let b = base.by_id(&f.id);
+                (
+                    !b.is_some_and(|b| Some(&b.path) == here(f).as_ref()),
+                    b.is_none(),
+                    f.id.clone(),
+                )
+            });
+            let mut used = HashSet::new();
+            for f in kids {
+                if v.state.contains_key(&f.id) {
+                    continue;
+                }
+                let mut state = State::Held;
+                if let Some(path) = here(f) {
+                    let own = at.as_deref() == Some("")
+                        && rules.key(&f.name) == crate::local::OWN_DIR;
+                    if f.kind == Kind::Other {
+                    } else if let Some(why) = rules.problem(&f.name) {
+                        v.issues.push(format!("{path}: {why}"));
+                    } else if own || crate::local::ignored(&f.name) {
+                    } else if f.kind == Kind::File && f.md5.is_none() {
+                        v.issues.push(format!(
+                            "{path}: Drive gives no checksum for this file"
+                        ));
+                    } else if !used.insert(rules.key(&f.name)) {
+                        v.issues.push(format!(
+                            "{path}: another item in this Drive folder has the \
+                                same name"
+                        ));
+                    } else {
+                        v.by_path.insert(path.clone(), f.id.clone());
+                        state = State::At(path);
+                    }
+                }
+                if f.kind == Kind::Folder {
+                    let next = if let State::At(p) = &state {
+                        Some(p.clone())
+                    } else {
+                        None
+                    };
+                    queue.push_back((f.id.clone(), next));
+                }
+                v.state.insert(f.id.clone(), state);
+            }
+        }
+        // Not reachable from the root: in the trash, or somewhere we cannot
+        // see.
+        for id in mirror.keys().filter(|id| *id != root) {
+            if v.state.contains_key(id) {
+                continue;
+            }
+            let (mut at, mut steps, mut gone) = (Some(id.clone()), 0, false);
+            while let Some(f) = at.as_ref().and_then(|i| mirror.get(i)) {
+                steps += 1;
+                if f.trashed || steps > 1000 {
+                    gone = f.trashed;
+                    break;
+                }
+                at = f.parent.clone();
+            }
+            if !gone && base.path_of.contains_key(id) {
+                v.issues.push(format!(
+                    "{}: no longer inside My Drive, left alone",
+                    base.path_of[id]
+                ));
+            }
+            v.state.insert(
+                id.clone(),
+                if gone { State::Gone } else { State::Held },
+            );
+        }
+        v.issues.sort();
+        v
+    }
+
+    /// The state of an item. One we know nothing about is left alone.
+    pub fn state(&self, id: &str) -> &State {
+        self.state.get(id).unwrap_or(&State::Held)
+    }
+}
+
+/// What has to be done, in order.
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub phases: Vec<Vec<Action>>,
+    /// Last resort for renames that block each other; one at a time.
+    pub untangle: Option<Action>,
+    /// Files and folders this pass would delete on either side.
+    pub deletions: usize,
+}
+
+/// What a plan is made from, with the questions that come up on the way.
+struct Planner<'a> {
+    base: &'a Base,
+    mirror: &'a HashMap<String, RemoteFile>,
+    view: &'a RemoteView,
+    local: &'a Local,
+    root: &'a str,
+    /// Paths that are part of a local move being sent to Drive.
+    moving: BTreeSet<String>,
+}
+
+/// Whether this holds for the path itself or for any folder above it.
+fn any_above(set: impl Fn(&str) -> bool, path: &str) -> bool {
+    let mut p = path;
+    while !p.is_empty() {
+        if set(p) {
+            return true;
+        }
+        p = parent(p);
+    }
+    false
+}
+
+/// Everything below a folder, in the order of the paths.
+fn below<'m, T>(
+    map: &'m BTreeMap<String, T>,
+    top: &str,
+) -> impl Iterator<Item = (&'m String, &'m T)> {
+    let start = format!("{top}/");
+    map.range(start.clone()..)
+        .take_while(move |(p, _)| p.starts_with(&start))
+}
+
+impl<'a> Planner<'a> {
+    /// We could not look at it, so we cannot say anything about it.
+    fn unreadable(&self, path: &str) -> bool {
+        any_above(|p| self.local.unreadable.contains_key(p), path)
+    }
+
+    /// Not to be touched in this round.
+    fn skip(&self, path: &str) -> bool {
+        any_above(|p| self.moving.contains(p), path) || self.unreadable(path)
+    }
+
+    /// The file at this path, if there is one here.
+    fn local_file(&self, path: &str) -> Option<&'a LocalEntry> {
+        self.local.entries.get(path).filter(|e| !e.is_dir)
+    }
+
+    /// Whether there is a folder at this path here.
+    fn local_dir(&self, path: &str) -> bool {
+        self.local.entries.get(path).is_some_and(|e| e.is_dir)
+    }
+
+    /// Where a Drive item belongs, if it can be placed here.
+    fn at(&self, id: &str) -> Option<&'a str> {
+        match self.view.state(id) {
+            State::At(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    /// The folder exists on both sides, at this same path.
+    fn ready(&self, dir: &str) -> bool {
+        dir.is_empty()
+            || self
+                .base
+                .by_path
+                .get(dir)
+                .is_some_and(|b| b.is_dir && self.at(&b.id) == Some(dir))
+                && self.local_dir(dir)
+    }
+
+    /// Not in the base and not on Drive: it appeared here.
+    fn new_locally(&self, path: &str) -> bool {
+        !self.base.by_path.contains_key(path)
+            && !self.view.by_path.contains_key(path)
+    }
+
+    /// Ready now, or as soon as the new folders above it exist on Drive too.
+    fn soon_ready(&self, dir: &str) -> bool {
+        let mut d = dir;
+        while !d.is_empty() && self.new_locally(d) && self.local_dir(d) {
+            d = parent(d);
+        }
+        self.ready(d)
+    }
+
+    /// Renamed or moved on Drive itself, not just carried along by its folder.
+    fn moved_on_drive(&self, b: &BaseEntry) -> bool {
+        let Some(f) = self.mirror.get(&b.id) else {
+            return false;
+        };
+        let pid = f.parent.as_deref().unwrap_or("");
+        let was = if pid == self.root {
+            Some("")
+        } else {
+            self.base.path_of.get(pid).map(String::as_str)
+        };
+        self.at(&b.id).is_some()
+            && (f.name != name(&b.path) || was != Some(parent(&b.path)))
+    }
+}
+
+/// Compares the two sides with the base and lists the steps that make them the
+/// same. When there is doubt, nothing is deleted.
+pub fn plan(
+    base: &Base,
+    mirror: &HashMap<String, RemoteFile>,
+    view: &RemoteView,
+    local: &Local,
+    root: &str,
+) -> Plan {
+    use Action::*;
+    let mut p = Planner {
+        base,
+        mirror,
+        view,
+        local,
+        root,
+        moving: BTreeSet::new(),
+    };
+    let mut out = Plan::default();
+
+    // Files that are new here, by content: how local moves are recognised.
+    let mut fresh: HashMap<(&str, u64), Vec<&str>> = HashMap::new();
+    for (path, e) in &local.entries {
+        if !e.is_dir && e.size > 0 && p.new_locally(path) && !p.unreadable(path)
+        {
+            fresh.entry((&e.md5, e.size)).or_default().push(path);
+        }
+    }
+
+    // Phase 0: folders renamed or moved locally.
+    let mut moves = vec![];
+    for b in base.by_path.values().filter(|b| b.is_dir) {
+        // A folder that vanished together with the one above it moves along
+        // with that one.
+        let topmost =
+            parent(&b.path).is_empty() || p.local_dir(parent(&b.path));
+        if local.entries.contains_key(&b.path)
+            || !topmost
+            || p.skip(&b.path)
+            || p.at(&b.id) != Some(&b.path)
+        {
+            continue;
+        }
+        let files: Vec<_> = below(&base.by_path, &b.path)
+            .filter(|(_, f)| !f.is_dir && f.size > 0)
+            .collect();
+        // Every file of the vanished folder votes for the place where the same
+        // file turned up. With more than half of the votes it was a move.
+        let mut votes: BTreeMap<&str, usize> = BTreeMap::new();
+        for (path, f) in &files {
+            let tail = &path[b.path.len()..];
+            for cand in
+                fresh.get(&(f.md5.as_str(), f.size)).into_iter().flatten()
+            {
+                if let Some(dir) =
+                    cand.strip_suffix(tail).filter(|d| !d.is_empty())
+                {
+                    *votes.entry(dir).or_default() += 1;
+                }
+            }
+        }
+        let best = votes.into_iter().max_by_key(|(_, n)| *n);
+        if let Some((dir, n)) = best {
+            let dir = dir.to_string();
+            let home = parent(&dir).to_string();
+            if n * 2 > files.len()
+                && p.new_locally(&dir)
+                && !p.skip(&dir)
+                && p.soon_ready(&home)
+            {
+                if p.ready(&home) {
+                    moves.push(MoveRemote {
+                        id: b.id.clone(),
+                        to: dir.clone(),
+                    });
+                }
+                p.moving.insert(b.path.clone());
+                p.moving.insert(dir);
+            }
+        }
+    }
+    out.phases.push(moves);
+
+    // Phase 1: new folders, parents first.
+    let mut folders = vec![];
+    let mut made: HashSet<&str> = HashSet::new();
+    let mut paths: BTreeSet<&str> = view
+        .by_path
+        .iter()
+        .filter(|(_, id)| {
+            mirror[*id].kind == Kind::Folder && !base.path_of.contains_key(*id)
+        })
+        .map(|(path, _)| path.as_str())
+        .collect();
+    paths.extend(
+        local
+            .entries
+            .iter()
+            .filter(|(path, e)| e.is_dir && p.new_locally(path))
+            .map(|(path, _)| path.as_str()),
+    );
+    for path in paths {
+        if p.skip(path)
+            || base.by_path.contains_key(path)
+            || !(p.ready(parent(path)) || made.contains(parent(path)))
+        {
+            continue;
+        }
+        let Some(id) = view.by_path.get(path) else {
+            folders.push(MakeRemoteFolder { path: path.into() });
+            made.insert(path);
+            continue;
+        };
+        let (id, to) = (id.clone(), path.to_string());
+        match local.entries.get(path) {
+            None => folders.push(MakeLocalFolder { id, path: to }),
+            Some(e) if e.is_dir => folders.push(Adopt { id, path: to }),
+            Some(_) => {
+                folders.push(KeepBoth { path: to });
+                continue;
+            }
+        }
+        made.insert(path);
+    }
+    out.phases.push(folders);
+
+    // Phase 2: moves.
+    let mut moves = vec![];
+    for b in base.by_path.values() {
+        if p.skip(&b.path) || !p.moved_on_drive(b) {
+            continue;
+        }
+        let to = p.at(&b.id).unwrap().to_string();
+        if !local
+            .entries
+            .get(&b.path)
+            .is_some_and(|e| e.is_dir == b.is_dir)
+        {
+            moves.push(Forget {
+                id: b.id.clone(),
+                path: b.path.clone(),
+            });
+        } else if p.skip(&to) {
+        } else if p.ready(parent(&to))
+            && !within(&to, &b.path)
+            && !base.by_path.contains_key(&to)
+        {
+            moves.push(if local.entries.contains_key(&to) {
+                KeepBoth { path: to }
+            } else {
+                MoveLocal {
+                    id: b.id.clone(),
+                    to,
+                }
+            });
+        } else if out.untangle.is_none() && !b.path.contains(".gosync-moving-")
+        {
+            // Two items want each other's name. One of them gets a name in
+            // between, unless the other cannot move at all.
+            let stuck = base.by_path.get(&to).is_some_and(|o| {
+                p.unreadable(&o.path) || view.state(&o.id) == &State::Held
+            });
+            if !stuck {
+                let to = format!("{}.gosync-moving-{}", name(&b.path), b.id);
+                out.untangle = Some(MoveLocal {
+                    id: b.id.clone(),
+                    to,
+                });
+            }
+        }
+    }
+    for b in base.by_path.values().filter(|b| !b.is_dir && b.size > 0) {
+        let same = mirror
+            .get(&b.id)
+            .is_some_and(|f| f.md5.as_deref() == Some(&b.md5));
+        if !same
+            || local.entries.contains_key(&b.path)
+            || p.skip(&b.path)
+            || p.at(&b.id) != Some(&b.path)
+        {
+            continue;
+        }
+        let cands = fresh
+            .get(&(b.md5.as_str(), b.size))
+            .into_iter()
+            .flatten()
+            .filter(|c| !p.skip(c));
+        // Of several copies, prefer the one that kept its name.
+        let best = cands
+            .min_by_key(|c| (name(c) != name(&b.path), **c))
+            .map(|c| c.to_string());
+        if let Some(to) = best {
+            let home = parent(&to);
+            if p.ready(home) {
+                moves.push(MoveRemote {
+                    id: b.id.clone(),
+                    to: to.clone(),
+                });
+            } else if !p.soon_ready(home) {
+                continue;
+            }
+            p.moving.insert(b.path.clone());
+            p.moving.insert(to);
+        }
+    }
+    out.phases.push(moves);
+
+    // Phase 3: file contents.
+    let mut files = vec![];
+    for b in base.by_path.values().filter(|b| !b.is_dir) {
+        let (id, path) = (b.id.clone(), b.path.clone());
+        if p.skip(&path) {
+            continue;
+        }
+        let here = p.local_file(&path);
+        // Compared with what both sides last agreed on.
+        let edited_here = here.is_some_and(|e| e.md5 != b.md5);
+        match view.state(&b.id) {
+            State::Held => {}
+            State::Gone if here.is_none() || edited_here => {
+                files.push(Forget { id, path })
+            }
+            State::Gone => files.push(TrashLocal { id, path }),
+            State::At(at) if *at != path => {}
+            State::At(_) => {
+                let there = mirror[&b.id].md5.as_deref().unwrap_or("");
+                let edited_there = there != b.md5;
+                match here {
+                    // Deleted here, but edited there: the edit wins. Without a
+                    // record it is a new file from Drive and is downloaded.
+                    None if edited_there => files.push(Forget { id, path }),
+                    None => files.push(TrashRemote { id, path }),
+                    Some(e)
+                        if edited_here && edited_there && e.md5 == there =>
+                    {
+                        files.push(Adopt { id, path })
+                    }
+                    Some(_) if edited_here && edited_there => {
+                        files.push(Forget { id, path })
+                    }
+                    Some(_) if edited_here => {
+                        files.push(UploadEdit { id, path })
+                    }
+                    Some(_) if edited_there => {
+                        files.push(Download { id, path })
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    for (path, id) in &view.by_path {
+        let f = &mirror[id];
+        if f.kind != Kind::File
+            || base.path_of.contains_key(id)
+            || base.by_path.contains_key(path)
+            || p.skip(path)
+            || !p.ready(parent(path))
+        {
+            continue;
+        }
+        let (id, to) = (id.clone(), path.clone());
+        files.push(match local.entries.get(path) {
+            None => Download { id, path: to },
+            Some(e) if !e.is_dir && Some(&e.md5) == f.md5.as_ref() => {
+                Adopt { id, path: to }
+            }
+            Some(_) => KeepBoth { path: to },
+        });
+    }
+    for (path, e) in &local.entries {
+        if !e.is_dir
+            && p.new_locally(path)
+            && !p.skip(path)
+            && p.ready(parent(path))
+        {
+            files.push(UploadNew { path: path.clone() });
+        }
+    }
+    out.deletions = files.iter().filter(|a| a.deletes()).count();
+    out.phases.push(files);
+
+    // Phase 4: folders that are gone on one side, deepest first.
+    let mut folders = vec![];
+    for b in base.by_path.values().rev().filter(|b| b.is_dir) {
+        let (id, path) = (b.id.clone(), b.path.clone());
+        if p.skip(&path) {
+            continue;
+        }
+        let here = p.local_dir(&path);
+        match view.state(&b.id) {
+            State::Gone if !here => folders.push(Forget { id, path }),
+            State::Gone => {
+                out.deletions += 1;
+                let mut kids = below(&local.entries, &path)
+                    .map(|(k, _)| k)
+                    .filter(|k| parent(k) == path)
+                    .peekable();
+                if kids.peek().is_none() {
+                    if below(&local.unreadable, &path).next().is_none() {
+                        folders.push(TrashLocal { id, path });
+                    }
+                // Something here was never on Drive. The folder stays, and goes
+                // up as a new one.
+                } else if kids.any(|k| !base.by_path.contains_key(k)) {
+                    folders.push(Forget { id, path });
+                }
+            }
+            State::At(at) if *at == path && !here => {
+                out.deletions += 1;
+                match view.children.get(&b.id) {
+                    None => folders.push(TrashRemote { id, path }),
+                    // Something new, or moved in from elsewhere: the folder is
+                    // still in use.
+                    Some(kids)
+                        if kids.iter().any(|k| {
+                            base.path_of
+                                .get(k)
+                                .is_none_or(|was| parent(was) != path)
+                        }) =>
+                    {
+                        folders.push(Forget { id, path })
+                    }
+                    Some(_) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out.phases.push(folders);
+    out
+}
