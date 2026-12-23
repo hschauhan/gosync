@@ -6,7 +6,7 @@ use crate::icons::{self, Icon};
 use crate::settings::{Env, Settings, SignedIn, THEMES};
 use crate::theme::*;
 use crate::tray::{Look, Tray, TrayEvent};
-use crate::welcome::{folder_tree, Signing};
+use crate::welcome::{folder_tree, DriveOff, Signing};
 use crate::worker::{describe, Cmd, Phase, View, Wake, Worker};
 use eframe::egui::{self, *};
 use gosync_core::{Action, Deletes, Mode};
@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The pages in the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,10 @@ pub struct Gui {
     pub who: Option<SignedIn>,
     /// A sign-in that is waiting for the browser.
     pub signing: Option<Signing>,
+    /// Signed in, but Google Drive is not switched on for the key.
+    pub drive_off: Option<DriveOff>,
+    /// The dialog for the key file, while it is open.
+    pub chooser: Option<crate::chooser::Chooser>,
     /// Shown in a card until the user presses OK.
     pub problem: String,
     /// On the page for the user's own Google key.
@@ -79,8 +83,9 @@ pub struct Gui {
     pub hide_frames: u8,
 }
 
-fn ago(t: Instant) -> String {
-    match t.elapsed().as_secs() {
+/// How long ago something was, in words.
+pub fn ago(secs: u64) -> String {
+    match secs {
         0..=9 => "just now".into(),
         s @ 10..=59 => format!("{s} seconds ago"),
         s @ 60..=119 => format!("{} minute ago", s / 60),
@@ -107,7 +112,7 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
 /// Headline and explanation for the state we are in.
 fn headline(v: &View) -> (String, String) {
     let last = v.synced_at.map_or("Not synced yet".into(), |t| {
-        format!("Last synced {}", ago(t))
+        format!("Last synced {}", ago(t.elapsed().as_secs()))
     });
     match v.phase {
         Phase::Syncing => match &v.progress {
@@ -167,6 +172,8 @@ impl Gui {
             wake,
             who: None,
             signing: None,
+            drive_off: None,
+            chooser: None,
             problem: String::new(),
             own_key: false,
             key_text: String::new(),
@@ -295,7 +302,7 @@ impl Gui {
     /// Draws one frame: the welcome, the first choices, or the sidebar and a
     /// page.
     pub fn draw(&mut self, ui: &mut Ui) {
-        self.poll_sign_in();
+        self.poll_sign_in(ui.ctx());
         let p = pal(ui);
         let ready = self.worker.as_ref().map(|w| w.view().ready);
         if ready != Some(true) {
@@ -738,7 +745,7 @@ impl Gui {
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             ui.label(
-                                RichText::new(ago(e.at))
+                                RichText::new(ago(e.at.elapsed().as_secs()))
                                     .size(12.0)
                                     .color(p.dim),
                             );
@@ -1143,6 +1150,7 @@ mod tests {
     use crate::theme;
     use egui_kittest::{kittest::Queryable, Harness};
     use std::sync::Arc;
+    use std::time::Instant;
 
     struct App {
         h: Harness<'static, Gui>,
@@ -1409,7 +1417,7 @@ mod tests {
         assert!(a.sees("No warranty"));
         a.click("Sign in with Google"); // no key in this build: the guide opens
         assert!(a.sees("Your own Google key"));
-        a.click("Use this key and sign in");
+        a.click("Use this");
         assert!(a.sees("A client ID ends with"));
         a.click("OK");
         std::fs::write(
@@ -1421,7 +1429,18 @@ mod tests {
         )
         .unwrap();
         a.h.run_steps(2);
-        a.click("Use the key file in Downloads");
+        s.state.lock().unwrap().drive_off = true;
+        a.click("Choose a file");
+        a.click("Up one folder");
+        assert_eq!(a.h.state().chooser.as_ref().unwrap().dir(), a.dir.path());
+        a.click("Cancel");
+        assert!(a.sees("Use the key file in Downloads"));
+        a.click("Choose a file");
+        a.click("client_secret_1.json");
+        a.until("Drive is off", |g| g.drive_off.is_some());
+        assert!(a.sees("One more step: switch on Google Drive"));
+        // no second sign-in, no click
+        s.state.lock().unwrap().drive_off = false;
         a.until("folders", |g| {
             g.worker.is_some() && !g.w().view().folders.is_empty()
         });

@@ -7,6 +7,7 @@ use eframe::egui::*;
 pub enum Icon {
     Cloud,
     Folder,
+    File,
     Person,
     Sliders,
     Down,
@@ -44,6 +45,18 @@ pub fn draw(p: &Painter, centre: Pos2, size: f32, icon: Icon, ink: Color32) {
         p.add(Shape::line(pts, pen));
     };
     match icon {
+        Icon::File => {
+            line(&[
+                (14.0, 3.0),
+                (6.0, 3.0),
+                (6.0, 21.0),
+                (18.0, 21.0),
+                (18.0, 7.0),
+                (14.0, 3.0),
+                (14.0, 7.0),
+                (18.0, 7.0),
+            ]);
+        }
         Icon::Cloud => {
             line(&[(7.0, 19.0), (17.5, 19.0)]);
             arc(7.0, 14.5, 4.5, 90.0, 262.0);

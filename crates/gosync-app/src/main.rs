@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod art;
+mod chooser;
 mod demo;
 mod drives;
 mod icons;
@@ -125,6 +126,7 @@ fn main() -> eframe::Result {
                     "account" => gui.page = ui::Page::Account,
                     "settings" => gui.page = ui::Page::Settings,
                     "key" => gui.own_key = true,
+                    "choose" => gui.choose_file(),
                     "setup" => gui.w().view().ready = false, // with --demo
                     "dark" => cc.egui_ctx.set_theme(egui::Theme::Dark),
                     "light" => cc.egui_ctx.set_theme(egui::Theme::Light),

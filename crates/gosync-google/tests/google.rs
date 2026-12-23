@@ -69,11 +69,11 @@ fn browser(
                 me.code("good", &q["code_challenge"], &q["redirect_uri"]);
                 assert!(visit(&q["redirect_uri"], "code=evil&state=wrong")
                     .contains("404"));
-                assert!(visit(
-                    &q["redirect_uri"],
-                    &answer(&q["state"], "good")
-                )
-                .contains("200"));
+                let real = answer(&q["state"], "good");
+                assert!(visit(&q["redirect_uri"], &real).contains("200"));
+                // loading the page again, also after the sign-in is over
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert!(visit(&q["redirect_uri"], &real).contains("200"));
             });
         },
         &AtomicBool::new(false),
@@ -128,6 +128,50 @@ fn not_signing_in() {
         sign_in(&key(), &s.endpoints(), |_| {}, &AtomicBool::new(true)),
         Err(SignInError::Cancelled)
     );
+}
+
+#[test]
+fn an_old_tab_gets_an_explanation() {
+    let s = Server::start();
+    let (send, recv) = std::sync::mpsc::channel();
+    let r = sign_in(
+        &key(),
+        &s.endpoints(),
+        |url| send.send(pairs(url.split_once('?').unwrap().1)).unwrap(),
+        &AtomicBool::new(true),
+    );
+    assert_eq!(r, Err(SignInError::Cancelled));
+    let q = recv.recv().unwrap();
+    assert!(
+        visit(&q["redirect_uri"], &format!("state={}&code=x", q["state"]))
+            .contains("out of date")
+    );
+}
+
+#[test]
+fn drive_not_switched_on() {
+    let s = Server::start();
+    let a = browser(&s, |state, code| format!("state={state}&code={code}"))
+        .unwrap();
+    s.state.lock().unwrap().drive_off = true;
+    let mut g = Google::new(a, s.endpoints());
+    assert_eq!(
+        g.about(),
+        Err(RemoteError::Other(gosync_google::DRIVE_OFF.into()))
+    );
+    s.state.lock().unwrap().drive_off = false;
+    assert!(g.about().is_ok());
+    let page = |id: &str| {
+        ClientKey {
+            id: id.into(),
+            secret: None,
+        }
+        .drive_page()
+    };
+    let numbered = page("123-ab.apps.googleusercontent.com");
+    assert!(numbered.ends_with("?project=123"));
+    assert!(page("x&y-ab.apps.googleusercontent.com")
+        .ends_with("drive.googleapis.com"));
 }
 
 #[test]

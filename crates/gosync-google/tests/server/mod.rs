@@ -31,6 +31,8 @@ pub struct State {
     pub scope: String,
     pub revoked: bool,
     pub full: bool,
+    /// The Drive API is not enabled for the app key.
+    pub drive_off: bool,
     /// Accept a sign-in token for this many requests, then ask for a new one.
     pub token_uses: u32,
     pub hits: Vec<String>,
@@ -257,6 +259,9 @@ impl Server {
         match st.tokens.get_mut(&token) {
             Some(n) if *n > 0 => *n -= 1,
             _ => return refuse(401, "authError"),
+        }
+        if st.drive_off {
+            return refuse(403, "accessNotConfigured");
         }
         let reply = self.drive(&mut st, &r, kind == 5);
         match (kind, reply) {

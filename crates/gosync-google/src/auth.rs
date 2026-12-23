@@ -1,14 +1,13 @@
 //! Signing in with Google in the user's own browser (OAuth for desktop apps,
 //! with PKCE). GoSync never sees the password.
 
-use crate::text::{decode, query};
+use crate::door::Wait;
+use crate::text::query;
 use crate::Endpoints;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
-use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -32,6 +31,18 @@ impl ClientKey {
             id: id.into(),
             secret: option_env!("GOSYNC_CLIENT_SECRET").map(Into::into),
         })
+    }
+
+    /// Google's page for switching on Drive for this key. The key's ID starts
+    /// with the project's number.
+    pub fn drive_page(&self) -> String {
+        let number =
+            self.id.split('-').next().filter(|n| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+            });
+        let page = "https://console.cloud.google.com/apis/library/\
+            drive.googleapis.com";
+        number.map_or(page.into(), |n| format!("{page}?project={n}"))
     }
 
     /// From the file Google offers for download, or just the client ID.
@@ -222,16 +233,12 @@ pub fn sign_in(
     open: impl FnOnce(&str),
     cancel: &AtomicBool,
 ) -> Result<Account, SignInError> {
-    let other = |e: std::io::Error| SignInError::Other(e.to_string());
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(other)?;
-    listener.set_nonblocking(true).map_err(other)?;
-    let back = format!(
-        "http://127.0.0.1:{}",
-        listener.local_addr().map_err(other)?.port()
-    );
     // `state` proves that an answer belongs to this sign-in. Only its hash goes
     // along for `verifier`, so whoever sees the address cannot use the code.
     let (verifier, state) = (random()?, random()?);
+    let wait =
+        Wait::new(&state).map_err(|e| SignInError::Other(e.to_string()))?;
+    let back = wait.address();
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
     open(&format!(
         "{}?{}",
@@ -258,16 +265,9 @@ pub fn sign_in(
         if start.elapsed() > Duration::from_secs(600) {
             return Err(SignInError::TimedOut);
         }
-        match listener.accept() {
-            Ok((s, _)) => {
-                if let Some(r) = visitor(s, &state) {
-                    break r?;
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100))
-            }
-            Err(e) => return Err(other(e)),
+        if let Ok(answer) = wait.answer.recv_timeout(Duration::from_millis(100))
+        {
+            break answer?;
         }
     };
 
@@ -302,83 +302,6 @@ pub fn sign_in(
         key: key.clone(),
         refresh_token,
     })
-}
-
-/// One browser request. None if it is not the answer we wait for.
-fn visitor(
-    mut s: TcpStream,
-    state: &str,
-) -> Option<Result<String, SignInError>> {
-    let _ = s.set_nonblocking(false);
-    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-    let (mut buf, mut chunk) = (vec![], [0u8; 2048]);
-    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 32_768 {
-        match s.read(&mut chunk) {
-            Ok(n) if n > 0 => buf.extend(&chunk[..n]),
-            _ => break,
-        }
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let path = text
-        .strip_prefix("GET ")
-        .and_then(|t| t.split(' ').next())
-        .unwrap_or("");
-    let args: Vec<(String, String)> = path
-        .split_once('?')
-        .map_or("", |p| p.1)
-        .split('&')
-        .filter_map(|p| p.split_once('='))
-        .map(|(k, v)| (k.into(), decode(v)))
-        .collect();
-    let arg = |k: &str| args.iter().find(|a| a.0 == k).map(|a| a.1.clone());
-    // Anyone on this computer can connect here. Only Google's answer knows the
-    // state.
-    if arg("state").as_deref() != Some(state) {
-        let _ = s.write_all(
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: \
-                close\r\n\r\n",
-        );
-        return None;
-    }
-    let result = match (arg("code"), arg("error")) {
-        (Some(c), _) => Ok(c),
-        (_, Some(e)) if e == "access_denied" => Err(SignInError::Declined),
-        (_, e) => Err(SignInError::Other(format!(
-            "Google reported a problem: {}",
-            e.unwrap_or_default()
-        ))),
-    };
-    let (head, line) = match &result {
-        Ok(_) => (
-            "Almost done",
-            "You can close this page and go back to GoSync.",
-        ),
-        Err(_) => (
-            "Not signed in",
-            "You can close this page. GoSync tells you more.",
-        ),
-    };
-    let page = format!(
-        "<!doctype html><meta charset=utf-8><meta name=viewport \
-            content='width=device-width'><title>GoSync</title><body \
-            style='margin:0; min-height:100vh; display:grid; \
-            place-items:center; font:17px system-ui, sans-serif; \
-            background:#fbf8f6; color:#26201c'><main \
-            style='text-align:center; padding:48px 56px; \
-            border-radius:20px; color:#fff; \
-            background:linear-gradient(110deg, #b83a08, #e86a22)'><h1 \
-            style='margin:0 0 8px;font-size:30px'>{head}</h1><p \
-            style='margin:0'>{line}</p></main>"
-    );
-    let _ = write!(
-        s,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html; \
-            charset=utf-8\r\nContent-Length: {}\r\nReferrer-Policy: \
-            no-referrer\r\nCache-Control: no-store\r\nConnection: \
-            close\r\n\r\n{page}",
-        page.len()
-    );
-    Some(result)
 }
 
 /// Tells Google to forget the sign-in. True if it did.

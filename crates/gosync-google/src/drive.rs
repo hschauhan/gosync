@@ -99,6 +99,9 @@ pub struct Google {
     pub patience: Duration,
 }
 
+/// The error text when the key may not use Drive yet.
+pub const DRIVE_OFF: &str = "Google Drive is not switched on for this key";
+
 /// For answers that are not what Google promises.
 fn odd(_: impl std::fmt::Debug) -> RemoteError {
     RemoteError::Other(
@@ -142,9 +145,7 @@ fn problem(status: u16, body: &[u8]) -> RemoteError {
         (403, "storageQuotaExceeded") => {
             RemoteError::Other("your Google Drive is full".into())
         }
-        (403, "accessNotConfigured") => RemoteError::Other(
-            "the Google Drive API is not switched on for this app key".into(),
-        ),
+        (403, "accessNotConfigured") => RemoteError::Other(DRIVE_OFF.into()),
         (403, "insufficientFilePermissions") => {
             RemoteError::Other("you may not change this file on Drive".into())
         }

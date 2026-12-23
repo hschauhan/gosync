@@ -1,11 +1,12 @@
 //! Google sign-in and the parts of the Google Drive API (v3) that GoSync needs.
 
 pub mod auth;
+mod door;
 mod drive;
 mod text;
 
 pub use auth::{sign_in, Account, ClientKey, SignInError};
-pub use drive::{About, Google};
+pub use drive::{About, Google, DRIVE_OFF};
 
 /// Where Google lives. The tests point this at a server of their own.
 #[derive(Clone, Debug)]

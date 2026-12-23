@@ -1,25 +1,30 @@
 //! Before the first sync: signing in, the user's own key, and choosing folders.
 
 use crate::art::Cloud;
+use crate::chooser::{Choice, Chooser};
 use crate::icons::{self, Icon};
 use crate::settings::SignedIn;
 use crate::theme::*;
 use crate::ui::{count, size, Gui};
 use crate::worker::{Cmd, FolderRow, Phase, Worker};
 use eframe::egui::*;
-use gosync_google::{sign_in, ClientKey, Google, SignInError};
+use gosync_core::remote::RemoteError;
+use gosync_google::{
+    sign_in, Account, ClientKey, Google, SignInError, DRIVE_OFF,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where Google lets people make a key of their own.
 const PERSONAL: &str =
     "https://console.cloud.google.com/auth/overview/personal";
-const DRIVE_API: &str =
-    "https://console.cloud.google.com/apis/library/drive.googleapis.com";
+/// How often to look whether Drive has been switched on for the key.
+const LOOK_AGAIN: Duration =
+    Duration::from_secs(if cfg!(test) { 0 } else { 10 });
 
 /// A sign-in going on in the browser.
 pub struct Signing {
@@ -27,7 +32,34 @@ pub struct Signing {
     cancel: Arc<AtomicBool>,
     /// The link, in case no browser opened.
     url: Arc<Mutex<String>>,
-    answer: Receiver<Result<SignedIn, String>>,
+    answer: Receiver<Answer>,
+}
+
+enum Answer {
+    Yes(SignedIn),
+    /// Signed in, but Google Drive is not switched on for the key.
+    DriveOff(Account),
+    /// It did not work. An empty text: the user cancelled it.
+    No(String),
+}
+
+/// Signed in, and waiting for the user to switch on Drive.
+pub struct DriveOff {
+    account: Account,
+    /// When Google was last asked whether Drive is on.
+    looked: Instant,
+    answer: Option<Receiver<Answer>>,
+}
+
+/// Asks Google whose Drive it is.
+fn look(account: Account, ep: gosync_google::Endpoints) -> Answer {
+    match Google::new(account.clone(), ep).about() {
+        Ok(about) => Answer::Yes(SignedIn::new(account, &about)),
+        Err(RemoteError::Other(e)) if e == DRIVE_OFF => {
+            Answer::DriveOff(account)
+        }
+        Err(e) => Answer::No(e.to_string()),
+    }
 }
 
 impl Drop for Signing {
@@ -238,24 +270,17 @@ impl Gui {
                     (env.open)(to);
                 },
                 &c,
-            )
-            .map_err(|e| {
-                if e == SignInError::Cancelled {
-                    String::new()
-                } else {
-                    e.to_string()
-                }
-            });
-            let result = result.and_then(|account| {
-                let about = Google::new(account.clone(), env.google.clone())
-                    .about()
-                    .map_err(|e| e.to_string())?;
-                Ok(SignedIn::new(account, &about))
-            });
+            );
+            let result = match result {
+                Ok(account) => look(account, env.google.clone()),
+                Err(SignInError::Cancelled) => Answer::No(String::new()),
+                Err(e) => Answer::No(e.to_string()),
+            };
             let _ = send.send(result);
             wake();
         });
         self.problem.clear();
+        self.drive_off = None;
         self.signing = Some(Signing {
             cancel,
             url,
@@ -298,24 +323,114 @@ impl Gui {
     }
 
     /// Looks for news from the browser. Called on every frame.
-    pub fn poll_sign_in(&mut self) {
+    pub fn poll_sign_in(&mut self, ctx: &Context) {
         if self.closing.as_ref().is_some_and(|c| c.is_finished()) {
             self.closing = None
         }
-        let Some(answer) =
+        let mut news = None;
+        if let Some(a) =
             self.signing.as_ref().and_then(|s| s.answer.try_recv().ok())
-        else {
-            return;
-        };
-        self.signing = None;
-        match answer {
-            Ok(who) => self.signed_in(who),
-            Err(e) => self.problem = e,
+        {
+            self.signing = None;
+            // The browser is in front now, but the story goes on here.
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                UserAttentionType::Informational,
+            ));
+            news = Some(a);
+        } else if let Some(d) = &mut self.drive_off {
+            if let Some(a) = d.answer.as_ref().and_then(|a| a.try_recv().ok()) {
+                // A lost connection is no reason to start over.
+                news = Some(if let Answer::No(_) = a {
+                    Answer::DriveOff(d.account.clone())
+                } else {
+                    a
+                });
+            } else if d.answer.is_none() && d.looked.elapsed() >= LOOK_AGAIN {
+                let (send, answer) = channel();
+                let (account, ep, wake) = (
+                    d.account.clone(),
+                    self.env.google.clone(),
+                    self.wake.clone(),
+                );
+                std::thread::spawn(move || {
+                    let _ = send.send(look(account, ep));
+                    wake();
+                });
+                d.answer = Some(answer);
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        match news {
+            Some(Answer::Yes(who)) => {
+                self.drive_off = None;
+                self.signed_in(who)
+            }
+            Some(Answer::DriveOff(account)) => {
+                self.drive_off = Some(DriveOff {
+                    account,
+                    looked: Instant::now(),
+                    answer: None,
+                })
+            }
+            Some(Answer::No(e)) => self.problem = e,
+            None => {}
+        }
+    }
+
+    /// Asks the user to switch on Drive for the key.
+    fn drive_off_card(&mut self, ui: &mut Ui) {
+        let Some(d) = &self.drive_off else { return };
+        let (page, p) = (d.account.key.drive_page(), pal(ui));
+        let mut stop = false;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                badge(ui, Icon::Cloud, p.accent, 48.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        RichText::new("One more step: switch on Google Drive")
+                            .font(bold(20.0))
+                            .color(p.text),
+                    );
+                    ui.label(
+                        "You are signed in, but your key may not use Google \
+                            Drive yet. Open Google's page and press \
+                            \"Enable\".",
+                    );
+                });
+            });
+            ui.horizontal(|ui| {
+                if primary(ui, "Open Google's page").clicked() {
+                    (self.env.open)(&page)
+                }
+                if ui.button("Copy the link").clicked() {
+                    ui.ctx().copy_text(page.clone())
+                }
+                stop = ui.button("Cancel").clicked();
+            });
+            ui.horizontal(|ui| {
+                ui.add(Spinner::new().size(18.0).color(ORANGE));
+                dim(
+                    ui,
+                    "GoSync goes on by itself as soon as Drive is on. Google \
+                        can take a few minutes.",
+                );
+            });
+        });
+        if stop {
+            self.drive_off = None
         }
     }
 
     /// The card shown while the browser is open. True if there is one.
     pub fn signing_card(&mut self, ui: &mut Ui) -> bool {
+        if self.drive_off.is_some() {
+            self.drive_off_card(ui);
+            return true;
+        }
         let Some(s) = &self.signing else { return false };
         let url = s.url.lock().unwrap().clone();
         let mut stop = false;
@@ -377,6 +492,9 @@ impl Gui {
     pub fn welcome(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         ui.spacing_mut().item_spacing.y = 14.0;
+        if self.own_key {
+            return self.own_key_page(ui);
+        }
         let (r, _) = ui.allocate_exact_size(
             vec2(ui.available_width(), 196.0),
             Sense::hover(),
@@ -453,139 +571,136 @@ impl Gui {
                 }
             });
         });
-        if self.own_key {
-            self.own_key_card(ui);
+        let text = if has_key {
+            "Use a different Google key"
         } else {
-            let text = if has_key {
-                "Use a different Google key"
-            } else {
-                "Use my own Google key"
-            };
-            if ui
-                .add(
-                    Button::new(RichText::new(text).color(p.accent))
-                        .frame(false),
-                )
-                .clicked()
-            {
-                self.own_key = true
-            }
+            "Use my own Google key"
+        };
+        if ui
+            .add(Button::new(RichText::new(text).color(p.accent)).frame(false))
+            .clicked()
+        {
+            self.own_key = true
         }
         disclaimer(ui);
     }
 
-    fn own_key_card(&mut self, ui: &mut Ui) {
+    /// Opens the dialog for the key file.
+    pub fn choose_file(&mut self) {
+        self.chooser =
+            Some(Chooser::new(self.env.downloads.clone(), dirs::home_dir()));
+    }
+
+    /// Explains how to get a key from Google, and takes it.
+    fn own_key_page(&mut self, ui: &mut Ui) {
         let p = pal(ui);
-        let mut found = None;
-        if let Some(path) = ui.input(|i| {
-            i.raw.dropped_files.first().map(|f| f.path().to_path_buf())
-        }) {
-            self.key_text = path.display().to_string();
-        }
-        card(ui, |ui| {
-            heading(ui, "Your own Google key");
+        let mut found = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .first()
+                .map(|f| f.path().display().to_string())
+        });
+        title(
+            ui,
+            "Your own Google key",
             if ClientKey::builtin().is_none() {
-                dim(
-                    ui,
-                    "This copy of GoSync has no key of its own yet, so it \
-                        needs one from you. It is free, and you only do \
-                        this once.",
+                "This copy of GoSync has no key of its own yet, so it needs \
+                    one from you. It is free, and you only do this once."
+            } else {
+                "GoSync then uses your key instead of its own."
+            },
+        );
+        self.problem_card(ui);
+        let step = |ui: &mut Ui, n: &str, head: &str, text: &str| {
+            ui.horizontal(|ui| {
+                let (r, _) =
+                    ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 17.0, p.soft);
+                ui.painter().text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    n,
+                    bold(16.0),
+                    p.accent,
                 );
-            }
-            let step = |ui: &mut Ui,
-                        n: &str,
-                        text: &str,
-                        link: Option<(&str, &str)>,
-                        open: &dyn Fn(&str)| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui
-                        .allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 14.0, p.soft);
-                    ui.painter().text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        n,
-                        bold(14.0),
-                        p.accent,
-                    );
-                    ui.with_layout(
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            if let Some((name, url)) = link {
-                                if ui.button(name).clicked() {
-                                    open(url)
-                                }
-                            }
-                            ui.with_layout(
-                                Layout::left_to_right(Align::Center),
-                                |ui| ui.add(Label::new(text).wrap()),
-                            );
-                        },
-                    );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    heading(ui, head);
+                    dim(ui, text);
                 });
-            };
-            let open = self.env.open.clone();
+            });
+        };
+        card(ui, |ui| {
             step(
                 ui,
                 "1",
-                "Create a personal app on Google's page, with the account \
-                    whose Drive you want to sync. If it asks for a type, \
-                    choose \"Desktop app\".",
-                Some(("Open Google's page", PERSONAL)),
-                &*open,
+                "Make a key",
+                "Use the Google account whose Drive you want to sync. If \
+                    Google asks for a type, choose \"Desktop app\". Then \
+                    download the key file (.json).",
             );
+            if ui.button("Open Google's page").clicked() {
+                (self.env.open)(PERSONAL)
+            }
+        });
+        card(ui, |ui| {
             step(
                 ui,
                 "2",
-                "Switch on the Google Drive API for it.",
-                Some(("Open the Drive API", DRIVE_API)),
-                &*open,
+                "Load the key file",
+                "Choose the file you downloaded, or drop it on this window. \
+                    Your browser then opens for the sign-in.",
             );
-            step(
-                ui,
-                "3",
-                "Download the key file, or copy the client ID. Google shows \
-                    the secret only once.",
-                None,
-                &*open,
-            );
-            step(
-                ui,
-                "4",
-                "Drop the file on this window, or paste its path or the client \
-                    ID here:",
-                None,
-                &*open,
-            );
-            let edit = TextEdit::singleline(&mut self.key_text)
-                .hint_text("something.apps.googleusercontent.com")
-                .desired_width(f32::INFINITY)
-                .margin(Margin::symmetric(10, 8));
-            let label = ui
-                .label(
-                    RichText::new("Client ID or key file")
-                        .size(12.0)
-                        .color(p.dim),
-                )
-                .id;
-            ui.add(edit).labelled_by(label);
+            let ready = self.env.downloads.as_deref().and_then(newest_key_file);
             ui.horizontal_wrapped(|ui| {
-                if primary(ui, "Use this key and sign in").clicked() {
-                    found = Some(self.key_text.clone())
-                }
-                if let Some(f) =
-                    self.env.downloads.as_deref().and_then(newest_key_file)
-                {
-                    if ui
-                        .button("Use the key file in Downloads")
+                if let Some(f) = &ready {
+                    if primary(ui, "Use the key file in Downloads")
                         .on_hover_text(f.display().to_string())
                         .clicked()
                     {
                         found = Some(f.display().to_string());
                     }
                 }
+                let clicked = if ready.is_some() {
+                    ui.button("Choose a file")
+                } else {
+                    primary(ui, "Choose a file")
+                }
+                .clicked();
+                if clicked {
+                    self.choose_file();
+                }
+            });
+            let label = ui
+                .label(
+                    RichText::new("Or paste the client ID")
+                        .size(12.0)
+                        .color(p.dim),
+                )
+                .id;
+            ui.horizontal(|ui| {
+                let edit = TextEdit::singleline(&mut self.key_text)
+                    .hint_text("something.apps.googleusercontent.com")
+                    .desired_width(ui.available_width() - 110.0)
+                    .margin(Margin::symmetric(10, 8))
+                    .background_color(p.soft);
+                ui.add(edit).labelled_by(label);
+                if ui.button("Use this").clicked() {
+                    found = Some(self.key_text.clone())
+                }
             });
         });
+        if ui.button("Back").clicked() {
+            self.own_key = false
+        }
+        match self.chooser.as_mut().map(|c| c.show(ui.ctx())) {
+            Some(Choice::Closed) => self.chooser = None,
+            Some(Choice::File(f)) => {
+                self.chooser = None;
+                found = Some(f.display().to_string())
+            }
+            _ => {}
+        }
         // a download may arrive
         ui.ctx().request_repaint_after(Duration::from_secs(2));
         if let Some(text) = found {
@@ -594,6 +709,7 @@ impl Gui {
             }) {
                 Ok(k) => {
                     self.key_text.clear();
+                    self.chooser = None;
                     self.own_key = false;
                     self.begin_sign_in(k);
                 }
@@ -707,7 +823,8 @@ impl Gui {
             ui.add(
                 TextEdit::singleline(&mut self.where_to)
                     .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 8)),
+                    .margin(Margin::symmetric(10, 8))
+                    .background_color(p.soft),
             )
             .labelled_by(label);
             if std::fs::read_dir(&to).is_ok_and(|mut d| d.next().is_some()) {
