@@ -5,16 +5,20 @@
 A Google Drive sync client, being rewritten in Rust to replace the Python version.
 Meant for FreeBSD, Linux, Windows and macOS.
 
-**Status: not usable yet.** The sync engine works against a pretend Drive in the
-tests. It cannot talk to Google yet, and there is no window or tray icon.
+**Status: demo only.** The window, the tray icon and the sync engine work, but only
+with a pretend Drive and made-up files. It cannot talk to Google yet.
 So far it has only been built and tested on FreeBSD.
+
+    cargo run --release            # the window; closing it leaves the tray icon
+    cargo run --release -- --hidden
 
 | Part | State |
 |---|---|
 | Sync engine (`crates/gosync-core`) | working, tested |
 | Google Drive connection (API v3) | next |
-| Tray icon and window, with the original icons (`assets/`) | after that |
-| Choosing which folders to sync | after that |
+| Window and tray icon (`crates/gosync-app`) | working as a demo |
+| Choosing which folders to sync | working |
+| Windows and macOS | written for, never tried |
 
 The Python version (0.53) is kept in the branch `python-0.x`.
 
@@ -44,6 +48,8 @@ and edits in the middle of a sync, then checks that both sides match and that no
 text was lost. Set `GOSYNC_RUNS=30000` for a longer run.
 
 ## License
+
+The Noto Sans fonts in `assets/fonts` are under the SIL Open Font License, see `OFL.txt` there.
 
 GPL version 2 or later, see `LICENSE`.
 Copyright (c) 2015 - 2026 Himanshu Chauhan, Alain Robillard

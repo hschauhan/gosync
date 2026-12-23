@@ -25,9 +25,30 @@ pub struct Options {
     pub mode: Mode,
     pub names: NameRules,
     /// Deleting more than this many items, and more than a fifth of
-    /// everything, needs `allow_deletes`.
+    /// everything, is a large deletion.
     pub delete_limit: usize,
-    pub allow_deletes: bool,
+    pub deletes: Deletes,
+    /// IDs of Drive folders that are not synced. Copies already here stay.
+    pub excluded: HashSet<String>,
+}
+
+/// What to do with deletions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Deletes {
+    /// Hold back large deletions and report them.
+    Ask,
+    Allow,
+    /// Bring back whatever is missing on one side.
+    Restore,
+}
+
+/// Passed to `Engine::progress` before every step.
+#[derive(Clone, Debug)]
+pub struct Progress {
+    pub done: usize,
+    /// Can grow: new work may turn up on the way.
+    pub total: usize,
+    pub next: Action,
 }
 
 impl Default for Options {
@@ -36,7 +57,8 @@ impl Default for Options {
             mode: Mode::DownloadOnly,
             names: NameRules::default(),
             delete_limit: 10,
-            allow_deletes: false,
+            deletes: Deletes::Ask,
+            excluded: HashSet::new(),
         }
     }
 }
@@ -55,6 +77,8 @@ pub enum SyncError {
     FolderMissing(PathBuf),
     /// Signed in to another account than the one this record is for.
     OtherAccount,
+    /// `Engine::progress` asked to stop.
+    Stopped,
     /// Only in tests: stands for a crash.
     Interrupted,
 }
@@ -73,6 +97,7 @@ impl fmt::Display for SyncError {
             SyncError::OtherAccount => {
                 write!(f, "this folder belongs to a different Drive account")
             }
+            SyncError::Stopped => write!(f, "stopped"),
             SyncError::Interrupted => write!(f, "interrupted"),
         }
     }
@@ -109,7 +134,7 @@ pub struct Report {
     /// Items that cannot be synced, and why.
     pub issues: Vec<String>,
     /// Deletions held back until the user agrees.
-    pub held_deletions: usize,
+    pub held: Vec<Action>,
     /// Local changes not sent because of `Mode::DownloadOnly`.
     pub not_sent: usize,
 }
@@ -139,6 +164,8 @@ pub struct Engine<R: Remote> {
     root_id: String,
     /// Checksums of files that are not in the base yet.
     cache: local::HashCache,
+    /// Called before every step; returning false stops the pass safely.
+    pub progress: Option<Box<dyn FnMut(Progress) -> bool + Send>>,
     /// Tests return true to stop at a step, as a crash would.
     pub crash: Option<Box<dyn FnMut() -> bool + Send>>,
 }
@@ -166,6 +193,7 @@ impl<R: Remote> Engine<R> {
             root: folder.to_path_buf(),
             root_id: String::new(),
             cache: HashMap::new(),
+            progress: None,
             crash: None,
         })
     }
@@ -190,27 +218,41 @@ impl<R: Remote> Engine<R> {
                 &self.root_id,
             );
             let total = plan.deletions + deleted;
-            let too_many = !self.options.allow_deletes
+            let too_many = self.options.deletes == Deletes::Ask
                 && total > self.options.delete_limit
                 && total * 5 > now.base.by_path.len() + deleted;
-            report.held_deletions = if too_many { plan.deletions } else { 0 };
+            report.held.clear();
             report.not_sent = 0;
 
             let mut todo = vec![];
+            let mut later = 0;
             for phase in plan.phases {
+                // Only the first phase with something to do runs now. The later
+                // ones are planned again once it is done.
+                let current = todo.is_empty();
                 for a in phase {
+                    let a = match a {
+                        Action::TrashLocal { id, path }
+                        | Action::TrashRemote { id, path }
+                            if self.options.deletes == Deletes::Restore =>
+                        {
+                            Action::Forget { id, path }
+                        }
+                        a => a,
+                    };
                     if a.changes_remote()
                         && self.options.mode == Mode::DownloadOnly
                     {
                         report.not_sent += 1;
-                    } else if !(a.deletes() && too_many)
-                        && !skip.contains(&format!("{a:?}"))
-                    {
-                        todo.push(a);
+                    } else if a.deletes() && too_many {
+                        report.held.push(a);
+                    } else if !skip.contains(&format!("{a:?}")) {
+                        if current {
+                            todo.push(a)
+                        } else {
+                            later += 1
+                        }
                     }
-                }
-                if !todo.is_empty() {
-                    break;
                 }
             }
             if todo.is_empty() && !too_many && report.failed.is_empty() {
@@ -229,7 +271,18 @@ impl<R: Remote> Engine<R> {
                 );
                 return Ok(report);
             }
-            for a in todo {
+            let planned = todo.len();
+            for (i, a) in todo.into_iter().enumerate() {
+                if let Some(tell) = &mut self.progress {
+                    let done = report.done.len();
+                    if !tell(Progress {
+                        done,
+                        total: done + planned - i + later,
+                        next: a.clone(),
+                    }) {
+                        return Err(SyncError::Stopped);
+                    }
+                }
                 match self.run(&a, &now) {
                     Ok(Done) => {
                         deleted += a.deletes() as usize;
@@ -311,6 +364,25 @@ impl<R: Remote> Engine<R> {
         Ok(())
     }
 
+    /// All Drive folders, as (ID, path), whether synced or not.
+    pub fn folders(&mut self) -> Result<Vec<(String, String)>> {
+        self.fetch()?;
+        let mirror = self.store.remote()?;
+        let view = RemoteView::build(
+            &mirror,
+            &self.root_id,
+            &self.store.base()?,
+            self.options.names,
+            &HashSet::new(),
+        );
+        Ok(view
+            .by_path
+            .into_iter()
+            .filter(|(_, id)| mirror[id].kind == crate::remote::Kind::Folder)
+            .map(|(path, id)| (id, path))
+            .collect())
+    }
+
     /// Brings the record of Drive up to date. Normally that is a short list of
     /// changes; the first time, or if the token is too old, it is the full
     /// list.
@@ -375,6 +447,7 @@ impl<R: Remote> Engine<R> {
             &self.root_id,
             &base,
             self.options.names,
+            &self.options.excluded,
         );
         let local = local::scan(&self.root, &base, &mut self.cache)?;
         // Files that had to be read again but are the same as before: remember

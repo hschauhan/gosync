@@ -1,0 +1,352 @@
+//! A pretend Google Drive in memory, with faults on request.
+//! Used by the tests, and by the app's demo mode.
+
+use crate::remote::*;
+use md5::{Digest, Md5};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+/// What is on the pretend Drive, and which faults it should have.
+#[derive(Default)]
+pub struct Drive {
+    /// All items by ID, with their content.
+    pub items: BTreeMap<String, (RemoteFile, Vec<u8>)>,
+    /// IDs in the order they were changed. A token is a place in this list.
+    pub log: Vec<String>,
+    /// IDs that were deleted for good.
+    pub removed: Vec<String>,
+    /// For new IDs and times.
+    next: u64,
+    /// The next token is refused as too old.
+    pub expired: bool,
+    /// Counts down on each request; at 0 the connection drops.
+    pub fail_in: Option<u32>,
+    /// The request is carried out, but the answer is lost.
+    pub fail_after: bool,
+    /// Requests that changed something.
+    pub writes: usize,
+    /// Makes every request take this long.
+    pub delay: Duration,
+}
+
+/// The checksum, as Drive gives it.
+fn md5(data: &[u8]) -> String {
+    Md5::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl Drive {
+    /// A time that is later than all before it.
+    fn stamp(&mut self) -> i64 {
+        self.next += 1;
+        1_600_000_000_000 + self.next as i64
+    }
+
+    /// Notes a change and returns the item as Drive would show it.
+    fn touched(&mut self, id: &str) -> RemoteFile {
+        self.log.push(id.into());
+        self.effective(id)
+    }
+
+    /// Whether an item, or a folder above it, is in the trash.
+    pub fn in_trash(&self, id: &str) -> bool {
+        let mut at = Some(id.to_string());
+        while let Some(i) = at {
+            let Some((f, _)) = self.items.get(&i) else {
+                return i != "root";
+            };
+            if f.trashed {
+                return true;
+            }
+            at = f.parent.clone();
+        }
+        false
+    }
+
+    /// The item as Drive shows it: what is in a trashed folder is trashed too.
+    fn effective(&self, id: &str) -> RemoteFile {
+        RemoteFile {
+            trashed: self.in_trash(id),
+            ..self.items[id].0.clone()
+        }
+    }
+
+    /// Adds an item with a given ID.
+    pub fn put(
+        &mut self,
+        id: &str,
+        parent: &str,
+        name: &str,
+        kind: Kind,
+        data: &[u8],
+    ) -> RemoteFile {
+        let modified_ms = self.stamp();
+        let f = RemoteFile {
+            id: id.into(),
+            name: name.into(),
+            parent: Some(parent.into()),
+            kind,
+            size: data.len() as u64,
+            modified_ms,
+            md5: (kind == Kind::File).then(|| md5(data)),
+            trashed: false,
+        };
+        self.items.insert(id.into(), (f, data.to_vec()));
+        self.touched(id)
+    }
+
+    /// An ID that was never used.
+    pub fn fresh_id(&mut self) -> String {
+        self.next += 1;
+        format!("id{:05}", self.next)
+    }
+
+    /// Adds a file as another user of the Drive would, and returns its ID.
+    pub fn add(&mut self, parent: &str, name: &str, data: &str) -> String {
+        let id = self.fresh_id();
+        self.put(&id, parent, name, Kind::File, data.as_bytes());
+        id
+    }
+
+    /// Adds a folder and returns its ID.
+    pub fn mkdir(&mut self, parent: &str, name: &str) -> String {
+        let id = self.fresh_id();
+        self.put(&id, parent, name, Kind::Folder, b"");
+        id
+    }
+
+    /// Gives a file new content.
+    pub fn edit(&mut self, id: &str, data: &[u8]) -> RemoteFile {
+        let modified_ms = self.stamp();
+        let hash = md5(data);
+        let (f, d) = self.items.get_mut(id).unwrap();
+        (f.md5, f.size, f.modified_ms) =
+            (Some(hash), data.len() as u64, modified_ms);
+        *d = data.to_vec();
+        self.touched(id)
+    }
+
+    /// Moves or renames an item.
+    pub fn mv(&mut self, id: &str, parent: &str, name: &str) -> RemoteFile {
+        let f = &mut self.items.get_mut(id).unwrap().0;
+        (f.parent, f.name) = (Some(parent.into()), name.into());
+        self.touched(id)
+    }
+
+    /// Moves an item to the trash.
+    pub fn trash_it(&mut self, id: &str) -> RemoteFile {
+        self.items.get_mut(id).unwrap().0.trashed = true;
+        self.touched(id)
+    }
+
+    /// All items that are not in the trash.
+    pub fn live(&self) -> Vec<RemoteFile> {
+        self.items
+            .keys()
+            .filter(|i| !self.in_trash(i))
+            .map(|i| self.items[i].0.clone())
+            .collect()
+    }
+
+    /// Where an item is, with the names of the folders above it.
+    pub fn path(&self, id: &str) -> String {
+        if id == "root" {
+            return String::new();
+        }
+        let f = &self.items[id].0;
+        crate::local::join(&self.path(f.parent.as_ref().unwrap()), &f.name)
+    }
+
+    /// path -> content, or None for folders
+    pub fn tree(&self) -> BTreeMap<String, Option<String>> {
+        let live = self.live();
+        let n = live.len();
+        let t: BTreeMap<_, _> = live
+            .iter()
+            .map(|f| {
+                let text = (f.kind == Kind::File).then(|| {
+                    String::from_utf8(self.items[&f.id].1.clone()).unwrap()
+                });
+                (self.path(&f.id), text)
+            })
+            .collect();
+        assert_eq!(t.len(), n, "two items with one name on Drive");
+        t
+    }
+
+    /// The ID of the item at a path. Panics if there is none.
+    pub fn id(&self, path: &str) -> String {
+        self.live()
+            .into_iter()
+            .find(|f| self.path(&f.id) == path)
+            .unwrap_or_else(|| panic!("no {path}"))
+            .id
+    }
+}
+
+/// A connection to the pretend Drive. Copies lead to the same one.
+#[derive(Clone, Default)]
+pub struct Fake(pub Arc<Mutex<Drive>>);
+
+impl Fake {
+    /// Direct access, to change things behind GoSync's back.
+    pub fn d(&self) -> MutexGuard<'_, Drive> {
+        self.0.lock().unwrap()
+    }
+
+    /// Carries out a request with the delays and faults that were asked for.
+    fn call<T>(
+        &self,
+        write: bool,
+        f: impl FnOnce(&mut Drive) -> Result<T>,
+    ) -> Result<T> {
+        let delay = self.d().delay;
+        std::thread::sleep(delay);
+        let mut d = self.d();
+        let failing = match &mut d.fail_in {
+            Some(0) => true,
+            Some(n) => {
+                *n -= 1;
+                false
+            }
+            None => false,
+        };
+        if failing && !d.fail_after {
+            return Err(RemoteError::Offline);
+        }
+        d.writes += write as usize;
+        let r = f(&mut d);
+        if failing {
+            Err(RemoteError::Offline)
+        } else {
+            r
+        }
+    }
+}
+
+impl Remote for Fake {
+    fn root_id(&mut self) -> Result<String> {
+        self.call(false, |_| Ok("root".into()))
+    }
+
+    fn start_token(&mut self) -> Result<String> {
+        self.call(false, |d| {
+            Ok(format!("{},{}", d.log.len(), d.removed.len()))
+        })
+    }
+
+    fn list_all(&mut self) -> Result<Vec<RemoteFile>> {
+        self.call(false, |d| {
+            d.expired = false;
+            Ok(d.live())
+        })
+    }
+
+    fn changes(&mut self, token: &str) -> Result<Changes> {
+        self.call(false, |d| {
+            if d.expired {
+                return Err(RemoteError::TokenExpired);
+            }
+            let (a, b) = token.split_once(',').unwrap();
+            let mut ids: Vec<String> =
+                d.log[a.parse::<usize>().unwrap()..].to_vec();
+            ids.sort();
+            ids.dedup();
+            Ok(Changes {
+                updated: ids
+                    .iter()
+                    .filter(|i| d.items.contains_key(*i))
+                    .map(|i| d.effective(i))
+                    .collect(),
+                removed: d.removed[b.parse::<usize>().unwrap()..].to_vec(),
+                token: format!("{},{}", d.log.len(), d.removed.len()),
+            })
+        })
+    }
+
+    fn get(&mut self, id: &str) -> Result<RemoteFile> {
+        self.call(false, |d| {
+            if d.items.contains_key(id) {
+                Ok(d.effective(id))
+            } else {
+                Err(RemoteError::NotFound)
+            }
+        })
+    }
+
+    fn has_children(&mut self, id: &str) -> Result<bool> {
+        self.call(false, |d| {
+            Ok(d.live().iter().any(|f| f.parent.as_deref() == Some(id)))
+        })
+    }
+
+    fn download(&mut self, id: &str, to: &mut File) -> Result<()> {
+        self.call(false, |d| {
+            let data = &d.items.get(id).ok_or(RemoteError::NotFound)?.1;
+            to.write_all(data)
+                .map_err(|e| RemoteError::Other(e.to_string()))
+        })
+    }
+
+    fn new_id(&mut self) -> Result<String> {
+        self.call(false, |d| Ok(d.fresh_id()))
+    }
+
+    fn create_folder(
+        &mut self,
+        id: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<RemoteFile> {
+        self.call(true, |d| {
+            if d.items.contains_key(id) {
+                return Err(RemoteError::AlreadyExists);
+            }
+            Ok(d.put(id, parent, name, Kind::Folder, b""))
+        })
+    }
+
+    fn create_file(
+        &mut self,
+        id: &str,
+        parent: &str,
+        name: &str,
+        from: &Path,
+    ) -> Result<RemoteFile> {
+        self.call(true, |d| {
+            if d.items.contains_key(id) {
+                return Err(RemoteError::AlreadyExists);
+            }
+            let data = fs::read(from)
+                .map_err(|e| RemoteError::Other(e.to_string()))?;
+            Ok(d.put(id, parent, name, Kind::File, &data))
+        })
+    }
+
+    fn update_file(&mut self, id: &str, from: &Path) -> Result<RemoteFile> {
+        self.call(true, |d| {
+            let data = fs::read(from)
+                .map_err(|e| RemoteError::Other(e.to_string()))?;
+            Ok(d.edit(id, &data))
+        })
+    }
+
+    fn move_to(
+        &mut self,
+        id: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<RemoteFile> {
+        self.call(true, |d| Ok(d.mv(id, parent, name)))
+    }
+
+    fn trash(&mut self, id: &str) -> Result<RemoteFile> {
+        self.call(true, |d| Ok(d.trash_it(id)))
+    }
+}

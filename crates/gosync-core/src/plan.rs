@@ -144,6 +144,8 @@ pub struct RemoteView {
     pub children: HashMap<String, Vec<String>>,
     /// What cannot be synced, in words for the user.
     pub issues: Vec<String>,
+    /// Paths of folders the user does not want synced.
+    pub excluded: BTreeSet<String>,
 }
 
 impl RemoteView {
@@ -155,6 +157,7 @@ impl RemoteView {
         root: &str,
         base: &Base,
         rules: NameRules,
+        excluded: &HashSet<String>,
     ) -> RemoteView {
         let mut v = RemoteView::default();
         for f in mirror.values().filter(|f| !f.trashed && f.id != root) {
@@ -204,6 +207,9 @@ impl RemoteView {
                             "{path}: another item in this Drive folder has the \
                                 same name"
                         ));
+                    } else if excluded.contains(&f.id) {
+                        v.excluded.insert(path);
+                        v.excluded.extend(base.path_of.get(&f.id).cloned());
                     } else {
                         v.by_path.insert(path.clone(), f.id.clone());
                         state = State::At(path);
@@ -307,7 +313,10 @@ impl<'a> Planner<'a> {
 
     /// Not to be touched in this round.
     fn skip(&self, path: &str) -> bool {
-        any_above(|p| self.moving.contains(p), path) || self.unreadable(path)
+        any_above(
+            |p| self.moving.contains(p) || self.view.excluded.contains(p),
+            path,
+        ) || self.unreadable(path)
     }
 
     /// The file at this path, if there is one here.
@@ -393,8 +402,7 @@ pub fn plan(
     // Files that are new here, by content: how local moves are recognised.
     let mut fresh: HashMap<(&str, u64), Vec<&str>> = HashMap::new();
     for (path, e) in &local.entries {
-        if !e.is_dir && e.size > 0 && p.new_locally(path) && !p.unreadable(path)
-        {
+        if !e.is_dir && e.size > 0 && p.new_locally(path) && !p.skip(path) {
             fresh.entry((&e.md5, e.size)).or_default().push(path);
         }
     }

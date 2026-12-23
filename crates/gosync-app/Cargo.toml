@@ -1,0 +1,26 @@
+[package]
+name = "gosync-app"
+version = "1.0.0-alpha.1"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "The GoSync window and tray icon"
+
+[[bin]]
+name = "gosync"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+gosync-core = { path = "../gosync-core" }
+notify-rust = { version = "4.19.1", features = ["images"] }
+open = "5.4.5"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+ksni = { version = "0.3.9", features = ["blocking"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = "0.29.0"
+
+[dev-dependencies]
+egui_kittest = "0.38.1"
+tempfile = "3.27.0"

@@ -6,7 +6,7 @@
 //! GOSYNC_SEED repeats a single one.
 mod common;
 use common::*;
-use gosync_core::{Kind, RemoteError, SyncError};
+use gosync_core::{Deletes, Kind, RemoteError, SyncError};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -213,7 +213,7 @@ fn run(seed: u64) -> (usize, usize) {
             story.lock().unwrap().push(s);
         }
         let mut e = w.engine();
-        e.options.allow_deletes = true;
+        e.options.deletes = Deletes::Allow;
         if r.one_in(8) {
             w.drive.d().expired = true;
         }
@@ -260,7 +260,7 @@ fn run(seed: u64) -> (usize, usize) {
     let mut calm = false;
     for _ in 0..8 {
         let mut e = w.engine();
-        e.options.allow_deletes = true;
+        e.options.deletes = Deletes::Allow;
         let rep = e.sync().unwrap();
         story.lock().unwrap().push(format!("FINAL {rep:?}"));
         if rep.done.is_empty() && rep.failed.is_empty() {

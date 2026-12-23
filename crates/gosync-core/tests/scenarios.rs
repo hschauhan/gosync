@@ -2,7 +2,7 @@
 
 mod common;
 use common::*;
-use gosync_core::{Action, Kind, Mode, SyncError};
+use gosync_core::{Action, Deletes, Kind, Mode, SyncError};
 use std::fs;
 
 /// A folder and a drive that agree on: a.txt, docs/b.txt, docs/c.txt
@@ -179,10 +179,10 @@ fn mass_deletion_waits_for_approval() {
     }
     w.write("new.txt", "other work goes on");
     let r = sync(&w);
-    assert_eq!(r.held_deletions, 20);
+    assert_eq!(r.held.len(), 20);
     assert_eq!(w.drive.d().tree().len(), 32);
     let mut e = w.engine();
-    e.options.allow_deletes = true;
+    e.options.deletes = Deletes::Allow;
     e.sync().unwrap();
     same(&w);
     assert_eq!(w.drive.d().tree().len(), 12);
@@ -266,6 +266,7 @@ fn moved_out_of_my_drive_is_left_alone() {
         "root",
         &base.base().unwrap(),
         Default::default(),
+        &Default::default(),
     );
     assert_eq!(v.state(&a), &gosync_core::plan::State::Held);
     assert_eq!(v.issues.len(), 1);
@@ -303,4 +304,103 @@ fn file_and_folder_with_one_name() {
         .tree()
         .values()
         .any(|t| t.as_deref() == Some("a folder here")));
+}
+
+#[test]
+fn a_large_deletion_can_be_undone() {
+    for side in ["here", "there"] {
+        let w = World::new();
+        for i in 0..30 {
+            w.write(&format!("f/{i}.txt"), &format!("n{i}"));
+        }
+        sync(&w);
+        if side == "here" {
+            fs::remove_dir_all(w.at("f")).unwrap();
+        } else {
+            let f = w.id("f");
+            w.drive.d().trash_it(&f);
+        }
+        assert_eq!(sync(&w).held.len(), 30, "{side}");
+        let mut e = w.engine();
+        e.options.deletes = Deletes::Restore;
+        let r = e.sync().unwrap();
+        assert!(
+            r.failed.is_empty() && !r.done.iter().any(|a| a.deletes()),
+            "{r:?}"
+        );
+        same(&w);
+        assert_eq!(w.paths().len(), 31, "{side}");
+        assert!(sync(&w).done.is_empty());
+    }
+}
+
+#[test]
+fn unselected_folders_are_left_alone_on_both_sides() {
+    let w = synced();
+    let (docs, b) = (w.id("docs"), w.id("docs/b.txt"));
+    let never = w.drive.d().mkdir("root", "never");
+    w.drive.d().add(&never, "big.bin", "big");
+    let go = || {
+        let mut e = w.engine();
+        e.options.excluded = [docs.clone(), never.clone()].into();
+        let r = e.sync().unwrap();
+        assert!(r.failed.is_empty() && r.issues.is_empty(), "{r:?}");
+        r
+    };
+    assert!(go().done.is_empty());
+    assert!(!w.at("never").exists());
+    // changes on either side stay where they are
+    w.write("docs/b.txt", "mine");
+    w.write("never/own.txt", "a folder here with the same name");
+    w.drive.d().edit(&b, b"theirs");
+    w.drive.d().trash_it(&b);
+    fs::remove_file(w.at("docs/c.txt")).unwrap();
+    let before = w.drive.d().writes;
+    assert!(go().done.is_empty());
+    assert_eq!(
+        (w.read("docs/b.txt"), w.drive.d().writes),
+        ("mine".into(), before)
+    );
+    // renamed on Drive while not selected
+    w.drive.d().mv(&docs, "root", "papers");
+    assert!(go().done.is_empty());
+    // selected again: both sides come together, and nothing is lost
+    sync(&w);
+    same(&w);
+    assert_eq!(w.read("papers/b.txt"), "mine");
+    assert_eq!(w.read("never/big.bin"), "big");
+    let mut e = w.engine();
+    assert_eq!(
+        e.folders()
+            .unwrap()
+            .iter()
+            .map(|f| f.1.as_str())
+            .collect::<Vec<_>>(),
+        ["never", "papers"]
+    );
+}
+
+#[test]
+fn progress_counts_and_can_stop() {
+    let w = World::new();
+    for i in 0..10 {
+        w.write(&format!("{i}.txt"), &format!("n{i}"));
+    }
+    let mut e = w.engine();
+    e.progress = Some(Box::new(|p| p.done < 4));
+    assert!(matches!(e.sync(), Err(SyncError::Stopped)));
+    assert_eq!(w.drive.d().tree().len(), 4);
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let s = seen.clone();
+    let mut e = w.engine();
+    e.progress = Some(Box::new(move |p| {
+        s.lock().unwrap().push((p.done, p.total));
+        true
+    }));
+    e.sync().unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        (0..6).map(|i| (i, 6)).collect::<Vec<_>>()
+    );
+    same(&w);
 }

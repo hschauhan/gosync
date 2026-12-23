@@ -7,9 +7,10 @@
 pub mod engine;
 pub mod local;
 pub mod plan;
+pub mod pretend;
 pub mod remote;
 pub mod store;
 
-pub use engine::{Engine, Mode, Options, Report, SyncError};
+pub use engine::{Deletes, Engine, Mode, Options, Progress, Report, SyncError};
 pub use plan::{Action, NameRules};
 pub use remote::{Changes, Kind, Remote, RemoteError, RemoteFile};
