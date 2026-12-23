@@ -52,4 +52,4 @@ text was lost. Set `GOSYNC_RUNS=30000` for a longer run.
 The Noto Sans fonts in `assets/fonts` are under the SIL Open Font License, see `OFL.txt` there.
 
 GPL version 2 or later, see `LICENSE`.
-Copyright (c) 2015 - 2026 Himanshu Chauhan, Alain Robillard
+Copyright (c) 2015 - 2026 Himanshu Chauhan

@@ -810,8 +810,7 @@ impl Gui {
             heading(ui, &format!("GoSync {}", env!("CARGO_PKG_VERSION")));
             dim(
                 ui,
-                "By Himanshu Chauhan and Alain Robillard. Free software, GPL \
-                    version 2 or later.",
+                "By Himanshu Chauhan. Free software, GPL version 2 or later.",
             );
             ui.hyperlink_to(
                 RichText::new("GoSync on GitHub").color(p.accent),
