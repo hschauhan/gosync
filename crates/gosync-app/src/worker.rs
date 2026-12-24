@@ -118,7 +118,7 @@ pub struct Row {
 
 impl Row {
     /// A step in words. What needs no words is a comparison.
-    fn new(a: &Action, size: u64, moved: Arc<AtomicU64>) -> Row {
+    pub(crate) fn new(a: &Action, size: u64, moved: Arc<AtomicU64>) -> Row {
         let (icon, words, path) =
             describe(a).unwrap_or((Icon::Check, "Comparing", ""));
         Row {
@@ -128,6 +128,11 @@ impl Row {
             size,
             moved,
         }
+    }
+
+    #[cfg(feature = "pictures")]
+    pub fn advance(&self, bytes: u64) {
+        self.moved.fetch_add(bytes, Relaxed);
     }
 
     /// Bytes that are through.
@@ -325,6 +330,26 @@ pub fn describe(a: &Action) -> Option<(Icon, &'static str, &str)> {
 }
 
 impl Worker {
+    /// Shows a picture and syncs nothing at all.
+    #[cfg(feature = "pictures")]
+    pub fn scene(scene: crate::scene::Scene) -> Worker {
+        let view = scene.view();
+        let rows = view.progress.iter().flat_map(|s| s.rows.clone()).collect();
+        let traffic = view.traffic.clone();
+        let (send, recv) = channel();
+        let handle = Handle {
+            view: Arc::new(Mutex::new(view)),
+            paused: Default::default(),
+            halt: Default::default(),
+            waiting: Default::default(),
+            send,
+        };
+        let thread = Some(std::thread::spawn(move || {
+            crate::scene::play(scene, rows, traffic, recv)
+        }));
+        Worker { handle, thread }
+    }
+
     /// Syncs with the pretend Drive.
     pub fn demo(drive: Fake, home: PathBuf, wake: Wake) -> Worker {
         let view = View {

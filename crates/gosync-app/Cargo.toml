@@ -9,6 +9,10 @@ description = "The GoSync window and tray icon"
 name = "gosync"
 path = "src/main.rs"
 
+[features]
+# Made-up accounts for the pictures on the website, see docs/pictures.sh.
+pictures = []
+
 [dependencies]
 dirs = "7.0.0"
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }

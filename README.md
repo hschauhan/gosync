@@ -2,33 +2,110 @@
 
 # GoSync
 
-A Google Drive sync client, being rewritten in Rust to replace the Python version.
-Meant for FreeBSD, Linux, Windows and macOS.
+**Google Drive on your computer, for FreeBSD and Linux.** Free software, with a
+window, a tray icon, and a mode for servers without a screen.
+
+![GoSync downloading four files at once](docs/pictures/downloading.png)
+
+- **Both ways, or download only.** Download only never changes anything on Drive.
+- **You choose the folders,** down to single subfolders.
+- **Several files at once,** 1 to 10, with speed limits for down and up.
+- **Goes on where it stopped** after a restart or a lost connection.
+- **Checks every file** against Drive's checksum, in both directions.
+- **Asks before it does harm:** a large deletion waits for your answer, and
+  deleted files go to the trash.
+- **Works without a window,** for example over ssh on a server.
+
+GoSync used to be a Python program. This is a complete rewrite in Rust. The old
+version (0.53) is in the branch `python-0.x`.
 
 > [!WARNING]
 > ## No warranty. Use at your own risk.
 > GoSync is provided "as is", without warranty of any kind. As far as the law
-> allows, the authors are not responsible for any damage from using it, including
-> lost or damaged files. Syncing is not a backup: keep a separate copy of files
-> you cannot lose. See sections 11 and 12 of the [LICENSE](LICENSE).
+> allows, the authors are not responsible for any damage from using it,
+> including lost or damaged files. Syncing is not a backup: keep a separate copy
+> of files you cannot lose. See sections 11 and 12 of the [LICENSE](LICENSE).
 
-**Status: early.** Signing in and syncing are written and tested against a
-stand-in for Google's servers, and are being tried with a real Google Drive.
-So far GoSync has only been built and tested on FreeBSD.
+**This is an early version (1.0 alpha).** It has synced a large real Drive with
+tens of thousands of files, but hardly anybody has tried it yet. So please start with "Download only", and [report](https://github.com/hschauhan/gosync/issues)
+what goes wrong.
 
-    cargo run --release            # the window; closing it leaves the tray icon
-    cargo run --release -- --demo  # a pretend Drive with made-up files
+## Try it, without a Google account
 
-| Part | State |
+The demo has a pretend Drive with made-up files.
+
+### 1. Install Rust and a C compiler
+
+GoSync needs **Rust 1.95 or later**.
+
+| System | Command |
 |---|---|
-| Sync engine (`crates/gosync-core`) | working |
-| Google sign-in and Drive API v3 (`crates/gosync-google`) | working, on trial with a real Drive |
-| Window and tray icon (`crates/gosync-app`) | working |
-| Windows and macOS | written for, never tried |
+| FreeBSD | `pkg install git rust` |
+| Debian, Ubuntu | `sudo apt install git build-essential curl` |
+| Fedora | `sudo dnf install git gcc curl` |
+| Arch | `sudo pacman -S git base-devel rustup && rustup default stable` |
+
+The Rust in Debian, Ubuntu and Fedora is often too old. Get it from
+[rustup.rs](https://rustup.rs) there, and open a new terminal afterwards:
+
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+`rustc --version` shows which one you have.
+
+### 2. Get GoSync and build it
+
+    git clone https://github.com/hschauhan/gosync.git
+    cd gosync
+    cargo build --release
+
+The first build downloads the libraries and takes a while: about 5 minutes on a
+fast laptop, longer on an older one. It needs about 1 GB of disk space.
+
+### 3. Start the demo
+
+    ./target/release/gosync --demo
+
+Press the buttons under "Try it out" to add files, edit one on both sides, delete
+a lot, or lose the connection, and watch what GoSync does.
+
+## Use it with your Google Drive
+
+Google wants every app to have a key. GoSync does not come with one yet, so you
+make your own. It is free, and you do it once.
+
+1. Start `./target/release/gosync` and press **Use my own Google key**.
+2. Press **Open Google's page**, and sign in there with the account whose Drive
+   you want to sync. Create a key; if Google asks for a type, choose **Desktop
+   app**. Download the key file (`client_secret_….json`).
+3. Load that file in GoSync. Your browser opens for the sign-in. Google warns
+   that it has not verified the app: that is your own key. Continue, and tick the
+   box for Google Drive.
+4. If the Drive API is not switched on for your key, GoSync says so and opens the
+   page where you press **Enable**.
+5. Answer the questions about what to sync, and press **Start**.
+
+If Google signs you out after seven days, your key is still in testing. Open
+[Audience](https://console.cloud.google.com/auth/audience) at Google and press
+**Publish app**.
+
+Closing the window leaves GoSync in the tray. To have the command `gosync`
+everywhere, install it to `~/.cargo/bin`:
+
+    cargo install --path crates/gosync-app
+
+## Pictures
+
+The account in these pictures is made up.
+
+| | |
+|---|---|
+| ![Uploading](docs/pictures/uploading.png) **Uploads,** with speed and progress for each file | ![Up to date](docs/pictures/done.png) **What fills your Drive,** and how much of it is here |
+| ![Folders](docs/pictures/folders.png) **What to sync?** Tick folders and subfolders | ![Settings](docs/pictures/settings.png) **Settings:** direction, limits, and what happens in a conflict |
+| ![Asking](docs/pictures/asking.png) **A large deletion** waits for your decision | ![Dark](docs/pictures/dark.png) **Dark,** if your desktop is |
 
 ## Without a window
 
-For servers, and for computers without a desktop. Not on Windows yet.
+For servers, and for computers without a desktop:
 
     gosync login --key client_secret.json   # sign in, with a browser on any computer
     gosync setup                            # what to sync, and how
@@ -37,31 +114,17 @@ For servers, and for computers without a desktop. Not on Windows yet.
 
 The browser may be on another computer. It then ends on a page that cannot load;
 paste the address of that page into the terminal. The exit code of `gosync status`
-is 0 if all is well, 1 if GoSync needs you and 3 if it is not running. It also
-works while the window is open. `gosync --help` lists the other commands.
+is 0 if all is well, 1 if GoSync needs you and 3 if it is not running.
 
-## Not taking up the whole connection
+These work while the window is open too:
 
-Under Settings you choose how many files are downloaded at the same time (1 to
-10), and a limit for all downloads and for all uploads together. Changes count at
-once, also for files that are on their way. In a terminal:
-
-    gosync limit                 # shows the limits
+    gosync pause                 # and: gosync resume
     gosync limit down 2M         # 2 MB/s; also 500K, or off
     gosync limit up 300K
     gosync limit files 6         # downloads at the same time
+    gosync folders remove Videos # stop syncing a folder; the files stay
 
-## The Google key
-
-Every app needs a key from Google. To build GoSync with one, so that users only
-have to sign in:
-
-    GOSYNC_CLIENT_ID=... GOSYNC_CLIENT_SECRET=... cargo build --release
-
-Without it, GoSync guides each user through making their own.
-The sign-in is stored in the user's settings folder, in a file only they can read.
-
-The Python version (0.53) is kept in the branch `python-0.x`.
+`gosync --help` lists all commands.
 
 ## How it keeps files safe
 
@@ -81,13 +144,51 @@ One gap cannot be closed fully: Drive has no "replace only if unchanged". If a f
 is edited on Drive in the instant between the last check and an upload, the upload
 wins. The other version should still be in Drive's version history.
 
-## Tests
+## Run the tests
 
     cargo test --release
 
-`tests/random.rs` makes random edits on both sides with crashes, lost connections
-and edits in the middle of a sync, then checks that both sides match and that no
-text was lost. Set `GOSYNC_RUNS=30000` for a longer run.
+They need no Google account, no network and no screen. They use a pretend Drive
+and a stand-in for Google's servers on your own computer.
+
+`random.rs` makes random edits on both sides with crashes, lost connections and
+edits in the middle of a sync, then checks that both sides match and that no text
+was lost. A longer run:
+
+    GOSYNC_RUNS=30000 cargo test --release --test random
+
+## What works where
+
+| System | State |
+|---|---|
+| FreeBSD 15 | passes all tests, syncs a real Drive with the window |
+| Linux | tried on CachyOS (Arch): passes all tests, syncs a real Drive without a window, and the window opens on Wayland |
+| Windows, macOS | written for, never tried |
+
+Google Docs, Sheets and Slides stay online: they are not files that can be
+copied.
+
+## Report a problem
+
+Please open an [issue](https://github.com/hschauhan/gosync/issues) with your
+system, what you did, and what the window or `gosync status` says. Look through
+the text first: it can contain names of your files. Never post your key file or
+anything from `~/.config/gosync`.
+
+## For developers
+
+| Folder | What is in it |
+|---|---|
+| `crates/gosync-core` | the sync engine; knows nothing about Google |
+| `crates/gosync-google` | sign-in and Drive API v3 |
+| `crates/gosync-app` | window, tray icon and commands |
+
+The code is formatted with `cargo fmt`. `docs/pictures.sh` makes the pictures
+above.
+
+To build GoSync with a key inside, so that users only have to sign in:
+
+    GOSYNC_CLIENT_ID=... GOSYNC_CLIENT_SECRET=... cargo build --release
 
 ## License
 

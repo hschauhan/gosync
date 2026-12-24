@@ -15,6 +15,8 @@ mod drives;
 #[cfg(unix)]
 mod headless;
 mod icons;
+#[cfg(feature = "pictures")]
+mod scene;
 #[cfg(test)]
 #[path = "../../gosync-google/tests/server/mod.rs"]
 mod server;
@@ -174,6 +176,11 @@ fn main() -> eframe::Result {
                 .unwrap_or_default()
                 .split_whitespace()
             {
+                #[cfg(feature = "pictures")]
+                if let Some(s) = scene::Scene::parse(word) {
+                    gui.leave_demo();
+                    gui.worker = Some(worker::Worker::scene(s));
+                }
                 match word {
                     "folders" => gui.page = ui::Page::Folders,
                     "account" => gui.page = ui::Page::Account,
