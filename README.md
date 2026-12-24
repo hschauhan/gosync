@@ -40,10 +40,13 @@ GoSync needs **Rust 1.95 or later**.
 
 | System | Command |
 |---|---|
-| FreeBSD | `pkg install git rust` |
-| Debian, Ubuntu | `sudo apt install git build-essential curl` |
-| Fedora | `sudo dnf install git gcc curl` |
-| Arch | `sudo pacman -S git base-devel rustup && rustup default stable` |
+| FreeBSD | `pkg install git rust libxkbcommon` |
+| Debian, Ubuntu | `sudo apt install git build-essential curl libxkbcommon-x11-0` |
+| Fedora | `sudo dnf install git gcc curl libxkbcommon-x11` |
+| Arch | `sudo pacman -S git base-devel rustup libxkbcommon-x11 && rustup default stable` |
+
+`libxkbcommon` is for the window. Most desktops have it already, but a small one
+may not, and then the window does not open.
 
 The Rust in Debian, Ubuntu and Fedora is often too old. Get it from
 [rustup.rs](https://rustup.rs) there, and open a new terminal afterwards:
