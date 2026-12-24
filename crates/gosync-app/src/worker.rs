@@ -158,6 +158,8 @@ const LANES: usize = 4;
 #[derive(Default)]
 pub struct View {
     pub phase: Phase,
+    /// A pass is running, also while it is about to stop for a pause.
+    running: bool,
     pub progress: Option<Step>,
     /// What happens before the first step of a pass.
     pub looking: Arc<gosync_core::Looking>,
@@ -419,9 +421,21 @@ impl Handle {
 
     /// Pauses, also in the middle of a transfer, or goes on.
     pub fn pause(&self, on: bool) {
-        self.paused.store(on, Relaxed);
+        let mut v = self.view();
+        let before = self.paused.swap(on, Relaxed);
         self.halt.store(on, Relaxed);
-        self.view().phase = if on { Phase::Paused } else { Phase::Idle };
+        // Resuming what is not paused must not change what is shown. And a pass
+        // that has not noticed a short pause simply goes on.
+        if on {
+            v.phase = Phase::Paused
+        } else if before {
+            v.phase = if v.running {
+                Phase::Syncing
+            } else {
+                Phase::Idle
+            }
+        }
+        drop(v);
         if !on {
             self.send(Cmd::Sync);
         }
@@ -664,7 +678,7 @@ impl Loop {
     /// One complete pass, with everything the window shows about it.
     fn pass(&self, engine: &mut Engine<Drive>) {
         self.set(|v| {
-            v.phase = Phase::Syncing;
+            (v.phase, v.running) = (Phase::Syncing, true);
             v.progress = None;
             v.looking.ask();
             engine.looking = v.looking.clone();
@@ -760,7 +774,7 @@ impl Loop {
         let usage = count_up(engine);
         let (mut message, mut ok) = (None, false);
         self.set(|v| {
-            v.progress = None;
+            (v.progress, v.running) = (None, false);
             v.error.clear();
             if let Some(a) = about {
                 v.about = a

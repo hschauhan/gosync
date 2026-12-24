@@ -1495,6 +1495,37 @@ mod tests {
         assert_eq!(a.files(), 24);
     }
 
+    /// "Resume" from a terminal, and a short pause, both in the middle of a
+    /// pass: the card must go on saying what is really happening.
+    #[test]
+    fn resume_in_the_middle_of_a_sync_keeps_the_state() {
+        let mut a = app();
+        let slow = crate::demo::quick();
+        slow.d().delay = Duration::from_millis(150);
+        let home = a.dir.path().join("slow");
+        a.h.state_mut().worker =
+            Some(Worker::demo(slow, home, Arc::new(|| {})));
+        let start = Instant::now();
+        while a.h.state().w().view().progress.is_none() {
+            assert!(start.elapsed().as_secs() < 20, "no transfer began");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        a.h.state().w().pause(false);
+        a.h.run_steps(3);
+        assert!(a.h.state().w().view().phase == Phase::Syncing);
+        assert!(a.h.query_by_label("Sync now").is_none(), "nothing to start");
+        assert!(!a.sees("Getting ready"));
+
+        a.h.state().w().pause(true);
+        assert!(a.h.state().w().view().phase == Phase::Paused);
+        a.h.state().w().pause(false);
+        assert!(a.h.state().w().view().phase == Phase::Syncing);
+
+        a.wait("the end", |v| v.synced_at.is_some());
+        assert!(a.sees("Everything is up to date"));
+    }
+
     #[test]
     fn conflict_connection_and_pause() {
         let mut a = app();
