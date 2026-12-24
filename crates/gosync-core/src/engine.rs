@@ -4,13 +4,16 @@
 use crate::local::{
     self, full, join, name, parent, Local, LocalEntry, OWN_DIR,
 };
-use crate::plan::{plan, Action, NameRules, RemoteView};
-use crate::remote::{Remote, RemoteError, RemoteFile};
+use crate::plan::{plan, Action, NameRules, OneSide, Picks, RemoteView, Rules};
+use crate::remote::{Remote, RemoteError, RemoteFile, Transfer};
 use crate::store::{Base, BaseEntry, Store};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use std::{fmt, io};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +31,20 @@ pub struct Options {
     /// everything, is a large deletion.
     pub delete_limit: usize,
     pub deletes: Deletes,
-    /// IDs of Drive folders that are not synced. Copies already here stay.
-    pub excluded: HashSet<String>,
+    pub rules: Rules,
+    /// How many files may be downloaded at the same time. With more than one,
+    /// half as many again may be uploaded beside them.
+    pub lanes: usize,
+    /// How often to look for changes in the folder, and on Drive, while files
+    /// are on their way.
+    pub look_every: Duration,
+    pub ask_every: Duration,
+    /// A file edited this recently is left alone: whoever writes it may not be
+    /// done. The same goes for deletions, or a large one would slip through as
+    /// several small ones.
+    pub calm: Duration,
+    /// The folders to sync. Copies of others that are already here stay.
+    pub picks: Picks,
     /// Downloads stop when the disk would have less than this many bytes left.
     pub keep_free: u64,
 }
@@ -53,13 +68,43 @@ pub struct FolderInfo {
     pub bytes: u64,
 }
 
-/// Passed to `Engine::progress` before every step.
+/// How far the first full sync of the chosen folders is, over all passes and
+/// restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Whole {
+    pub files_done: usize,
+    pub files: usize,
+    pub bytes_done: u64,
+    pub bytes: u64,
+}
+
+/// A transfer that is running.
+#[derive(Clone, Debug)]
+pub struct Active {
+    pub action: Action,
+    pub size: u64,
+    pub moved: Arc<AtomicU64>,
+}
+
+/// Passed to `Engine::progress` before every step, and about once a second
+/// while files are on their way.
 #[derive(Clone, Debug)]
 pub struct Progress {
     pub done: usize,
     /// Can grow: new work may turn up on the way.
     pub total: usize,
     pub next: Action,
+    /// Size of the file that is transferred next; 0 if it is not a transfer.
+    pub size: u64,
+    /// The same count as `done` and `total`, in bytes to transfer.
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// None once everything chosen has been synced; passes are then small.
+    pub whole: Option<Whole>,
+    /// What was done since the last call.
+    pub finished: Vec<Action>,
+    /// The files on their way, `next` among them. Empty during other steps.
+    pub active: Vec<Active>,
 }
 
 impl Default for Options {
@@ -69,7 +114,12 @@ impl Default for Options {
             names: NameRules::default(),
             delete_limit: 10,
             deletes: Deletes::Ask,
-            excluded: HashSet::new(),
+            rules: Rules::default(),
+            lanes: 1,
+            look_every: Duration::from_secs(3),
+            ask_every: Duration::from_secs(60),
+            calm: Duration::ZERO,
+            picks: Picks::default(),
             keep_free: 500_000_000,
         }
     }
@@ -149,15 +199,21 @@ pub struct Report {
     pub held: Vec<Action>,
     /// Local changes not sent because of `Mode::DownloadOnly`.
     pub not_sent: usize,
+    /// Files that were being edited just now. They need another pass soon.
+    pub fresh: usize,
 }
 
 /// How a single step ended.
 enum Outcome {
     Done,
+    /// Something was not as planned. The next look decides anew.
     Changed,
+    /// Drive has something else than what was sent. The next look sends it
+    /// again.
+    Damaged,
 }
 
-use Outcome::{Changed, Done};
+use Outcome::{Changed, Damaged, Done};
 
 /// Keeps one local folder and one Drive in step.
 ///
@@ -174,13 +230,41 @@ pub struct Engine<R: Remote> {
     root: PathBuf,
     /// The ID of "My Drive".
     root_id: String,
+    /// What `peek` said right before the last comparison.
+    pub looked: u64,
+    /// What is gone from the folder but still on Drive, and when the last one
+    /// was noticed.
+    gone: (HashSet<String>, Instant),
     /// Checksums of files that are not in the base yet.
     cache: local::HashCache,
+    /// What a pass is doing before its first step, for the window.
+    pub looking: Arc<local::Looking>,
     /// Called before every step; returning false stops the pass safely.
     pub progress: Option<Box<dyn FnMut(Progress) -> bool + Send>>,
+    /// Told about all files whenever a pass has compared them.
+    pub files: Option<Listener>,
     /// Tests return true to stop at a step, as a crash would.
     pub crash: Option<Box<dyn FnMut() -> bool + Send>>,
 }
+
+/// Calls `f` with every file on Drive: name, size, and whether it is here too.
+fn each(
+    mirror: &HashMap<String, RemoteFile>,
+    base: &Base,
+    f: &mut dyn FnMut(&str, u64, bool),
+) {
+    for x in mirror
+        .values()
+        .filter(|x| !x.trashed && x.kind == crate::remote::Kind::File)
+    {
+        f(&x.name, x.size, base.path_of.contains_key(&x.id));
+    }
+}
+
+/// A function that is called with a list of all files, as `Engine::each_file`
+/// gives them.
+pub type Listener =
+    Box<dyn FnMut(&dyn Fn(&mut dyn FnMut(&str, u64, bool))) + Send>;
 
 /// Both sides and the base, all read at one moment. Plans are made from this.
 struct Now {
@@ -188,6 +272,326 @@ struct Now {
     mirror: HashMap<String, RemoteFile>,
     view: RemoteView,
     local: Local,
+}
+
+impl Now {
+    /// Files that both sides have, out of all that should be there.
+    fn whole(&self) -> Whole {
+        let mut w = Whole {
+            files_done: 0,
+            files: 0,
+            bytes_done: 0,
+            bytes: 0,
+        };
+        for f in self
+            .view
+            .by_path
+            .values()
+            .map(|id| &self.mirror[id])
+            .filter(|f| f.kind == crate::remote::Kind::File)
+        {
+            w.files += 1;
+            w.bytes += f.size;
+            if self.base.path_of.contains_key(&f.id) {
+                w.files_done += 1;
+                w.bytes_done += f.size;
+            }
+        }
+        for (path, e) in &self.local.entries {
+            if !e.is_dir
+                && !self.base.by_path.contains_key(path)
+                && !self.view.by_path.contains_key(path)
+            {
+                w.files += 1;
+                w.bytes += e.size;
+            }
+        }
+        w
+    }
+
+    /// Bytes to transfer for this step.
+    fn size(&self, a: &Action) -> u64 {
+        match a {
+            Action::Download { id, .. } => {
+                self.mirror.get(id).map_or(0, |f| f.size)
+            }
+            Action::UploadNew { path } | Action::UploadEdit { path, .. } => {
+                self.local.entries.get(path).map_or(0, |e| e.size)
+            }
+            _ => 0,
+        }
+    }
+}
+
+/// The counts of a pass.
+#[derive(Default)]
+struct Pass {
+    report: Report,
+    /// Steps that failed, by their debug text. Not tried again in this pass.
+    skip: HashSet<String>,
+    /// How often a step was not as planned. After a few times it is skipped.
+    changed: HashMap<String, u32>,
+    /// Deletions done so far. They count towards the limit for asking.
+    deleted: usize,
+    /// Steps and bytes that are planned, the running ones included.
+    left: usize,
+    bytes_left: u64,
+    bytes_done: u64,
+    whole: Option<Whole>,
+    /// How much of `report.done` was passed on.
+    told: usize,
+    /// What the current plan is based on.
+    now: Option<Now>,
+}
+
+impl Pass {
+    /// Books the result of a step. An error here ends the pass.
+    fn settle(
+        &mut self,
+        a: Action,
+        size: u64,
+        result: Result<Outcome>,
+    ) -> Result<()> {
+        // What was planned may have changed while a file was on its way.
+        self.left = self.left.saturating_sub(1);
+        self.bytes_left = self.bytes_left.saturating_sub(size);
+        match result {
+            Ok(Done) => {
+                self.deleted += a.deletes() as usize;
+                self.bytes_done += size;
+                if let (
+                    Some(w),
+                    Action::Download { .. } | Action::UploadNew { .. },
+                ) = (&mut self.whole, &a)
+                {
+                    w.files_done += 1;
+                    w.bytes_done += size;
+                }
+                self.report.done.push(a);
+            }
+            Ok(o @ (Changed | Damaged)) => {
+                let key = format!("{a:?}");
+                let n = self.changed.entry(key.clone()).or_default();
+                *n += 1;
+                if *n > 3 {
+                    self.skip.insert(key);
+                    let why = if matches!(o, Damaged) {
+                        "was damaged on the way to Drive, will be sent again \
+                            later"
+                    } else {
+                        "keeps changing, will try again later"
+                    };
+                    self.report.failed.push((a, why.into()));
+                }
+            }
+            Err(SyncError::Remote(RemoteError::Stopped)) => {
+                return Err(SyncError::Stopped)
+            }
+            Err(
+                e @ (SyncError::Interrupted
+                | SyncError::Record(_)
+                | SyncError::Remote(
+                    RemoteError::Offline
+                    | RemoteError::Busy
+                    | RemoteError::SignedOut,
+                )),
+            ) => return Err(e),
+            Err(e) => {
+                self.skip.insert(format!("{a:?}"));
+                self.report.failed.push((a, e.to_string()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A download that is ready to go. Fetching it touches nothing but `tmp`.
+struct Fetch {
+    known: RemoteFile,
+    path: String,
+    md5: String,
+    tmp: PathBuf,
+    have: u64,
+    seen: Option<LocalEntry>,
+}
+
+/// An upload that is ready to go: a new file or folder in `home`, or an edited
+/// file.
+struct Post {
+    id: String,
+    path: String,
+    file: PathBuf,
+    home: Option<String>,
+    seen: LocalEntry,
+}
+
+/// The work of one thread.
+#[derive(Clone)]
+enum Job {
+    Fetch(Arc<Fetch>),
+    Post(Arc<Post>),
+}
+
+/// What a thread brings back: a checksum, or Drive's answer to an upload.
+enum Got {
+    Fetched(String),
+    Sent(std::result::Result<RemoteFile, RemoteError>),
+}
+
+/// A transfer and the thread that does it.
+struct Running {
+    n: usize,
+    action: Action,
+    size: u64,
+    job: Job,
+    t: Transfer,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// The files on their way. Letting go of it breaks them off and waits for the
+/// threads.
+struct Pool {
+    active: Vec<Running>,
+    count: usize,
+    send: mpsc::Sender<(usize, Result<Got>)>,
+    ended: mpsc::Receiver<(usize, Result<Got>)>,
+}
+
+impl Pool {
+    fn new() -> Pool {
+        let (send, ended) = mpsc::channel();
+        Pool {
+            active: vec![],
+            count: 0,
+            send,
+            ended,
+        }
+    }
+
+    /// Whether this step is on its way already.
+    fn has(&self, a: &Action) -> bool {
+        self.active.iter().any(|r| r.action == *a)
+    }
+
+    /// Uploads on their way, new folders included.
+    fn sending(&self) -> usize {
+        self.active
+            .iter()
+            .filter(|r| matches!(r.job, Job::Post(_)))
+            .count()
+    }
+
+    /// Whether one more transfer may start. Uploads get half of the lanes on
+    /// top, so that a long download does not hold up what the user just saved.
+    fn room(&self, lanes: usize, up: bool) -> bool {
+        if lanes <= 1 {
+            return self.active.is_empty();
+        }
+        if up {
+            self.sending() < lanes.div_ceil(2)
+        } else {
+            self.active.len() - self.sending() < lanes
+        }
+    }
+
+    /// For the window.
+    fn show(&self) -> Vec<Active> {
+        self.active
+            .iter()
+            .map(|r| Active {
+                action: r.action.clone(),
+                size: r.size,
+                moved: r.t.moved.clone(),
+            })
+            .collect()
+    }
+
+    /// Runs the transfer on a thread of its own. A panic in there must not
+    /// leave the pass waiting for ever, so it is turned into an error.
+    fn start(&mut self, n: usize, mut remote: Box<dyn Remote + Send>) {
+        let Some(r) = self.active.iter_mut().find(|r| r.n == n) else {
+            return;
+        };
+        let (job, send) = (r.job.clone(), self.send.clone());
+        r.thread = Some(std::thread::spawn(move || {
+            let got =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match &job {
+                        Job::Fetch(f) => {
+                            fetch_file(&mut *remote, f).map(Got::Fetched)
+                        }
+                        Job::Post(s) => Ok(Got::Sent(match &s.home {
+                            Some(home) if s.seen.is_dir => {
+                                remote.create_folder(&s.id, home, name(&s.path))
+                            }
+                            Some(home) => remote.create_file(
+                                &s.id,
+                                home,
+                                name(&s.path),
+                                &s.file,
+                            ),
+                            None => remote.update_file(&s.id, &s.file),
+                        })),
+                    }
+                }));
+            let _ = send.send((
+                n,
+                got.unwrap_or_else(|_| {
+                    Err(RemoteError::Other("the transfer failed".into()).into())
+                }),
+            ));
+        }));
+    }
+}
+
+impl Drop for Pool {
+    /// First tell all of them, then wait: this way they stop at the same time.
+    fn drop(&mut self) {
+        for r in &self.active {
+            r.t.cancel.store(true, Relaxed)
+        }
+        for r in &mut self.active {
+            if let Some(t) = r.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+/// Named after its content, so that a download that was cut off can go on
+/// later.
+fn part_name(id: &str, md5: &str) -> String {
+    format!(
+        "{}-{md5}.part",
+        id.replace(
+            |c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_',
+            "_"
+        )
+    )
+}
+
+/// Returns the checksum of what is in the file at the end.
+fn fetch_file(remote: &mut dyn Remote, job: &Fetch) -> Result<String> {
+    let size = job.known.size;
+    let mut f = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&job.tmp)?;
+    // Longer than the file on Drive: this cannot be the start of it.
+    if job.have > size {
+        f.set_len(0)?
+    }
+    if job.have != size || job.have == 0 {
+        remote.download(&job.known.id, &mut f)?
+    }
+    // The local file gets the time it has on Drive.
+    f.set_modified(
+        UNIX_EPOCH + Duration::from_millis(job.known.modified_ms.max(0) as u64),
+    )?;
+    f.sync_all()?;
+    Ok(local::hash_file(&job.tmp)?)
 }
 
 impl<R: Remote> Engine<R> {
@@ -204,8 +608,12 @@ impl<R: Remote> Engine<R> {
             store: Store::open(record)?,
             root: folder.to_path_buf(),
             root_id: String::new(),
+            looked: 0,
+            gone: (HashSet::new(), Instant::now()),
             cache: HashMap::new(),
+            looking: Arc::default(),
             progress: None,
+            files: None,
             crash: None,
         })
     }
@@ -221,120 +629,389 @@ impl<R: Remote> Engine<R> {
         self.check_folder()?;
         self.finish_rename()?;
         self.fetch()?;
-        let mut report = Report::default();
-        let mut skip: HashSet<String> = HashSet::new();
-        let mut changed: HashMap<String, u32> = HashMap::new();
-        let mut deleted = 0;
-        for _ in 0..10_000 {
-            let now = self.look()?;
-            let plan = plan(
-                &now.base,
-                &now.mirror,
-                &now.view,
-                &now.local,
-                &self.root_id,
-            );
-            let total = plan.deletions + deleted;
-            let too_many = self.options.deletes == Deletes::Ask
-                && total > self.options.delete_limit
-                && total * 5 > now.base.by_path.len() + deleted;
-            report.held.clear();
-            report.not_sent = 0;
-
-            let mut todo = vec![];
-            let mut later = 0;
-            for phase in plan.phases {
-                // Only the first phase with something to do runs now. The later
-                // ones are planned again once it is done.
-                let current = todo.is_empty();
-                for a in phase {
-                    let a = match a {
-                        Action::TrashLocal { id, path }
-                        | Action::TrashRemote { id, path }
-                            if self.options.deletes == Deletes::Restore =>
-                        {
-                            Action::Forget { id, path }
-                        }
-                        a => a,
-                    };
-                    if a.changes_remote()
-                        && self.options.mode == Mode::DownloadOnly
+        let mut pass = Pass::default();
+        // "Complete" is remembered together with the choice of folders. When
+        // the user picks more of them, the progress of the whole counts again.
+        let choice = self.options.picks.name();
+        let first_time = self.store.meta("complete")?.as_ref() != Some(&choice);
+        let mut pool = Pool::new();
+        let (mut down, mut up, mut make) =
+            (VecDeque::new(), VecDeque::new(), VecDeque::new());
+        let mut dirs = HashSet::new();
+        let (mut stale, mut asked, mut look_at, mut swept) =
+            (true, Instant::now(), Instant::now(), false);
+        loop {
+            // Look at everything and plan again.
+            if stale {
+                stale = false;
+                let begin = Instant::now();
+                let (now, todo, later) =
+                    self.plan_ahead(&mut pass, first_time)?;
+                // Nothing left to do: the pass is complete.
+                if todo.is_empty() {
+                    let mut report = std::mem::take(&mut pass.report);
+                    report.issues = now.view.issues.clone();
+                    report.issues.extend(
+                        now.local
+                            .unreadable
+                            .iter()
+                            .map(|(p, why)| format!("{p}: {why}")),
+                    );
+                    if first_time
+                        && report.failed.is_empty()
+                        && report.fresh == 0
                     {
-                        report.not_sent += 1;
-                    } else if a.deletes() && too_many {
-                        report.held.push(a);
-                    } else if !skip.contains(&format!("{a:?}")) {
-                        if current {
-                            todo.push(a)
-                        } else {
-                            later += 1
-                        }
+                        self.store.set_meta("complete", &choice)?
+                    }
+                    return Ok(report);
+                }
+                pass.left = todo.len() + later;
+                pass.bytes_left = todo.iter().map(|a| now.size(a)).sum();
+                (down, up, make) = Default::default();
+                dirs = now
+                    .base
+                    .by_path
+                    .values()
+                    .filter(|b| b.is_dir)
+                    .map(|b| b.path.clone())
+                    .chain([String::new()])
+                    .collect();
+                // Transfers run side by side. All other steps are quick and are
+                // done right here, one after the other.
+                let mut others = vec![];
+                for a in todo {
+                    match a {
+                        _ if pool.has(&a) => {}
+                        Action::MakeRemoteFolder { .. } => make.push_back(a),
+                        Action::Download { .. } => down.push_back(a),
+                        Action::UploadNew { .. }
+                        | Action::UploadEdit { .. } => up.push_back(a),
+                        a => others.push(a),
                     }
                 }
-            }
-            if todo.is_empty() && !too_many && report.failed.is_empty() {
-                todo.extend(
-                    plan.untangle.filter(|a| !skip.contains(&format!("{a:?}"))),
-                );
-            }
-            // Nothing left to do: the pass is complete.
-            if todo.is_empty() {
-                report.issues = now.view.issues.clone();
-                report.issues.extend(
-                    now.local
-                        .unreadable
-                        .iter()
-                        .map(|(p, why)| format!("{p}: {why}")),
-                );
-                return Ok(report);
-            }
-            let planned = todo.len();
-            for (i, a) in todo.into_iter().enumerate() {
-                if let Some(tell) = &mut self.progress {
-                    let done = report.done.len();
-                    if !tell(Progress {
-                        done,
-                        total: done + planned - i + later,
-                        next: a.clone(),
-                    }) {
-                        return Err(SyncError::Stopped);
+                if !swept && !down.is_empty() && pool.active.is_empty() {
+                    self.sweep(&down, &now)?;
+                    swept = true;
+                }
+                // Folders and names must not change under an upload.
+                if !others.is_empty() && pool.sending() > 0 {
+                    (down, up, make) = Default::default();
+                } else {
+                    for a in others {
+                        self.tell(&mut pass, &a, now.size(&a), vec![])?;
+                        let result = self.run(&a, &now);
+                        pass.settle(a.clone(), now.size(&a), result)?;
                     }
                 }
-                match self.run(&a, &now) {
-                    Ok(Done) => {
-                        deleted += a.deletes() as usize;
-                        report.done.push(a);
+                pass.now = Some(now);
+                // On a slow disk, looking must not take up all the time.
+                look_at = Instant::now()
+                    + self.options.look_every.max(begin.elapsed() * 20);
+            }
+            let lanes = self.options.lanes;
+            // Folders first, but only those whose parent is there. When nothing
+            // else runs, the check in `prepare` finds out what is wrong with
+            // the parent.
+            let next = if pool.active.is_empty()
+                || lanes > 1 && pool.sending() < lanes
+            {
+                let ready = make.iter().position(|a| match a {
+                    Action::MakeRemoteFolder { path } => {
+                        dirs.contains(parent(path))
                     }
-                    Ok(Changed) => {
-                        let key = format!("{a:?}");
-                        let n = changed.entry(key.clone()).or_default();
-                        *n += 1;
-                        if *n > 3 {
-                            skip.insert(key);
-                            report.failed.push((
-                                a,
-                                "keeps changing, will try again later".into(),
-                            ));
+                    _ => false,
+                });
+                ready
+                    .or_else(|| {
+                        (!make.is_empty()
+                            && pool.active.is_empty()
+                            && up.is_empty()
+                            && down.is_empty())
+                        .then_some(0)
+                    })
+                    .and_then(|i| make.remove(i))
+            } else {
+                None
+            };
+            let next = next.or_else(|| {
+                if pool.room(lanes, true) {
+                    up.pop_front()
+                } else {
+                    None
+                }
+            });
+            let next = next.or_else(|| {
+                if pool.room(lanes, false) {
+                    down.pop_front()
+                } else {
+                    None
+                }
+            });
+            if let Some(a) = next {
+                let now = pass.now.take().expect("there is a plan");
+                let size = now.size(&a);
+                let result = self.prepare(&a, &now, &pool);
+                pass.now = Some(now);
+                match result {
+                    Ok(Some(job)) => {
+                        // A download that goes on starts with what is there
+                        // already.
+                        let t = Transfer::default();
+                        if let Job::Fetch(f) = &job {
+                            t.moved.store(
+                                if f.have > size { 0 } else { f.have },
+                                Relaxed,
+                            )
                         }
+                        // Start it, and go round again to fill the next lane.
+                        pool.count += 1;
+                        let n = pool.count;
+                        pool.active.push(Running {
+                            n,
+                            action: a.clone(),
+                            size,
+                            job,
+                            t: t.clone(),
+                            thread: None,
+                        });
+                        self.tell(&mut pass, &a, size, pool.show())?;
+                        pool.start(n, self.remote.helper(&t));
                     }
-                    Err(SyncError::Remote(RemoteError::Stopped)) => {
-                        return Err(SyncError::Stopped)
+                    Ok(None) => pass.settle(a, size, Ok(Changed))?,
+                    Err(e) => pass.settle(a, size, Err(e))?,
+                }
+                continue;
+            }
+            if pool.active.is_empty() {
+                stale = true;
+                continue;
+            }
+            // All lanes are busy. Wait for one to end, but wake up every second
+            // to report progress.
+            let wait = look_at
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(1));
+            if let Ok((n, got)) = pool.ended.recv_timeout(wait) {
+                if let Some(i) = pool.active.iter().position(|r| r.n == n) {
+                    let r = pool.active.remove(i);
+                    let result = got.and_then(|got| self.arrange(&r.job, got));
+                    if let (Ok(Done), Action::MakeRemoteFolder { path }) =
+                        (&result, &r.action)
+                    {
+                        dirs.insert(path.clone());
+                        if make.is_empty() {
+                            look_at = Instant::now()
+                        } // its files can go up now
                     }
-                    Err(
-                        e @ (SyncError::Interrupted
-                        | SyncError::Record(_)
-                        | SyncError::Remote(
-                            RemoteError::Offline | RemoteError::SignedOut,
-                        )),
-                    ) => return Err(e),
-                    Err(e) => {
-                        skip.insert(format!("{a:?}"));
-                        report.failed.push((a, e.to_string()));
+                    pass.settle(r.action, r.size, result)?;
+                }
+                // The next start tells about it.
+                if !up.is_empty()
+                    || !down.is_empty()
+                    || !make.is_empty()
+                    || pool.active.is_empty()
+                {
+                    continue;
+                }
+            }
+            let shown = pool.show();
+            self.tell(
+                &mut pass,
+                &shown[0].action.clone(),
+                shown[0].size,
+                shown,
+            )?;
+            if Instant::now() >= look_at {
+                // The local folder is cheap to look at, Google is asked less
+                // often.
+                if asked.elapsed() >= self.options.ask_every {
+                    self.fetch()?;
+                    asked = Instant::now();
+                }
+                stale = true;
+            }
+        }
+    }
+
+    /// Compares everything. Returns the steps that can be done now, and the
+    /// number of those that have to wait for them.
+    fn plan_ahead(
+        &mut self,
+        pass: &mut Pass,
+        first_time: bool,
+    ) -> Result<(Now, Vec<Action>, usize)> {
+        let now = self.look()?;
+        let plan = plan(
+            &now.base,
+            &now.mirror,
+            &now.view,
+            &now.local,
+            &self.root_id,
+            &self.options.rules,
+        );
+        // Many deletions at once are more likely an accident than a wish.
+        let total = plan.deletions + pass.deleted;
+        if first_time {
+            pass.whole = Some(now.whole())
+        }
+        if let Some(tell) = &mut self.files {
+            tell(&|f| each(&now.mirror, &now.base, f))
+        }
+        let too_many = self.options.deletes == Deletes::Ask
+            && total > self.options.delete_limit
+            && total * 5 > now.base.by_path.len() + pass.deleted;
+        pass.report.held.clear();
+        (pass.report.not_sent, pass.report.fresh) = (0, 0);
+        let calm = self.options.calm.as_nanos() as i64;
+        let time = local::now_ns();
+        let writing = |a: &Action| {
+            let (Action::UploadNew { path } | Action::UploadEdit { path, .. }) =
+                a
+            else {
+                return false;
+            };
+            let Some(e) = now.local.entries.get(path) else {
+                return false;
+            };
+            calm > 0 && (time - calm..=time).contains(&e.mtime_ns)
+        };
+
+        // A folder that is being deleted looks half deleted for a while. Wait
+        // until nothing more disappears, or a large deletion would pass as many
+        // small ones and never be asked about.
+        let gone: HashSet<String> = plan
+            .phases
+            .iter()
+            .flatten()
+            .filter_map(|a| match a {
+                Action::TrashRemote { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        if !gone.is_subset(&self.gone.0) {
+            self.gone.1 = Instant::now()
+        }
+        self.gone.0 = gone;
+        let deleting = self.gone.1.elapsed() < self.options.calm;
+
+        let mut todo = vec![];
+        let mut later = 0;
+        // Making folders on Drive takes long. Files that do not wait for them
+        // go on meanwhile.
+        let mut beside = vec![];
+        for phase in plan.phases {
+            // Only the first phase with something to do runs now. The later
+            // ones are planned again once it is done.
+            let current = todo.is_empty();
+            let along = !current
+                && beside.is_empty()
+                && later == 0
+                && todo.iter().all(|a| {
+                    matches!(
+                        a,
+                        Action::MakeRemoteFolder { .. }
+                            | Action::MakeLocalFolder { .. }
+                            | Action::Adopt { .. }
+                    )
+                });
+            for a in phase {
+                let a = match a {
+                    Action::TrashLocal { id, path }
+                    | Action::TrashRemote { id, path }
+                        if self.options.deletes == Deletes::Restore =>
+                    {
+                        Action::Forget { id, path }
+                    }
+                    Action::TrashLocal { id, path }
+                        if self.options.rules.deleted_on_drive
+                            == OneSide::BringBack =>
+                    {
+                        Action::Forget { id, path }
+                    }
+                    Action::TrashRemote { id, path }
+                        if self.options.rules.deleted_here
+                            == OneSide::BringBack =>
+                    {
+                        Action::Forget { id, path }
+                    }
+                    a => a,
+                };
+                // Not now: count it, hold it back, or leave it for later.
+                if a.changes_remote() && self.options.mode == Mode::DownloadOnly
+                {
+                    pass.report.not_sent += 1;
+                } else if deleting && matches!(a, Action::TrashRemote { .. }) {
+                    pass.report.fresh += 1;
+                } else if a.deletes() && too_many {
+                    pass.report.held.push(a);
+                } else if writing(&a) {
+                    pass.report.fresh += 1;
+                } else if !pass.skip.contains(&format!("{a:?}")) {
+                    match a {
+                        a if current => todo.push(a),
+                        Action::Download { .. }
+                        | Action::UploadNew { .. }
+                        | Action::UploadEdit { .. }
+                            if along =>
+                        {
+                            beside.push(a)
+                        }
+                        _ => later += 1,
                     }
                 }
             }
         }
-        Ok(report)
+        todo.append(&mut beside);
+        if todo.is_empty()
+            && !too_many
+            && pass.report.failed.is_empty()
+            && pass.report.fresh == 0
+        {
+            todo.extend(
+                plan.untangle
+                    .filter(|a| !pass.skip.contains(&format!("{a:?}"))),
+            );
+        }
+        Ok((now, todo, later))
+    }
+
+    /// Something that changes when the folder does, for a quick look between
+    /// passes.
+    pub fn peek(&self) -> u64 {
+        local::fingerprint(&self.root)
+    }
+
+    /// Reports progress to the window. An error here means that the user wants
+    /// to stop.
+    fn tell(
+        &mut self,
+        pass: &mut Pass,
+        next: &Action,
+        size: u64,
+        active: Vec<Active>,
+    ) -> Result<()> {
+        let Some(tell) = &mut self.progress else {
+            return Ok(());
+        };
+        let done = pass.report.done.len();
+        let finished = pass.report.done[pass.told..].to_vec();
+        pass.told = done;
+        let p = Progress {
+            done,
+            total: done + pass.left,
+            next: next.clone(),
+            size,
+            bytes_done: pass.bytes_done,
+            bytes_total: pass.bytes_done + pass.bytes_left,
+            whole: pass.whole,
+            finished,
+            active,
+        };
+        if tell(p) {
+            Ok(())
+        } else {
+            Err(SyncError::Stopped)
+        }
     }
 
     /// A place where the tests can pretend a crash.
@@ -396,7 +1073,7 @@ impl<R: Remote> Engine<R> {
             &self.root_id,
             &self.store.base()?,
             self.options.names,
-            &HashSet::new(),
+            &Picks::default(),
         );
         let mut out = vec![FolderInfo {
             id: self.root_id.clone(),
@@ -425,10 +1102,18 @@ impl<R: Remote> Engine<R> {
         Ok(out)
     }
 
+    /// Every file on Drive that is not in its trash: name, size, and whether it
+    /// is on this computer too.
+    pub fn each_file(&self, mut f: impl FnMut(&str, u64, bool)) -> Result<()> {
+        each(&self.store.remote()?, &self.store.base()?, &mut f);
+        Ok(())
+    }
+
     /// Brings the record of Drive up to date. Normally that is a short list of
     /// changes; the first time, or if the token is too old, it is the full
     /// list.
     fn fetch(&mut self) -> Result<()> {
+        self.looking.ask();
         let root = self.remote.root_id()?;
         match self.store.meta("root")? {
             None => self.store.set_meta("root", &root)?,
@@ -489,9 +1174,12 @@ impl<R: Remote> Engine<R> {
             &self.root_id,
             &base,
             self.options.names,
-            &self.options.excluded,
+            &self.options.picks,
         );
-        let local = local::scan(&self.root, &base, &mut self.cache)?;
+        self.looked = self.peek();
+        self.looking.read();
+        let local =
+            local::scan(&self.root, &base, &mut self.cache, &self.looking)?;
         // Files that had to be read again but are the same as before: remember
         // that, so the next scan can trust their size and time.
         self.store.confirm(base.by_path.values().filter_map(|b| {
@@ -611,29 +1299,12 @@ impl<R: Remote> Engine<R> {
                 self.agree(id, path, "", &folder())?;
                 Ok(Done)
             }
-            Action::MakeRemoteFolder { path } => self.create(path, None),
-            Action::UploadNew { path } => {
-                self.create(path, Some(&now.local.entries[path]))
+            Action::Download { .. }
+            | Action::UploadNew { .. }
+            | Action::UploadEdit { .. }
+            | Action::MakeRemoteFolder { .. } => {
+                unreachable!("transfers run side by side")
             }
-            Action::UploadEdit { id, path } => {
-                let seen = &now.local.entries[path];
-                if !self.untouched(path, seen)
-                    || !self.unchanged_on_drive(&now.mirror[id])?
-                {
-                    return Ok(Changed);
-                }
-                let f = self.remote.update_file(id, &self.full(path))?;
-                self.step()?;
-                self.store.put_remote(&f)?;
-                self.agree(
-                    id,
-                    path,
-                    f.md5.as_deref().unwrap_or(""),
-                    &recheck(seen),
-                )?;
-                Ok(Done)
-            }
-            Action::Download { id, path } => self.download(id, path, now),
             Action::MoveLocal { id, to } => {
                 let base = self.store.base()?;
                 let Some(from) = base.path_of.get(id) else {
@@ -644,6 +1315,19 @@ impl<R: Remote> Engine<R> {
             Action::KeepBoth { path } => {
                 let to = self.conflict_name(path, now)?;
                 self.rename(path, &to)
+            }
+            // The user's version is moved to the trash, never deleted.
+            Action::SetAside { path } => {
+                if !now
+                    .local
+                    .entries
+                    .get(path)
+                    .is_some_and(|e| self.untouched(path, e))
+                {
+                    return Ok(Changed);
+                }
+                fs::rename(self.full(path), self.trash_name(path)?)?;
+                Ok(Done)
             }
             Action::MoveRemote { id, to } => {
                 let base = self.store.base()?;
@@ -702,90 +1386,202 @@ impl<R: Remote> Engine<R> {
         }
     }
 
-    /// Creates a file (or a folder, if `seen` is None) on Drive. The ID is
-    /// recorded first: if the answer gets lost, the retry finds the same file.
-    fn create(
-        &mut self,
-        path: &str,
-        seen: Option<&LocalEntry>,
-    ) -> Result<Outcome> {
-        let Some(home) = self.folder_id(parent(path))? else {
-            return Ok(Changed);
-        };
-        match seen {
-            Some(e) if !self.untouched(path, e) => return Ok(Changed),
-            None if !self.full(path).is_dir() => return Ok(Changed),
-            _ => {}
+    /// The ID for something new on Drive. It is recorded first: if the answer
+    /// to the request gets lost, the retry finds the same item.
+    fn reserve(&mut self, path: &str) -> Result<String> {
+        if let Some(id) = self.store.pending_create(path)? {
+            return Ok(id);
         }
-        let id = match self.store.pending_create(path)? {
-            Some(id) => id,
-            None => {
-                let id = self.remote.new_id()?;
-                self.store.set_pending_create(path, &id)?;
-                id
-            }
-        };
-        self.step()?;
-        let made = match seen {
-            Some(_) => self.remote.create_file(
-                &id,
-                &home,
-                name(path),
-                &self.full(path),
-            ),
-            None => self.remote.create_folder(&id, &home, name(path)),
-        };
-        let f = match made {
-            Err(RemoteError::AlreadyExists) => {
-                // Made earlier. Let the planner compare it like any other file.
-                let f = self.remote.get(&id);
-                self.store.clear_pending_create(path)?;
-                self.store.put_remote(&f?)?;
-                return Ok(Changed);
-            }
-            r => r?,
-        };
-        self.step()?;
-        self.store.put_remote(&f)?;
-        let e = seen.map_or_else(folder, recheck);
-        self.agree(&id, path, f.md5.as_deref().unwrap_or(""), &e)?;
-        Ok(Done)
+        let id = self.remote.new_id()?;
+        self.store.set_pending_create(path, &id)?;
+        Ok(id)
     }
 
-    /// Downloads beside the real file and swaps it in only once it is complete.
-    fn download(&mut self, id: &str, path: &str, now: &Now) -> Result<Outcome> {
-        let known = &now.mirror[id];
-        if fs4::available_space(&self.root)?
-            < known.size.saturating_add(self.options.keep_free)
+    /// Made earlier. Let the planner compare it like any other item.
+    fn made_before(&mut self, id: &str, path: &str) -> Result<Outcome> {
+        let f = self.remote.get(id);
+        self.store.clear_pending_create(path)?;
+        self.store.put_remote(&f?)?;
+        Ok(Changed)
+    }
+
+    /// Compares Drive's checksum with the file that was sent. What Drive has is
+    /// in the record already, so if it is something else, the file here counts
+    /// as edited and is sent again.
+    fn arrived(
+        &self,
+        path: &str,
+        seen: &LocalEntry,
+        f: &RemoteFile,
+    ) -> Outcome {
+        // A file that was edited meanwhile differs for a good reason.
+        if f.md5.as_ref().is_some_and(|m| *m != seen.md5)
+            && self.untouched(path, seen)
         {
-            return Err(RemoteError::Other(
-                "not enough free space on this disk".into(),
-            )
-            .into());
+            Damaged
+        } else {
+            Done
         }
-        let tmp = self.root.join(OWN_DIR).join("tmp").join("download");
+    }
+
+    /// Removes what is left of downloads that nobody wants any more.
+    fn sweep(&self, todo: &VecDeque<Action>, now: &Now) -> Result<()> {
+        let wanted: HashSet<String> = todo
+            .iter()
+            .filter_map(|a| match a {
+                Action::Download { id, .. } => Some(part_name(
+                    id,
+                    now.mirror[id].md5.as_deref().unwrap_or_default(),
+                )),
+                _ => None,
+            })
+            .collect();
+        for old in fs::read_dir(self.root.join(OWN_DIR).join("tmp"))?.flatten()
+        {
+            if old.file_name().to_str().is_none_or(|n| !wanted.contains(n)) {
+                let _ = fs::remove_file(old.path());
+            }
+        }
+        Ok(())
+    }
+
+    /// The checks before a transfer. None if something is not as planned.
+    fn prepare(
+        &mut self,
+        a: &Action,
+        now: &Now,
+        pool: &Pool,
+    ) -> Result<Option<Job>> {
         self.step()?;
-        {
-            let mut f = File::create(&tmp)?;
-            self.remote.download(id, &mut f)?;
-            // The local file gets the time it has on Drive.
-            f.set_modified(
-                UNIX_EPOCH
-                    + Duration::from_millis(known.modified_ms.max(0) as u64),
-            )?;
-            f.sync_all()?;
+        let (id, path) = match a {
+            Action::Download { id, path } => {
+                let known = now.mirror[id].clone();
+                let md5 = known.md5.clone().unwrap_or_default();
+                let tmp = self
+                    .root
+                    .join(OWN_DIR)
+                    .join("tmp")
+                    .join(part_name(id, &md5));
+                let have = fs::metadata(&tmp).map_or(0, |m| m.len());
+                // Room that the running ones still need.
+                let promised: u64 = pool
+                    .active
+                    .iter()
+                    .filter(|r| matches!(r.job, Job::Fetch(_)))
+                    .map(|r| r.size.saturating_sub(r.t.moved.load(Relaxed)))
+                    .sum();
+                let need = known
+                    .size
+                    .saturating_sub(have)
+                    .saturating_add(promised)
+                    .saturating_add(self.options.keep_free);
+                if fs4::available_space(&self.root)? < need {
+                    return Err(RemoteError::Other(
+                        "not enough free space on this disk".into(),
+                    )
+                    .into());
+                }
+                let seen = now.local.entries.get(path).cloned();
+                return Ok(Some(Job::Fetch(Arc::new(Fetch {
+                    known,
+                    path: path.clone(),
+                    md5,
+                    tmp,
+                    have,
+                    seen,
+                }))));
+            }
+            Action::UploadEdit { id, path } => (Some(id), path),
+            Action::UploadNew { path } | Action::MakeRemoteFolder { path } => {
+                (None, path)
+            }
+            _ => unreachable!("not a transfer"),
+        };
+        let seen = now.local.entries[path].clone();
+        if !(if seen.is_dir {
+            self.full(path).is_dir()
+        } else {
+            self.untouched(path, &seen)
+        }) {
+            return Ok(None);
         }
-        let md5 = local::hash_file(&tmp)?;
-        if Some(&md5) != known.md5.as_ref() {
-            fs::remove_file(&tmp)?;
-            if !self.unchanged_on_drive(known)? {
+        // An edit goes to the known file, if nobody changed it on Drive
+        // meanwhile. Something new gets its ID here and now.
+        let (id, home) = match id {
+            Some(id) if self.unchanged_on_drive(&now.mirror[id])? => {
+                (id.clone(), None)
+            }
+            Some(_) => return Ok(None),
+            None => {
+                let Some(home) = self.folder_id(parent(path))? else {
+                    return Ok(None);
+                };
+                let id = self.reserve(path)?;
+                self.step()?;
+                (id, Some(home))
+            }
+        };
+        // Nothing may come between these checks and the upload.
+        Ok(Some(Job::Post(Arc::new(Post {
+            id,
+            path: path.clone(),
+            file: self.full(path),
+            home,
+            seen,
+        }))))
+    }
+
+    /// Finishes a transfer: the record, and the file in its place.
+    fn arrange(&mut self, job: &Job, got: Got) -> Result<Outcome> {
+        match (job, got) {
+            (Job::Fetch(f), Got::Fetched(md5)) => self.put_in_place(f, &md5),
+            (Job::Post(s), Got::Sent(answer)) => {
+                let f = match answer {
+                    Err(RemoteError::AlreadyExists) if s.home.is_some() => {
+                        return self.made_before(&s.id, &s.path)
+                    }
+                    r => r?,
+                };
+                self.step()?;
+                self.store.put_remote(&f)?;
+                self.agree(
+                    &s.id,
+                    &s.path,
+                    f.md5.as_deref().unwrap_or(""),
+                    &if s.seen.is_dir {
+                        folder()
+                    } else {
+                        recheck(&s.seen)
+                    },
+                )?;
+                Ok(self.arrived(&s.path, &s.seen, &f))
+            }
+            _ => unreachable!("an upload is no download"),
+        }
+    }
+
+    /// Swaps a complete download in for the real file.
+    fn put_in_place(&mut self, job: &Fetch, found: &str) -> Result<Outcome> {
+        let Fetch {
+            known,
+            path,
+            md5,
+            tmp,
+            have,
+            seen,
+        } = job;
+        if found != md5 {
+            fs::remove_file(tmp)?;
+            // After a power cut the first part may be damaged: once more, from
+            // the start.
+            if *have > 0 || !self.unchanged_on_drive(known)? {
                 return Ok(Changed);
             }
             return Err(
                 RemoteError::Other("the download was damaged".into()).into()
             );
         }
-        let m = fs::metadata(&tmp)?;
+        let m = fs::metadata(tmp)?;
         let entry = LocalEntry {
             is_dir: false,
             md5: md5.clone(),
@@ -794,16 +1590,20 @@ impl<R: Remote> Engine<R> {
             checked_ns: local::now_ns(),
         };
         self.step()?;
-        match now.local.entries.get(path) {
+        // The folder may have been moved or deleted meanwhile.
+        if !self.full(parent(path)).is_dir() {
+            return Ok(Changed);
+        }
+        match seen {
             Some(seen) if self.untouched(path, seen) => {
-                fs::rename(&tmp, self.full(path))?
+                fs::rename(tmp, self.full(path))?
             }
             Some(_) => return Ok(Changed),
-            None if !rename_new(&tmp, &self.full(path))? => return Ok(Changed),
+            None if !rename_new(tmp, &self.full(path))? => return Ok(Changed),
             None => {}
         }
         self.step()?;
-        self.agree(id, path, &md5, &entry)?;
+        self.agree(&known.id, path, md5, &entry)?;
         Ok(Done)
     }
 

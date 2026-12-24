@@ -196,13 +196,50 @@ fn drive_op(
     }
 }
 
-fn run(seed: u64) -> (usize, usize) {
+/// Ticks and unticks folders at random.
+fn choose(d: &Drive, r: &mut Rng) -> gosync_core::Picks {
+    let mut p = gosync_core::Picks::default();
+    let folders: Vec<_> = d
+        .live()
+        .iter()
+        .filter(|f| f.kind == Kind::Folder)
+        .map(|f| f.id.clone())
+        .chain(["root".to_string()])
+        .collect();
+    for f in folders {
+        match r.below(5) {
+            0 | 1 => {
+                p.off.insert(f);
+            }
+            2 => {
+                p.on.insert(f);
+            }
+            _ => {}
+        }
+    }
+    p
+}
+
+fn run(seed: u64, picky: bool) -> (usize, usize) {
     let mut r = Rng(seed);
+    // With other rules one version may win, so only agreement is checked.
+    let ruled = seed % 4 == 2;
+    let mut rules = gosync_core::Rules::default();
+    if ruled {
+        use gosync_core::{BothChanged::*, OneSide::*};
+        rules.both_changed = [KeepBoth, Newest, Drive, Here][r.below(4)];
+        rules.deleted_here = [DeleteToo, BringBack][r.below(2)];
+        rules.deleted_on_drive = [DeleteToo, BringBack][r.below(2)];
+    }
     let w = World::new();
     let written = Arc::new(Mutex::new(Written::default()));
     let story = Arc::new(Mutex::new(Vec::<String>::new()));
     let (mut crashes, mut outages) = (0, 0);
+    let mut picks = gosync_core::Picks::default();
     for _ in 0..3 + r.below(6) {
+        if picky && r.one_in(2) {
+            picks = choose(&w.drive.d(), &mut r);
+        }
         for _ in 0..r.below(7) {
             let mut wr = written.lock().unwrap();
             let s = if r.one_in(2) {
@@ -214,6 +251,11 @@ fn run(seed: u64) -> (usize, usize) {
         }
         let mut e = w.engine();
         e.options.deletes = Deletes::Allow;
+        e.options.picks = picks.clone();
+        e.options.rules = rules;
+        e.options.lanes = if seed % 3 == 0 { 3 } else { 1 };
+        w.drive.d().garble = if seed % 5 == 0 { r.below(3) } else { 0 };
+        story.lock().unwrap().push(format!("PICKS {picks:?}"));
         if r.one_in(8) {
             w.drive.d().expired = true;
         }
@@ -256,11 +298,16 @@ fn run(seed: u64) -> (usize, usize) {
             Err(e) => panic!("seed {seed}: {e}"),
         }
         w.drive.d().fail_in = None;
+        w.drive.d().garble = 0;
+    }
+    if picky {
+        settle(&w, &picks, seed, &story);
     }
     let mut calm = false;
     for _ in 0..8 {
         let mut e = w.engine();
         e.options.deletes = Deletes::Allow;
+        e.options.rules = rules;
         let rep = e.sync().unwrap();
         story.lock().unwrap().push(format!("FINAL {rep:?}"));
         if rep.done.is_empty() && rep.failed.is_empty() {
@@ -270,16 +317,30 @@ fn run(seed: u64) -> (usize, usize) {
     }
     let (here, there) = (w.tree(), w.drive.d().tree());
     let have: BTreeSet<_> = here.values().flatten().cloned().collect();
+    // Edited on Drive between the last check and the upload: see "One gap" in
+    // the README. With one file at a time nothing in this test happens in
+    // between, so there it must not occur at all.
+    let raced: BTreeSet<_> = w
+        .drive
+        .d()
+        .raced
+        .iter()
+        .map(|t| String::from_utf8(t.clone()).unwrap())
+        .collect();
+    assert!(
+        raced.is_empty() || seed % 3 == 0,
+        "seed {seed}: an upload without a check: {raced:?}"
+    );
     let lost: Vec<_> = written
         .lock()
         .unwrap()
         .needed
         .iter()
-        .filter(|t| !have.contains(*t))
+        .filter(|t| !have.contains(*t) && !raced.contains(*t))
         .cloned()
         .collect();
     let temp = here.keys().any(|p| p.contains("gosync-moving"));
-    if !calm || here != there || !lost.is_empty() || temp {
+    if !calm || here != there || !lost.is_empty() && !ruled || temp {
         for s in story.lock().unwrap().iter().filter(|s| !s.is_empty()) {
             println!("{s}");
         }
@@ -291,12 +352,35 @@ fn run(seed: u64) -> (usize, usize) {
     (crashes, outages)
 }
 
+/// With a choice of folders in force the passes must also come to an end.
+fn settle(
+    w: &World,
+    picks: &gosync_core::Picks,
+    seed: u64,
+    story: &Mutex<Vec<String>>,
+) {
+    for _ in 0..8 {
+        let mut e = w.engine();
+        e.options.deletes = Deletes::Allow;
+        e.options.picks = picks.clone();
+        let rep = e.sync().unwrap();
+        story.lock().unwrap().push(format!("PICKED {rep:?}"));
+        if rep.done.is_empty() && rep.failed.is_empty() {
+            return;
+        }
+    }
+    for s in story.lock().unwrap().iter() {
+        println!("{s}");
+    }
+    panic!("seed {seed}: does not settle with {picks:?}");
+}
+
 #[test]
 fn nothing_is_lost_and_both_sides_agree() {
     let env =
         |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
     if let Some(s) = env("GOSYNC_SEED") {
-        run(s);
+        run(s, s % 2 == 1);
         return;
     }
     let runs = env("GOSYNC_RUNS").unwrap_or(300);
@@ -315,7 +399,7 @@ fn nothing_is_lost_and_both_sides_agree() {
                 if seed >= first + runs {
                     return;
                 }
-                let (a, b) = run(seed);
+                let (a, b) = run(seed, seed % 2 == 1);
                 c.fetch_add(a, Relaxed);
                 o.fetch_add(b, Relaxed);
             });

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 /// What GoSync asks for: to see, change and add files on the Drive.
@@ -233,6 +234,20 @@ pub fn sign_in(
     open: impl FnOnce(&str),
     cancel: &AtomicBool,
 ) -> Result<Account, SignInError> {
+    sign_in_with(key, ep, open, cancel, &channel().1, |_| {})
+}
+
+/// The same for a browser on another computer: it ends on a page that cannot
+/// load there, and the user types in its address. `refused` hears why something
+/// typed is not the right address.
+pub fn sign_in_with(
+    key: &ClientKey,
+    ep: &Endpoints,
+    open: impl FnOnce(&str),
+    cancel: &AtomicBool,
+    typed: &Receiver<String>,
+    refused: impl Fn(&str),
+) -> Result<Account, SignInError> {
     // `state` proves that an answer belongs to this sign-in. Only its hash goes
     // along for `verifier`, so whoever sees the address cannot use the code.
     let (verifier, state) = (random()?, random()?);
@@ -261,6 +276,11 @@ pub fn sign_in(
     let code = loop {
         if cancel.load(Relaxed) {
             return Err(SignInError::Cancelled);
+        }
+        for text in typed.try_iter().filter(|t| !t.trim().is_empty()) {
+            if let Err(why) = wait.typed(&text) {
+                refused(why)
+            }
         }
         if start.elapsed() > Duration::from_secs(600) {
             return Err(SignInError::TimedOut);

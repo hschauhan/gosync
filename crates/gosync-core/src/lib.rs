@@ -12,7 +12,9 @@ pub mod remote;
 pub mod store;
 
 pub use engine::{
-    Deletes, Engine, FolderInfo, Mode, Options, Progress, Report, SyncError,
+    Active, Deletes, Engine, FolderInfo, Mode, Options, Progress, Report,
+    SyncError, Whole,
 };
-pub use plan::{Action, NameRules};
-pub use remote::{Changes, Kind, Remote, RemoteError, RemoteFile};
+pub use local::{Look, Looking};
+pub use plan::{Action, BothChanged, NameRules, OneSide, Picks, Rules};
+pub use remote::{Changes, Kind, Remote, RemoteError, RemoteFile, Transfer};

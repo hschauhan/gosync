@@ -342,7 +342,7 @@ fn unselected_folders_are_left_alone_on_both_sides() {
     w.drive.d().add(&never, "big.bin", "big");
     let go = || {
         let mut e = w.engine();
-        e.options.excluded = [docs.clone(), never.clone()].into();
+        e.options.picks.off = [docs.clone(), never.clone()].into();
         let r = e.sync().unwrap();
         assert!(r.failed.is_empty() && r.issues.is_empty(), "{r:?}");
         r
@@ -381,6 +381,71 @@ fn unselected_folders_are_left_alone_on_both_sides() {
 }
 
 #[test]
+fn one_subfolder_of_an_unticked_folder() {
+    let w = World::new();
+    let (deep, sib) = {
+        let mut d = w.drive.d();
+        d.add("root", "loose.txt", "loose");
+        let a = d.mkdir("root", "A");
+        d.add(&a, "a.txt", "a");
+        let (b, sib) = (d.mkdir(&a, "B"), d.mkdir(&a, "Sibling"));
+        d.add(&sib, "s.txt", "s");
+        let deep = d.mkdir(&b, "Deep");
+        d.add(&deep, "x.txt", "x");
+        let no = d.mkdir(&deep, "No");
+        d.add(&no, "n.txt", "n");
+        (deep, sib)
+    };
+    let (root, no) = ("root".to_string(), w.id("A/B/Deep/No"));
+    let go = |on: &[&String]| {
+        let mut e = w.engine();
+        e.options.picks = gosync_core::Picks {
+            off: [root.clone(), no.clone()].into(),
+            on: on.iter().map(|s| s.to_string()).collect(),
+        };
+        let r = e.sync().unwrap();
+        assert!(r.failed.is_empty() && r.issues.is_empty(), "{r:?}");
+        r
+    };
+    go(&[&deep]);
+    assert_eq!(w.paths(), ["A", "A/B", "A/B/Deep", "A/B/Deep/x.txt"]);
+    assert!(go(&[&deep]).done.is_empty());
+    // only the picked folder takes part, in both directions
+    for p in ["own.txt", "A/own.txt", "A/own/f.txt", "A/B/Deep/new.txt"] {
+        w.write(p, p);
+    }
+    w.drive.d().add("root", "more.txt", "more");
+    w.drive.d().add(&deep, "y.txt", "y");
+    assert_eq!(go(&[&deep]).done.len(), 2);
+    assert!(
+        w.drive.d().tree().contains_key("A/B/Deep/new.txt")
+            && !w.drive.d().tree().contains_key("A/own.txt")
+    );
+    assert!(w.at("A/B/Deep/y.txt").exists() && !w.at("more.txt").exists());
+    // renames reach the other side, and the folder stays picked
+    fs::rename(w.at("A/B/Deep"), w.at("A/B/Deeper")).unwrap();
+    go(&[&deep]);
+    assert_eq!(w.id("A/B/Deeper"), deep);
+    let a = w.id("A");
+    w.drive.d().mv(&a, "root", "AA");
+    go(&[&deep]);
+    assert!(
+        w.at("AA/B/Deeper/x.txt").exists()
+            && w.at("AA/own.txt").exists()
+            && !w.at("A").exists()
+    );
+    // another choice: what is here stays, and is no longer touched
+    let before = w.drive.d().writes;
+    go(&[&sib]);
+    fs::remove_file(w.at("AA/B/Deeper/x.txt")).unwrap();
+    assert!(go(&[&sib]).done.is_empty());
+    assert!(w.at("AA/Sibling/s.txt").exists() && w.drive.d().writes == before);
+    // everything again
+    sync(&w);
+    same(&w);
+}
+
+#[test]
 fn progress_counts_and_can_stop() {
     let w = World::new();
     for i in 0..10 {
@@ -394,15 +459,277 @@ fn progress_counts_and_can_stop() {
     let s = seen.clone();
     let mut e = w.engine();
     e.progress = Some(Box::new(move |p| {
-        s.lock().unwrap().push((p.done, p.total));
+        s.lock().unwrap().push((
+            p.done,
+            p.total,
+            p.size,
+            p.bytes_done,
+            p.bytes_total,
+        ));
         true
     }));
     e.sync().unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
-        (0..6).map(|i| (i, 6)).collect::<Vec<_>>()
+        (0..6)
+            .map(|i| (i, 6, 2, 2 * i as u64, 12))
+            .collect::<Vec<_>>()
     );
     same(&w);
+}
+
+#[test]
+fn only_same_names_that_matter_are_reported() {
+    let w = synced();
+    let docs = w.id("docs");
+    let (same, other) = {
+        let mut d = w.drive.d();
+        (
+            d.add(&docs, "twin.txt", "one"),
+            d.add(&docs, "twin.txt", "one"),
+        )
+    };
+    let r = w.engine().sync().unwrap();
+    assert!(
+        r.issues.is_empty() && w.read("docs/twin.txt") == "one",
+        "{:?}",
+        r.issues
+    );
+    // which of the two is synced here does not matter: now they differ
+    w.drive.d().edit(&same, b"two");
+    let r = w.engine().sync().unwrap();
+    assert_eq!(r.issues.len(), 1);
+    let mut e = w.engine();
+    e.options.picks.off.insert(docs.clone());
+    assert!(e.sync().unwrap().issues.is_empty());
+    w.drive.d().mv(&other, &docs, "second.txt");
+    let r = w.engine().sync().unwrap();
+    assert!(
+        r.issues.is_empty()
+            && w.at("docs/twin.txt").exists()
+            && w.at("docs/second.txt").exists()
+    );
+}
+
+#[test]
+fn the_user_decides_who_wins() {
+    use gosync_core::{BothChanged::*, OneSide::*, Rules};
+    let go = |w: &World, rules: Rules| {
+        for _ in 0..3 {
+            let mut e = w.engine();
+            e.options.rules = rules;
+            let r = e.sync().unwrap();
+            assert!(r.failed.is_empty() && r.held.is_empty(), "{r:?}");
+        }
+        same(w);
+    };
+    let trash = |w: &World| {
+        common::tree(&w.at(".gosync"))
+            .into_iter()
+            .filter(|(p, _)| p.starts_with("trash"))
+            .filter_map(|(_, t)| t)
+            .collect::<Vec<_>>()
+    };
+    for (rule, newer_here, wins) in [
+        (Drive, true, "theirs"),
+        (Here, false, "mine"),
+        (Newest, false, "theirs"),
+        (Newest, true, "mine"),
+    ] {
+        let w = synced();
+        let id = w.id("a.txt");
+        w.write("a.txt", "mine");
+        w.drive.d().edit(&id, b"theirs");
+        let there = w.drive.d().items[&id].0.modified_ms as u64;
+        let f = fs::File::options().write(true).open(w.at("a.txt")).unwrap();
+        f.set_modified(
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_millis(if newer_here {
+                    there + 50
+                } else {
+                    there - 50
+                }),
+        )
+        .unwrap();
+        go(
+            &w,
+            Rules {
+                both_changed: rule,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (w.read("a.txt").as_str(), w.id("a.txt") == id),
+            (wins, true),
+            "{rule:?}"
+        );
+        assert!(!w.paths().iter().any(|p| p.contains("conflict")));
+        assert_eq!(
+            trash(&w),
+            if wins == "theirs" {
+                vec!["mine".to_string()]
+            } else {
+                vec![]
+            }
+        );
+    }
+    // an edited file is never deleted, whatever the rules
+    for both_changed in [KeepBoth, Newest, Drive, Here] {
+        let w = synced();
+        let (a, b) = (w.id("a.txt"), w.id("docs/b.txt"));
+        fs::remove_file(w.at("a.txt")).unwrap();
+        w.drive.d().edit(&a, b"theirs");
+        w.write("docs/b.txt", "mine");
+        w.drive.d().trash_it(&b);
+        go(
+            &w,
+            Rules {
+                both_changed,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            (w.read("a.txt").as_str(), w.read("docs/b.txt").as_str()),
+            ("theirs", "mine")
+        );
+    }
+    // deletions that are taken back
+    let w = synced();
+    let b = w.id("docs/b.txt");
+    fs::remove_file(w.at("a.txt")).unwrap();
+    w.drive.d().trash_it(&b);
+    let before = w.paths().len();
+    go(
+        &w,
+        Rules {
+            deleted_here: BringBack,
+            deleted_on_drive: BringBack,
+            ..Default::default()
+        },
+    );
+    assert!(
+        w.at("a.txt").exists()
+            && w.at("docs/b.txt").exists()
+            && w.paths().len() == before + 1
+    );
+    let docs = w.id("docs");
+    w.drive.d().trash_it(&docs);
+    go(
+        &w,
+        Rules {
+            deleted_on_drive: BringBack,
+            ..Default::default()
+        },
+    );
+    assert!(w.at("docs/b.txt").exists());
+    fs::remove_dir_all(w.at("docs")).unwrap();
+    go(
+        &w,
+        Rules {
+            deleted_here: BringBack,
+            ..Default::default()
+        },
+    );
+    assert!(w.at("docs/b.txt").exists());
+}
+
+#[test]
+fn progress_counts_earlier_passes_until_all_is_synced() {
+    let w = World::new();
+    for i in 0..4 {
+        w.drive.d().add("root", &format!("{i}.txt"), "12345");
+    }
+    let look = |stop: usize| {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let s = seen.clone();
+        let mut e = w.engine();
+        e.progress = Some(Box::new(move |p| {
+            s.lock().unwrap().push(
+                p.whole
+                    .map(|w| (w.files_done, w.files, w.bytes_done, w.bytes)),
+            );
+            p.done < stop
+        }));
+        let _ = e.sync();
+        let v = seen.lock().unwrap().clone();
+        v
+    };
+    assert_eq!(
+        look(2),
+        [
+            Some((0, 4, 0, 20)),
+            Some((1, 4, 5, 20)),
+            Some((2, 4, 10, 20))
+        ]
+    );
+    assert_eq!(
+        look(9),
+        [Some((2, 4, 10, 20)), Some((3, 4, 15, 20))],
+        "a restart does not begin at zero"
+    );
+    // later passes count only what is new
+    w.drive.d().add("root", "new.txt", "1");
+    assert_eq!(look(9), [None]);
+}
+
+#[test]
+fn a_cut_off_download_goes_on() {
+    let w = World::new();
+    let text = "0123456789".repeat(10);
+    let id = w.drive.d().add("root", "big.txt", &text);
+    let parts = || {
+        fs::read_dir(w.at(".gosync/tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<Vec<_>>()
+    };
+    // the last request of a first pass is the download
+    let cut = || {
+        (0..)
+            .find(|n| {
+                {
+                    let mut d = w.drive.d();
+                    d.fail_in = Some(*n);
+                    d.fail_after = true;
+                }
+                assert!(matches!(
+                    w.engine().sync(),
+                    Err(SyncError::Remote(gosync_core::RemoteError::Offline))
+                ));
+                parts()
+                    .first()
+                    .is_some_and(|p| fs::metadata(p).unwrap().len() == 50)
+            })
+            .unwrap()
+    };
+    cut();
+    assert!(!w.at("big.txt").exists());
+    {
+        let mut d = w.drive.d();
+        d.fail_in = None;
+        d.sent = 0;
+    }
+    sync(&w);
+    assert_eq!(
+        (w.read("big.txt"), w.drive.d().sent),
+        (text.clone(), 50),
+        "only the rest is sent"
+    );
+    // a damaged first part is noticed, and the file is fetched again
+    w.drive.d().edit(&id, text.replace('0', "x").as_bytes());
+    cut();
+    fs::write(&parts()[0], "z".repeat(50)).unwrap();
+    w.drive.d().fail_in = None;
+    sync(&w);
+    assert_eq!(w.read("big.txt"), text.replace('0', "x"));
+    // changed on Drive meanwhile: the old part is of no use
+    w.drive.d().edit(&id, text.replace('1', "y").as_bytes());
+    cut();
+    w.drive.d().edit(&id, text.replace('2', "y").as_bytes());
+    w.drive.d().fail_in = None;
+    sync(&w);
+    assert_eq!(w.read("big.txt"), text.replace('2', "y"));
+    assert!(parts().is_empty());
 }
 
 #[test]
@@ -417,4 +744,277 @@ fn a_full_disk_is_never_filled_up() {
         "{r:?}"
     );
     assert!(!w.at("a.txt").exists());
+}
+
+#[test]
+fn three_downloads_at_a_time() {
+    use std::sync::{Arc, Mutex};
+    let w = World::new();
+    let text = |i: usize| format!("file {i} ").repeat(40);
+    for i in 0..9 {
+        w.drive.d().add("root", &format!("f{i}.txt"), &text(i));
+    }
+    let run = |stop: usize| {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        let mut e = w.engine();
+        e.options.lanes = 3;
+        e.progress = Some(Box::new(move |p| {
+            assert!(
+                p.active.iter().any(|a| a.action == p.next)
+                    && p.active.iter().all(|a| a.size > 0)
+            );
+            s.lock().unwrap().push((
+                p.done,
+                p.total,
+                p.active.len(),
+                p.finished.len(),
+            ));
+            p.done < stop
+        }));
+        let r = e.sync();
+        let v = seen.lock().unwrap().clone();
+        (r, v)
+    };
+    // stopped by the user half way
+    let (r, seen) = run(4);
+    assert!(
+        matches!(r, Err(SyncError::Stopped))
+            && seen.iter().map(|s| s.2).max() == Some(3),
+        "{seen:?}"
+    );
+    assert_eq!(w.paths().len(), 4);
+    // the connection breaks during one of them
+    {
+        let mut d = w.drive.d();
+        d.fail_in = Some(4);
+        d.fail_after = true;
+    }
+    assert!(matches!(
+        run(99).0,
+        Err(SyncError::Remote(gosync_core::RemoteError::Offline))
+    ));
+    w.drive.d().fail_in = None;
+    let had = w.paths().len();
+    let (r, seen) = run(99);
+    let r = r.unwrap();
+    assert!(r.failed.is_empty() && r.done.len() == 9 - had, "{r:?}");
+    assert!(
+        seen.iter().all(|s| s.1 == 9 - had),
+        "the total stays: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter().map(|s| s.3).sum::<usize>() + 1,
+        r.done.len(),
+        "each one is told once, the last by the report"
+    );
+    for i in 0..9 {
+        assert_eq!(w.read(&format!("f{i}.txt")), text(i));
+    }
+    assert_eq!(fs::read_dir(w.at(".gosync/tmp")).unwrap().count(), 0);
+    same(&w);
+}
+
+#[test]
+fn downloads_really_overlap() {
+    let time = |lanes: usize| {
+        let w = World::new();
+        w.engine().sync().unwrap();
+        for i in 0..9 {
+            w.drive.d().add("root", &format!("f{i}.txt"), "x");
+        }
+        w.drive.d().delay = std::time::Duration::from_millis(60);
+        let mut e = w.engine();
+        e.options.lanes = lanes;
+        let t = std::time::Instant::now();
+        e.sync().unwrap();
+        w.drive.d().delay = Default::default();
+        same(&w);
+        t.elapsed()
+    };
+    let (one, three) = (time(1), time(3));
+    assert!(three < one * 7 / 10, "{one:?} {three:?}");
+}
+
+#[test]
+fn a_damaged_upload_is_sent_again() {
+    let w = synced();
+    w.write("new.txt", "brand new");
+    w.write("a.txt", "edited");
+    // both arrive damaged, and arrive well the second time
+    w.drive.d().garble = 2;
+    let r = w.engine().sync().unwrap();
+    assert!(r.failed.is_empty() && w.drive.d().garble == 0, "{r:?}");
+    same(&w);
+    assert_eq!(
+        (w.read("new.txt"), w.read("a.txt")),
+        ("brand new".into(), "edited".into())
+    );
+    assert_eq!(w.paths().len(), w.drive.d().tree().len(), "no copies");
+
+    // it never arrives well: reported, not repeated forever, and the file here
+    // is not touched
+    w.write("a.txt", "once more");
+    w.drive.d().garble = usize::MAX;
+    let before = w.drive.d().writes;
+    let r = w.engine().sync().unwrap();
+    assert!(
+        r.failed.len() == 1 && r.failed[0].1.contains("damaged"),
+        "{r:?}"
+    );
+    assert!(w.drive.d().writes - before < 10 && w.read("a.txt") == "once more");
+    // later it works again
+    w.drive.d().garble = 0;
+    assert!(w.engine().sync().unwrap().failed.is_empty());
+    same(&w);
+    assert!(!w.paths().iter().any(|p| p.contains("conflict")));
+}
+
+/// Changes `w` when the third file has arrived, and returns what was done, in
+/// order.
+fn meddle(
+    w: &World,
+    look: std::time::Duration,
+    change: impl Fn() + Send + 'static,
+) -> Vec<Action> {
+    for i in 0..40 {
+        w.drive.d().add("root", &format!("big{i:02}.bin"), "x");
+    }
+    w.drive.d().delay = std::time::Duration::from_millis(25);
+    let mut e = w.engine();
+    e.options.lanes = 4;
+    e.options.look_every = look;
+    let mut once = false;
+    e.progress = Some(Box::new(move |p| {
+        if p.done >= 3 && !once {
+            once = true;
+            change();
+        }
+        true
+    }));
+    let r = e.sync().unwrap();
+    w.drive.d().delay = Default::default();
+    assert!(r.failed.is_empty(), "{r:?}");
+    same(w);
+    r.done
+}
+
+#[test]
+fn changes_go_up_while_a_long_download_runs() {
+    let w = synced();
+    let root = w.folder();
+    let done = meddle(&w, std::time::Duration::from_millis(10), move || {
+        fs::write(root.join("new.txt"), "brand new").unwrap();
+        fs::write(root.join("a.txt"), "edited meanwhile").unwrap();
+        fs::create_dir(root.join("Fresh")).unwrap();
+        fs::write(root.join("Fresh/in.txt"), "inside").unwrap();
+    });
+    let at = |f: &dyn Fn(&Action) -> bool| done.iter().position(f).unwrap();
+    let last = done
+        .iter()
+        .rposition(|a| matches!(a, Action::Download { .. }))
+        .unwrap();
+    for p in ["new.txt", "Fresh/in.txt"] {
+        let n = at(&|a| matches!(a, Action::UploadNew { path } if path == p));
+        assert!(
+            n + 10 < last,
+            "{p} was number {n}, the last download {last}"
+        );
+    }
+    assert!(
+        at(
+            &|a| matches!(a, Action::UploadEdit { path, .. } if path == "a.txt")
+        ) + 10
+            < last
+    );
+}
+
+#[test]
+fn a_slow_large_deletion_is_still_one() {
+    let w = synced();
+    for i in 0..30 {
+        w.write(&format!("Many/m{i}.txt"), &format!("m{i}"));
+    }
+    sync(&w);
+    let mut e = w.engine();
+    e.options.calm = std::time::Duration::from_millis(300);
+    // GoSync looks again and again while the files disappear
+    for i in 0..30 {
+        fs::remove_file(w.at(&format!("Many/m{i}.txt"))).unwrap();
+        if i % 5 == 0 {
+            let r = e.sync().unwrap();
+            assert!(r.done.is_empty() && r.fresh > 0, "{r:?}");
+        }
+    }
+    e.sync().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    let r = e.sync().unwrap();
+    assert!(
+        r.held.len() == 30 && r.fresh == 0 && r.done.is_empty(),
+        "{r:?}"
+    );
+    assert_eq!(
+        w.drive
+            .d()
+            .tree()
+            .keys()
+            .filter(|p| p.starts_with("Many/"))
+            .count(),
+        30
+    );
+}
+
+#[test]
+fn a_file_that_is_being_written_waits() {
+    let w = synced();
+    let mut e = w.engine();
+    e.options.calm = std::time::Duration::from_millis(300);
+    w.write("draft.txt", "half");
+    let r = e.sync().unwrap();
+    assert!(r.fresh == 1 && r.done.is_empty(), "{r:?}");
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    assert_eq!(
+        e.sync().unwrap().done,
+        [Action::UploadNew {
+            path: "draft.txt".into()
+        }]
+    );
+}
+
+#[test]
+fn new_folders_do_not_hold_up_the_files() {
+    let w = synced();
+    for i in 0..12 {
+        w.write(&format!("Top/F{i}/x.txt"), "x");
+    }
+    // one that is on Drive, but was cut off before it was recorded, and one
+    // from Drive
+    w.drive.d().mkdir("root", "Cut off");
+    fs::create_dir(w.at("Cut off")).unwrap();
+    w.drive.d().mkdir("root", "From Drive");
+    let done = meddle(&w, std::time::Duration::from_secs(60), || {});
+    let first = |f: &dyn Fn(&Action) -> bool| done.iter().position(f).unwrap();
+    let last_folder = done
+        .iter()
+        .rposition(|a| matches!(a, Action::MakeRemoteFolder { .. }))
+        .unwrap();
+    assert!(
+        first(&|a| matches!(a, Action::Download { .. })) < last_folder,
+        "{done:?}"
+    );
+    // parents before children
+    assert_eq!(
+        first(
+            &|a| matches!(a, Action::MakeRemoteFolder { path } if path == "Top")
+        ),
+        first(&|a| matches!(a, Action::MakeRemoteFolder { .. }))
+    );
+    let last_download = done
+        .iter()
+        .rposition(|a| matches!(a, Action::Download { .. }))
+        .unwrap();
+    assert!(
+        first(&|a| matches!(a, Action::UploadNew { .. })) < last_download,
+        "{done:?}"
+    );
 }

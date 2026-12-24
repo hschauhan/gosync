@@ -3,6 +3,8 @@
 use std::fmt;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::Arc;
 
 /// What an item on Drive is, as far as syncing is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +37,8 @@ pub struct RemoteFile {
 pub enum RemoteError {
     /// No connection: the pass stops and is tried again later.
     Offline,
+    /// Too many requests for now: the pass stops and is tried again later.
+    Busy,
     /// There is no such item, or we may not see it.
     NotFound,
     /// The ID of a new item is in use: an earlier try did get through.
@@ -52,6 +56,9 @@ impl fmt::Display for RemoteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RemoteError::Offline => write!(f, "no connection to the drive"),
+            RemoteError::Busy => {
+                write!(f, "Google's limit for requests is used up for now")
+            }
             RemoteError::NotFound => write!(f, "not found on the drive"),
             RemoteError::AlreadyExists => {
                 write!(f, "already exists on the drive")
@@ -80,8 +87,19 @@ pub struct Changes {
     pub token: String,
 }
 
+/// One file on its way.
+#[derive(Clone, Debug, Default)]
+pub struct Transfer {
+    /// Bytes of the file that are through.
+    pub moved: Arc<AtomicU64>,
+    /// Set to break it off.
+    pub cancel: Arc<AtomicBool>,
+}
+
 /// A cloud drive. Google Drive is one, and the pretend one for tests another.
 pub trait Remote {
+    /// A second connection to the same drive, for one transfer beside others.
+    fn helper(&self, t: &Transfer) -> Box<dyn Remote + Send>;
     /// The ID of the top folder.
     fn root_id(&mut self) -> Result<String>;
     /// A token that stands for now. `changes` lists what comes after it.
@@ -94,6 +112,8 @@ pub trait Remote {
     fn get(&mut self, id: &str) -> Result<RemoteFile>;
     /// True if the folder holds anything that is not in the trash.
     fn has_children(&mut self, id: &str) -> Result<bool>;
+    /// Goes on after what is in the file already. What arrived stays there if
+    /// this fails.
     fn download(&mut self, id: &str, to: &mut File) -> Result<()>;
     /// Reserves an ID, so that a repeated create cannot make a duplicate.
     fn new_id(&mut self) -> Result<String>;

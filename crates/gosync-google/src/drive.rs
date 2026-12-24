@@ -4,14 +4,14 @@ use crate::auth::{ask_token, Account, TokenError};
 use crate::text::{encode, format_time, parse_time, query};
 use crate::Endpoints;
 use gosync_core::remote::{
-    Changes, Kind, Remote, RemoteError, RemoteFile, Result,
+    Changes, Kind, Remote, RemoteError, RemoteFile, Result, Transfer,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use ureq::http::{self, Method};
@@ -71,6 +71,8 @@ impl From<Item> for RemoteFile {
 /// Who is signed in, and how full the Drive is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct About {
+    /// The profile picture, as an image file; empty if there is none.
+    pub picture: Arc<Vec<u8>>,
     pub name: String,
     pub email: String,
     pub used: u64,
@@ -95,8 +97,23 @@ pub struct Google {
     access: Option<(String, Instant)>,
     /// Set by the app to break off a transfer.
     pub stop: Arc<AtomicBool>,
+    /// Bytes of the current file that have been sent or received.
+    pub moved: Arc<AtomicU64>,
+    /// Bytes of all files that went through since the start. Shows the speed.
+    pub traffic: Arc<AtomicU64>,
     /// First wait after a refusal; it doubles each time.
     pub patience: Duration,
+    /// The last answer was "too many requests", and how long Google wants us to
+    /// wait.
+    limited: bool,
+    /// For new files, fetched in advance.
+    ids: Vec<String>,
+    /// Breaks off this connection only.
+    cancel: Arc<AtomicBool>,
+    /// The profile picture and the address it came from, to load it only once.
+    picture: (String, Arc<Vec<u8>>),
+    /// How long Google wants us to wait.
+    hint: Option<Duration>,
 }
 
 /// The error text when the key may not use Drive yet.
@@ -142,20 +159,32 @@ fn problem(status: u16, body: &[u8]) -> RemoteError {
         (404, _) => RemoteError::NotFound,
         (409, _) => RemoteError::AlreadyExists,
         (401, _) => RemoteError::SignedOut,
-        (403, "storageQuotaExceeded") => {
-            RemoteError::Other("your Google Drive is full".into())
-        }
+        (403, "storageQuotaExceeded") => RemoteError::Other(
+            "your Google Drive is full"
+                .into(),
+        ),
+        // For the whole day, so there is no point in asking for the next file.
+        (
+            403,
+            "dailyLimitExceeded" | "dailyLimitExceededUnreg" | "quotaExceeded",
+        ) => RemoteError::Busy,
+        (403, "downloadQuotaExceeded") => RemoteError::Other(
+            "this file was downloaded too often, so Google holds it back for a \
+                while"
+                .into(),
+        ),
         (403, "accessNotConfigured") => RemoteError::Other(DRIVE_OFF.into()),
-        (403, "insufficientFilePermissions") => {
-            RemoteError::Other("you may not change this file on Drive".into())
-        }
+        (403, "insufficientFilePermissions") => RemoteError::Other(
+            "you may not change this file on Drive"
+                .into(),
+        ),
         (403, "cannotDownloadAbusiveFile") => RemoteError::Other(
             "Google marked this file as harmful and does not hand it out"
                 .into(),
         ),
-        _ if message.is_empty() => {
-            RemoteError::Other(format!("Google answered with error {status}"))
-        }
+        _ if message.is_empty() => RemoteError::Other(format!(
+            "Google answered with error {status}"
+        )),
         _ => RemoteError::Other(format!("Google says: {message}")),
     }
 }
@@ -169,13 +198,20 @@ impl Google {
             agent: crate::agent(),
             access: None,
             stop: Default::default(),
+            moved: Default::default(),
+            traffic: Default::default(),
             patience: Duration::from_secs(1),
+            limited: false,
+            ids: vec![],
+            cancel: Default::default(),
+            picture: Default::default(),
+            hint: None,
         }
     }
 
     /// An error if the user, or the engine, wants to break this off.
     fn check_stop(&self) -> Result<()> {
-        if self.stop.load(Relaxed) {
+        if self.stop.load(Relaxed) || self.cancel.load(Relaxed) {
             Err(RemoteError::Stopped)
         } else {
             Ok(())
@@ -184,12 +220,15 @@ impl Google {
 
     /// Waits before try number `n`, longer each time and not in step with
     /// others.
-    fn wait(&self, n: u32) -> Result<()> {
+    fn wait(&mut self, n: u32) -> Result<()> {
         // A random part keeps several transfers from all trying again at once.
         let mut r = [0u8; 1];
         let _ = getrandom::fill(&mut r);
         let full = self.patience * 2u32.pow(n.min(5));
-        let until = Instant::now() + full.mul_f32(0.75 + r[0] as f32 / 512.0);
+        let until = Instant::now()
+            + full
+                .mul_f32(0.75 + r[0] as f32 / 512.0)
+                .max(self.hint.take().unwrap_or_default());
         while let Some(left) = until.checked_duration_since(Instant::now()) {
             self.check_stop()?;
             std::thread::sleep(left.min(Duration::from_millis(100)));
@@ -247,7 +286,33 @@ impl Google {
         } else {
             self.agent.run(r.body(body).map_err(odd)?)
         };
-        sent.map_err(|_| RemoteError::Offline)
+        let answer = sent.map_err(|_| RemoteError::Offline);
+        let status = answer.as_ref().map_or(0, |a| a.status().as_u16());
+        self.limited = matches!(status, 403 | 429);
+        self.hint = answer
+            .as_ref()
+            .ok()
+            .filter(|_| self.limited || status == 503)
+            .and_then(|a| {
+                a.headers()
+                    .get("retry-after")?
+                    .to_str()
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+            .map(|s: u64| Duration::from_secs(s.min(300)));
+        answer
+    }
+
+    /// After the last try.
+    fn give_up(&self) -> RemoteError {
+        if self.limited {
+            RemoteError::Busy
+        } else {
+            RemoteError::Offline
+        }
     }
 
     /// A request that is safe to repeat, with retries.
@@ -290,9 +355,7 @@ impl Google {
                 }
                 Ok(a) if !worth_retrying(a.status, &a.body) => return Ok(a),
                 Err(e) if e != RemoteError::Offline => return Err(e),
-                Ok(_) | Err(_) if n + 1 >= TRIES => {
-                    return Err(RemoteError::Offline)
-                }
+                Ok(_) | Err(_) if n + 1 >= TRIES => return Err(self.give_up()),
                 _ => self.wait(n)?,
             }
         }
@@ -375,19 +438,42 @@ impl Google {
         }
     }
 
+    /// The profile picture, in a size that looks good in the window.
+    fn fetch_picture(&self, link: &str) -> Option<Vec<u8>> {
+        // The token is for Drive only, so it is not sent along.
+        if !link.starts_with("https://") && !link.starts_with(&self.ep.api) {
+            return None;
+        }
+        let larger = link
+            .strip_suffix("=s64")
+            .map_or(link.to_string(), |l| format!("{l}=s192"));
+        let mut r = self
+            .agent
+            .get(&larger)
+            .call()
+            .ok()
+            .filter(|r| r.status() == 200)?;
+        r.body_mut().with_config().limit(2 << 20).read_to_vec().ok()
+    }
+
     /// Asks whose Drive this is and how full it is.
     pub fn about(&mut self) -> Result<About> {
-        let url = format!(
-            "{}/about?{}",
-            self.ep.api,
-            query(&[(
-                "fields",
-                "user(displayName,emailAddress),storageQuota(limit,usage)"
-            )])
-        );
+        let fields = "user(displayName,emailAddress,photoLink),\
+            storageQuota(limit,usage)";
+        let url =
+            format!("{}/about?{}", self.ep.api, query(&[("fields", fields)]));
         let v: Value = self.json(Method::GET, &url, None)?;
         let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+        let link = text(&v["user"]["photoLink"]);
+        if link != self.picture.0 {
+            // Only decoration: without it, the first letter of the name is
+            // shown.
+            self.picture = self
+                .fetch_picture(&link)
+                .map_or_else(Default::default, |p| (link, Arc::new(p)));
+        }
         Ok(About {
+            picture: self.picture.1.clone(),
             name: text(&v["user"]["displayName"]),
             email: text(&v["user"]["emailAddress"]),
             used: text(&v["storageQuota"]["usage"]).parse().unwrap_or(0),
@@ -436,6 +522,7 @@ impl Google {
             let session = a.location.ok_or_else(|| odd(()))?;
             let (mut at, mut failed, mut lost) = (0u64, 0, false);
             loop {
+                self.moved.store(at, Relaxed);
                 self.check_stop()?;
                 let len = (size - at).min(CHUNK);
                 let mut piece = vec![0; if lost { 0 } else { len as usize }];
@@ -490,6 +577,8 @@ impl Google {
                         if have > size {
                             return Err(odd(have));
                         }
+                        self.traffic
+                            .fetch_add(have.saturating_sub(at), Relaxed);
                         if have > at {
                             failed = 0
                         } else {
@@ -497,7 +586,7 @@ impl Google {
                         }
                         (at, lost) = (have, false);
                         if failed >= TRIES {
-                            return Err(RemoteError::Offline);
+                            return Err(self.give_up());
                         }
                     }
                     // The session is gone. Open a new one and start over.
@@ -517,7 +606,7 @@ impl Google {
                     _ => {
                         failed += 1;
                         if failed >= TRIES {
-                            return Err(RemoteError::Offline);
+                            return Err(self.give_up());
                         }
                         self.wait(failed)?;
                         lost = true;
@@ -529,6 +618,24 @@ impl Google {
 }
 
 impl Remote for Google {
+    fn helper(&self, t: &Transfer) -> Box<dyn Remote + Send> {
+        Box::new(Google {
+            account: self.account.clone(),
+            ep: self.ep.clone(),
+            agent: self.agent.clone(),
+            access: self.access.clone(),
+            stop: self.stop.clone(),
+            moved: t.moved.clone(),
+            traffic: self.traffic.clone(),
+            patience: self.patience,
+            limited: false,
+            ids: vec![],
+            cancel: t.cancel.clone(),
+            picture: Default::default(),
+            hint: None,
+        })
+    }
+
     fn root_id(&mut self) -> Result<String> {
         #[derive(Deserialize)]
         struct Id {
@@ -635,8 +742,10 @@ impl Remote for Google {
 
     fn download(&mut self, id: &str, to: &mut File) -> Result<()> {
         let url = format!("{}/files/{}?alt=media", self.ep.api, encode(id));
-        let (mut at, mut failed, mut renewed) = (0u64, 0, false);
+        let (mut at, mut failed, mut renewed) =
+            (to.metadata().map_err(local)?.len(), 0, false);
         let mut buf = vec![0u8; 256 * 1024];
+        self.moved.store(at, Relaxed);
         loop {
             self.check_stop()?;
             let headers = if at > 0 {
@@ -672,6 +781,8 @@ impl Remote for Google {
                                 Ok(n) => {
                                     to.write_all(&buf[..n]).map_err(local)?;
                                     at += n as u64;
+                                    self.moved.store(at, Relaxed);
+                                    self.traffic.fetch_add(n as u64, Relaxed);
                                 }
                                 Err(_) => break false,
                             }
@@ -699,20 +810,30 @@ impl Remote for Google {
             // As long as something arrives, the tries start counting anew.
             failed = if at > before { 1 } else { failed + 1 };
             if failed >= TRIES {
-                return Err(RemoteError::Offline);
+                return Err(self.give_up());
             }
             self.wait(failed)?;
         }
     }
 
     fn new_id(&mut self) -> Result<String> {
-        let url =
-            format!("{}/files/generateIds?count=1&space=drive", self.ep.api);
-        let v: Value = self.json(Method::GET, &url, None)?;
-        v["ids"][0]
-            .as_str()
-            .map(String::from)
-            .ok_or_else(|| odd(()))
+        // Many at a time, or every new file would wait for a request of its
+        // own.
+        if self.ids.is_empty() {
+            let url = format!(
+                "{}/files/generateIds?count=100&space=drive",
+                self.ep.api
+            );
+            let v: Value = self.json(Method::GET, &url, None)?;
+            self.ids = v["ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.as_str())
+                .map(String::from)
+                .collect();
+        }
+        self.ids.pop().ok_or_else(|| odd(()))
     }
 
     fn create_folder(

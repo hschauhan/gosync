@@ -5,7 +5,7 @@ use crate::remote::*;
 use md5::{Digest, Md5};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -13,6 +13,10 @@ use std::time::Duration;
 /// What is on the pretend Drive, and which faults it should have.
 #[derive(Default)]
 pub struct Drive {
+    /// What `get` last said about a file, and versions that an upload replaced
+    /// although they were newer than that. Drive cannot prevent this.
+    pub checked: BTreeMap<String, Vec<u8>>,
+    pub raced: Vec<Vec<u8>>,
     /// All items by ID, with their content.
     pub items: BTreeMap<String, (RemoteFile, Vec<u8>)>,
     /// IDs in the order they were changed. A token is a place in this list.
@@ -31,6 +35,10 @@ pub struct Drive {
     pub writes: usize,
     /// Makes every request take this long.
     pub delay: Duration,
+    /// So many uploads arrive with a wrong byte.
+    pub garble: usize,
+    /// Bytes handed out in downloads.
+    pub sent: usize,
 }
 
 /// The checksum, as Drive gives it.
@@ -42,6 +50,17 @@ fn md5(data: &[u8]) -> String {
 }
 
 impl Drive {
+    /// Reads a file that is being uploaded, and damages it if asked to.
+    fn receive(&mut self, from: &Path) -> Result<Vec<u8>> {
+        let mut data =
+            fs::read(from).map_err(|e| RemoteError::Other(e.to_string()))?;
+        if self.garble > 0 && !data.is_empty() {
+            self.garble -= 1;
+            data[0] ^= 1;
+        }
+        Ok(data)
+    }
+
     /// A time that is later than all before it.
     fn stamp(&mut self) -> i64 {
         self.next += 1;
@@ -231,6 +250,10 @@ impl Fake {
 }
 
 impl Remote for Fake {
+    fn helper(&self, _: &Transfer) -> Box<dyn Remote + Send> {
+        Box::new(self.clone())
+    }
+
     fn root_id(&mut self) -> Result<String> {
         self.call(false, |_| Ok("root".into()))
     }
@@ -272,11 +295,11 @@ impl Remote for Fake {
 
     fn get(&mut self, id: &str) -> Result<RemoteFile> {
         self.call(false, |d| {
-            if d.items.contains_key(id) {
-                Ok(d.effective(id))
-            } else {
-                Err(RemoteError::NotFound)
-            }
+            let Some(data) = d.items.get(id).map(|f| f.1.clone()) else {
+                return Err(RemoteError::NotFound);
+            };
+            d.checked.insert(id.into(), data);
+            Ok(d.effective(id))
         })
     }
 
@@ -287,10 +310,19 @@ impl Remote for Fake {
     }
 
     fn download(&mut self, id: &str, to: &mut File) -> Result<()> {
+        // If the connection is about to drop, only half of the file arrives.
+        let cut = {
+            let d = self.d();
+            d.fail_in == Some(0) && d.fail_after
+        };
         self.call(false, |d| {
+            let other = |e: std::io::Error| RemoteError::Other(e.to_string());
             let data = &d.items.get(id).ok_or(RemoteError::NotFound)?.1;
-            to.write_all(data)
-                .map_err(|e| RemoteError::Other(e.to_string()))
+            let at = to.seek(SeekFrom::End(0)).map_err(other)? as usize;
+            let rest = data.get(at..).unwrap_or_default();
+            d.sent += rest.len();
+            to.write_all(if cut { &rest[..rest.len() / 2] } else { rest })
+                .map_err(other)
         })
     }
 
@@ -323,16 +355,18 @@ impl Remote for Fake {
             if d.items.contains_key(id) {
                 return Err(RemoteError::AlreadyExists);
             }
-            let data = fs::read(from)
-                .map_err(|e| RemoteError::Other(e.to_string()))?;
+            let data = d.receive(from)?;
             Ok(d.put(id, parent, name, Kind::File, &data))
         })
     }
 
     fn update_file(&mut self, id: &str, from: &Path) -> Result<RemoteFile> {
         self.call(true, |d| {
-            let data = fs::read(from)
-                .map_err(|e| RemoteError::Other(e.to_string()))?;
+            let data = d.receive(from)?;
+            let was = d.items.get(id).map(|f| f.1.clone()).unwrap_or_default();
+            if d.checked.get(id) != Some(&was) {
+                d.raced.push(was)
+            }
             Ok(d.edit(id, &data))
         })
     }

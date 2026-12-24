@@ -13,7 +13,7 @@ Meant for FreeBSD, Linux, Windows and macOS.
 > you cannot lose. See sections 11 and 12 of the [LICENSE](LICENSE).
 
 **Status: early.** Signing in and syncing are written and tested against a
-stand-in for Google's servers. They have not been used with the real Google Drive yet.
+stand-in for Google's servers, and are being tried with a real Google Drive.
 So far GoSync has only been built and tested on FreeBSD.
 
     cargo run --release            # the window; closing it leaves the tray icon
@@ -22,9 +22,23 @@ So far GoSync has only been built and tested on FreeBSD.
 | Part | State |
 |---|---|
 | Sync engine (`crates/gosync-core`) | working |
-| Google sign-in and Drive API v3 (`crates/gosync-google`) | written, not tried with Google |
+| Google sign-in and Drive API v3 (`crates/gosync-google`) | working, on trial with a real Drive |
 | Window and tray icon (`crates/gosync-app`) | working |
 | Windows and macOS | written for, never tried |
+
+## Without a window
+
+For servers, and for computers without a desktop. Not on Windows yet.
+
+    gosync login --key client_secret.json   # sign in, with a browser on any computer
+    gosync setup                            # what to sync, and how
+    gosync --headless                       # sync until stopped
+    gosync status                           # also --watch and --json
+
+The browser may be on another computer. It then ends on a page that cannot load;
+paste the address of that page into the terminal. The exit code of `gosync status`
+is 0 if all is well, 1 if GoSync needs you and 3 if it is not running. It also
+works while the window is open. `gosync --help` lists the other commands.
 
 ## The Google key
 
@@ -42,14 +56,15 @@ The Python version (0.53) is kept in the branch `python-0.x`.
 
 - It remembers how every file looked when both sides last agreed, so it can tell
   "edited here" from "changed on Drive".
-- If a file was changed on both sides, both versions are kept.
+- If a file was changed on both sides, you decide what happens: keep both versions, the newer one, or always the one from one side. GoSync asks before the first sync.
 - An edit wins over a deletion.
 - Deleted files go to Drive's trash, or to `.gosync/trash` in the synced folder.
   That folder is not emptied automatically yet.
-- Downloads replace the old file only once they are complete and verified.
+- Downloads replace the old file only once they are complete and their checksum is right.
+- After an upload, Drive's checksum is compared with the file. If it differs, the file is sent again.
 - Deleting more than 10 items and a fifth of everything waits for approval.
 - If the synced folder is missing or its disk is not mounted, nothing happens.
-- It starts in download-only mode, which never changes anything on Drive.
+- Before the first sync it asks whether to only download, which never changes anything on Drive.
 
 One gap cannot be closed fully: Drive has no "replace only if unchanged". If a file
 is edited on Drive in the instant between the last check and an upload, the upload

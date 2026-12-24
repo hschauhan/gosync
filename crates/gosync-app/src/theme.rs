@@ -226,6 +226,20 @@ pub fn badge(ui: &mut Ui, icon: Icon, colour: Color32, size: f32) {
     icons::draw(ui.painter(), r.center(), size * 0.5, icon, colour);
 }
 
+/// A badge with a round progress bar around its icon.
+pub fn progress_badge(
+    ui: &mut Ui,
+    icon: Icon,
+    colour: Color32,
+    size: f32,
+    part: Option<f32>,
+) {
+    let p = pal(ui);
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    icons::draw(ui.painter(), r.center(), size * 0.5, icon, colour);
+    ring(ui, r.center(), size / 2.0 - 1.5, 3.0, part, p.line, colour);
+}
+
 /// An on/off switch. `name` is for screen readers.
 pub fn switch(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     let (r, mut resp) =
@@ -258,31 +272,30 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     resp
 }
 
+/// The state of a tick box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Off,
+    /// Some of what is below is ticked.
+    Part,
+    On,
+}
+
 /// A tick box with an icon and a name; the whole row can be clicked.
 pub fn tick(
     ui: &mut Ui,
-    on: &mut bool,
-    enabled: bool,
+    mark: Mark,
     icon: Icon,
     name: &str,
     note: &str,
 ) -> Response {
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (r, mut resp) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 36.0), sense);
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
+    let (r, resp) = ui
+        .allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     resp.widget_info(|| {
-        WidgetInfo::selected(Role::CheckBox, enabled, *on, name)
+        WidgetInfo::selected(Role::CheckBox, true, mark == Mark::On, name)
     });
     let p = pal(ui);
-    if enabled && resp.hovered() || resp.has_focus() {
+    if resp.hovered() || resp.has_focus() {
         ui.painter()
             .rect_filled(r, 8.0, p.line.gamma_multiply(0.45));
     }
@@ -290,43 +303,65 @@ pub fn tick(
         r.left_center() + vec2(18.0, 0.0),
         Vec2::splat(20.0),
     );
-    if *on {
-        ui.painter().rect_filled(b, 6.0, ORANGE);
-        icons::draw(
-            ui.painter(),
-            b.center(),
-            15.0,
-            Icon::Check,
-            Color32::WHITE,
-        );
-    } else {
-        ui.painter().rect_stroke(
-            b,
-            6.0,
-            Stroke::new(1.5, p.dim),
-            StrokeKind::Inside,
-        );
+    match mark {
+        Mark::On => {
+            ui.painter().rect_filled(b, 6.0, ORANGE);
+            icons::draw(
+                ui.painter(),
+                b.center(),
+                15.0,
+                Icon::Check,
+                Color32::WHITE,
+            );
+        }
+        Mark::Part => {
+            ui.painter().rect_filled(b, 6.0, p.soft);
+            ui.painter().rect_stroke(
+                b,
+                6.0,
+                Stroke::new(1.5, ORANGE),
+                StrokeKind::Inside,
+            );
+            ui.painter().rect_filled(
+                Rect::from_center_size(b.center(), vec2(10.0, 3.0)),
+                1.5,
+                ORANGE,
+            );
+        }
+        Mark::Off => {
+            ui.painter().rect_stroke(
+                b,
+                6.0,
+                Stroke::new(1.5, p.dim),
+                StrokeKind::Inside,
+            );
+        }
     }
+    let on = mark != Mark::Off;
     icons::draw(
         ui.painter(),
         r.left_center() + vec2(48.0, 0.0),
         19.0,
         icon,
-        if *on { p.accent } else { p.dim },
+        if on { p.accent } else { p.dim },
     );
-    ui.painter().text(
-        r.left_center() + vec2(68.0, 0.0),
-        Align2::LEFT_CENTER,
-        name,
-        FontId::proportional(14.5),
-        if *on { p.text } else { p.dim },
-    );
-    ui.painter().text(
+    let note = ui.painter().text(
         r.right_center() - vec2(10.0, 0.0),
         Align2::RIGHT_CENTER,
         note,
         FontId::proportional(12.0),
         p.dim,
+    );
+    let text = WidgetText::from(RichText::new(name).size(14.5)).into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        note.left() - r.left() - 80.0,
+        FontId::proportional(14.5),
+    );
+    ui.painter().galley(
+        r.left_center() + vec2(68.0, -text.size().y / 2.0),
+        text,
+        if on { p.text } else { p.dim },
     );
     resp
 }
@@ -460,13 +495,18 @@ pub fn gradient(
 }
 
 /// A ring that fills up; `part` None makes it spin.
-pub fn ring(ui: &Ui, centre: Pos2, radius: f32, part: Option<f32>) {
+/// A round progress bar; turns if `part` is not known.
+pub fn ring(
+    ui: &Ui,
+    centre: Pos2,
+    radius: f32,
+    width: f32,
+    part: Option<f32>,
+    track: Color32,
+    ink: Color32,
+) {
     let painter = ui.painter();
-    painter.circle_stroke(
-        centre,
-        radius,
-        Stroke::new(6.0, Color32::from_white_alpha(55)),
-    );
+    painter.circle_stroke(centre, radius, Stroke::new(width, track));
     let turn = std::f32::consts::TAU;
     let (start, len) = match part {
         Some(p) => (-turn / 4.0, p.clamp(0.0, 1.0) * turn),
@@ -481,6 +521,6 @@ pub fn ring(ui: &Ui, centre: Pos2, radius: f32, part: Option<f32>) {
                 centre + radius * Vec2::angled(start + len * i as f32 / 64.0)
             })
             .collect();
-        painter.add(Shape::line(pts, Stroke::new(6.0, Color32::WHITE)));
+        painter.add(Shape::line(pts, Stroke::new(width, ink)));
     }
 }

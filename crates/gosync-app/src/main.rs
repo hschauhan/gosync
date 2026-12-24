@@ -8,16 +8,23 @@
 
 mod art;
 mod chooser;
+#[cfg(unix)]
+mod control;
 mod demo;
 mod drives;
+#[cfg(unix)]
+mod headless;
 mod icons;
 #[cfg(test)]
 #[path = "../../gosync-google/tests/server/mod.rs"]
 mod server;
 mod settings;
 mod theme;
+mod transfer;
 mod tray;
+mod tree;
 mod ui;
+mod usage;
 mod welcome;
 mod worker;
 
@@ -25,18 +32,33 @@ use eframe::egui;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, OnceLock};
 
+pub const USAGE: &str = "usage: gosync [--hidden] [--demo]   the window
+  --hidden    start in the tray
+  --demo      a pretend Drive with made-up files
+
+without a window:
+  gosync login [--key FILE]             sign in, with a browser on any computer
+  gosync setup                          choose what to sync, and how
+  gosync --headless                     sync until stopped
+  gosync status [--watch | --json]      what is going on
+  gosync pause | resume | sync | stop
+  gosync folders [add | remove PATH]    show or change what is synced
+  gosync deletions [allow | restore]    a large deletion that waits for you
+  gosync log                            the latest changes
+  gosync logout                         sign out; synced files stay";
+
 /// Opens the window, or does what the command line says.
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(unix)]
+    if let Some(code) = headless::command(&args) {
+        std::process::exit(code)
+    }
     if let Some(bad) = args
         .iter()
         .find(|a| !["--hidden", "--demo"].contains(&a.as_str()))
     {
-        eprintln!(
-            "gosync: unknown option {bad}\nusage: gosync [--hidden] \
-                [--demo]\n  --hidden  start in the tray\n  --demo    a \
-                pretend Drive with made-up files"
-        );
+        eprintln!("gosync: unknown option {bad}\n{USAGE}");
         std::process::exit(2);
     }
     let on = |name: &str| args.iter().any(|a| a == name);
@@ -45,6 +67,14 @@ fn main() -> eframe::Result {
     // The demo touches nothing real, so it may run next to the real thing.
     let _lock = match if demo { Ok(None) } else { env.lock() } {
         Ok(None) if !demo => {
+            // Started again, for example from the menu: show the window that is
+            // there already.
+            #[cfg(unix)]
+            if control::call(&env, &["show"])
+                .is_ok_and(|a| a.get("error").is_none())
+            {
+                return Ok(());
+            }
             let text =
                 "GoSync is already running. Look for the cloud in the tray.";
             eprintln!("{text}");
@@ -61,11 +91,20 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
     };
+    #[cfg(unix)]
+    let control = if demo {
+        None
+    } else {
+        control::Control::open(&env, true)
+            .map_err(|e| eprintln!("gosync: {e}"))
+            .ok()
+    };
     let cloud = art::Cloud::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("GoSync")
             .with_app_id("gosync")
+            .with_visible(!hidden)
             .with_inner_size([860.0, 640.0])
             .with_min_inner_size([700.0, 460.0])
             .with_icon(egui::IconData {
@@ -94,13 +133,17 @@ fn main() -> eframe::Result {
                 attention: false,
                 text: String::new(),
             };
-            let tray = tray::Tray::new(
-                look,
-                Arc::new(move |e| {
-                    let _ = send.send(e);
-                    poke();
-                }),
-            );
+            let on: tray::OnEvent = Arc::new(move |e| {
+                let _ = send.send(e);
+                poke();
+            });
+            #[cfg(unix)]
+            if let Some(c) = &control {
+                let on = on.clone();
+                *c.show.lock().unwrap() =
+                    Some(Box::new(move || on(tray::TrayEvent::Open)));
+            }
+            let tray = tray::Tray::new(look, on, hidden);
             // without a tray there would be no way in
             let hide = hidden && tray.is_some();
             let saved = env.load_settings();
@@ -110,12 +153,20 @@ fn main() -> eframe::Result {
                 cc.egui_ctx.set_theme(t.0)
             }
             let mut gui = ui::Gui::new(env, wake, recv).with_tray(tray);
+            #[cfg(unix)]
+            {
+                gui.control = control;
+            }
             if demo {
                 gui.start_demo(false)
             } else {
                 gui.resume()
             }
             gui.hide_frames = if hide { 3 } else { 0 };
+            if hidden && !hide {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Visible(true))
+            }
             // For screenshots, for example GOSYNC_SHOW="settings dark"
             for word in std::env::var("GOSYNC_SHOW")
                 .unwrap_or_default()
@@ -128,6 +179,8 @@ fn main() -> eframe::Result {
                     "key" => gui.own_key = true,
                     "choose" => gui.choose_file(),
                     "setup" => gui.w().view().ready = false, // with --demo
+                    // with --demo: looks like the real thing
+                    "real" => gui.demo_home = None,
                     "dark" => cc.egui_ctx.set_theme(egui::Theme::Dark),
                     "light" => cc.egui_ctx.set_theme(egui::Theme::Light),
                     "delete" => gui

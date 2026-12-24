@@ -95,6 +95,7 @@ fn signing_in() {
     assert_eq!(
         g.about().unwrap(),
         About {
+            picture: b"picture".to_vec().into(),
             name: "Test Person".into(),
             email: "test@example.com".into(),
             used: 123,
@@ -351,6 +352,61 @@ fn problems_are_told_apart() {
     );
     g.patience = Duration::from_millis(1);
     assert_eq!(g.root_id(), Err(RemoteError::Offline));
+}
+
+#[test]
+fn counts_what_it_moves() {
+    let s = Server::start();
+    let id = s.drive.d().add("root", "a.bin", &"x".repeat(300_000));
+    let mut g = drive(&s);
+    let mut to = tempfile::tempfile().unwrap();
+    g.download(&id, &mut to).unwrap();
+    assert_eq!(g.moved.load(Relaxed), 300_000);
+    // goes on after what is there already
+    to.set_len(100_000).unwrap();
+    g.download(&id, &mut to).unwrap();
+    assert_eq!(
+        (
+            g.moved.load(Relaxed),
+            g.traffic.load(Relaxed),
+            to.metadata().unwrap().len()
+        ),
+        (300_000, 500_000, 300_000)
+    );
+}
+
+#[test]
+fn request_limits() {
+    let s = Server::start();
+    let mut g = drive(&s);
+    let mut to = tempfile::tempfile().unwrap();
+    g.root_id().unwrap();
+    let asked = || s.state.lock().unwrap().hits.len();
+    // a short limit: a few tries, then a break for everything
+    for (status, why) in
+        [(403, "userRateLimitExceeded"), (429, "rateLimitExceeded")]
+    {
+        s.state.lock().unwrap().limit = Some((status, why, 0));
+        let before = asked();
+        assert_eq!(g.about(), Err(RemoteError::Busy));
+        assert_eq!(asked() - before, 6);
+        assert_eq!(g.download("x", &mut to), Err(RemoteError::Busy));
+    }
+    // the limit for the day: no more tries
+    s.state.lock().unwrap().limit = Some((403, "dailyLimitExceeded", 0));
+    let before = asked();
+    assert_eq!(g.about(), Err(RemoteError::Busy));
+    assert_eq!(asked() - before, 1);
+    // waits as long as Google says
+    s.state.lock().unwrap().limit = Some((429, "rateLimitExceeded", 1));
+    let me = s.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        me.state.lock().unwrap().limit = None
+    });
+    let (t, before) = (Instant::now(), asked());
+    assert!(g.about().is_ok());
+    assert!(t.elapsed() >= Duration::from_secs(1) && asked() - before == 2);
 }
 
 #[test]

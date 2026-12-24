@@ -5,7 +5,7 @@ mod door;
 mod drive;
 mod text;
 
-pub use auth::{sign_in, Account, ClientKey, SignInError};
+pub use auth::{sign_in, sign_in_with, Account, ClientKey, SignInError};
 pub use drive::{About, Google, DRIVE_OFF};
 
 /// Where Google lives. The tests point this at a server of their own.

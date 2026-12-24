@@ -118,13 +118,15 @@ mod imp {
     pub struct Tray(Handle<Item>);
 
     impl Tray {
-        /// None if this desktop has no tray.
-        pub fn new(look: Look, on: OnEvent) -> Option<Tray> {
+        /// None if this desktop has no tray. With `early` the icon appears once
+        /// the panel is ready.
+        pub fn new(look: Look, on: OnEvent, early: bool) -> Option<Tray> {
             Item {
                 cloud: Cloud::load(),
                 look,
                 on,
             }
+            .assume_sni_available(early)
             .spawn()
             .ok()
             .map(Tray)
@@ -152,7 +154,7 @@ mod imp {
     }
 
     impl Tray {
-        pub fn new(look: Look, on: OnEvent) -> Option<Tray> {
+        pub fn new(look: Look, on: OnEvent, early: bool) -> Option<Tray> {
             let menu = Menu::new();
             let mut pause = None;
             let mut ids = vec![];

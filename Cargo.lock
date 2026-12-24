@@ -1686,6 +1686,7 @@ dependencies = [
  "fs4",
  "gosync-core",
  "gosync-google",
+ "image",
  "ksni",
  "notify-rust",
  "open",
@@ -1703,6 +1704,7 @@ dependencies = [
  "fs4",
  "md-5",
  "rusqlite",
+ "serde",
  "tempfile",
 ]
 

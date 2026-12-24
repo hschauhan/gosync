@@ -15,6 +15,7 @@ eframe = { version = "0.38.1", default-features = false, features = ["default_fo
 fs4 = "1.1.1"
 gosync-core = { path = "../gosync-core" }
 gosync-google = { version = "1.0.0-alpha.1", path = "../gosync-google" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 notify-rust = { version = "4.19.1", features = ["images"] }
 open = "5.4.5"
 serde = { version = "1.0.230", features = ["derive"] }

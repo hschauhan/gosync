@@ -92,6 +92,26 @@ impl Wait {
     pub fn address(&self) -> String {
         format!("http://127.0.0.1:{}", self.door.port)
     }
+
+    /// The address the browser ended on, as typed in by the user.
+    pub fn typed(&self, text: &str) -> Result<(), &'static str> {
+        // Long lines get broken up when they are copied from some terminals.
+        let text: String = text.split_whitespace().collect();
+        let args = args(&text);
+        let has = |k: &str| args.iter().any(|a| a.0 == k);
+        if !has("state") || !(has("code") || has("error")) {
+            return Err("This is not the whole address. It starts with \
+                http://127.0.0.1 and contains \"code=\".");
+        }
+        if !args.iter().any(|a| a.0 == "state" && a.1 == self.state) {
+            return Err("This address belongs to an earlier sign-in. Please \
+                open the link above and use the new address.");
+        }
+        if let Some((_, Some((send, answer)))) = self.door.answered(&args) {
+            let _ = send.send(answer);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Wait {
@@ -100,7 +120,54 @@ impl Drop for Wait {
     }
 }
 
+/// The names and values in an address.
+type Args = Vec<(String, String)>;
+
+/// Takes an address apart, from the question mark on.
+fn args(address: &str) -> Args {
+    address
+        .split_once('?')
+        .map_or("", |p| p.1)
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .map(|(k, v)| (k.into(), decode(v)))
+        .collect()
+}
+
 impl Door {
+    /// None: not a sign-in we know. Otherwise whether it was a yes, and the
+    /// news, if it is new.
+    #[allow(clippy::type_complexity)]
+    fn answered(
+        &self,
+        args: &Args,
+    ) -> Option<(bool, Option<(Sender<Answer>, Answer)>)> {
+        let arg = |k: &str| args.iter().find(|a| a.0 == k).map(|a| a.1.clone());
+        let state = arg("state").unwrap_or_default();
+        let mut g = self.guests.lock().unwrap();
+        match g.waiting.remove(&state) {
+            Some(send) => {
+                let answer = match (arg("code"), arg("error")) {
+                    (Some(c), _) => Ok(c),
+                    (_, Some(e)) if e == "access_denied" => {
+                        Err(SignInError::Declined)
+                    }
+                    (_, e) => Err(SignInError::Other(format!(
+                        "Google reported a problem: {}",
+                        e.unwrap_or_default()
+                    ))),
+                };
+                let yes = answer.is_ok();
+                g.done.insert(state, yes);
+                Some((yes, Some((send, answer))))
+            }
+            None => g.done.get(&state).map(|yes| (*yes, None)),
+        }
+    }
+
     /// Answers one request of the browser with a small page.
     fn visitor(&self, mut s: TcpStream) {
         let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
@@ -118,38 +185,11 @@ impl Door {
             .strip_prefix("GET ")
             .and_then(|t| t.split(' ').next())
             .unwrap_or("");
-        let args: Vec<(String, String)> = path
-            .split_once('?')
-            .map_or("", |p| p.1)
-            .split('&')
-            .filter_map(|p| p.split_once('='))
-            .map(|(k, v)| (k.into(), decode(v)))
-            .collect();
-        let arg = |k: &str| args.iter().find(|a| a.0 == k).map(|a| a.1.clone());
+        let args = args(path);
 
         // Anyone on this computer can connect here. Only Google's answer knows
         // the state.
-        let state = arg("state").unwrap_or_default();
-        let mut g = self.guests.lock().unwrap();
-        let known = match g.waiting.remove(&state) {
-            Some(send) => {
-                let answer = match (arg("code"), arg("error")) {
-                    (Some(c), _) => Ok(c),
-                    (_, Some(e)) if e == "access_denied" => {
-                        Err(SignInError::Declined)
-                    }
-                    (_, e) => Err(SignInError::Other(format!(
-                        "Google reported a problem: {}",
-                        e.unwrap_or_default()
-                    ))),
-                };
-                let yes = answer.is_ok();
-                g.done.insert(state, yes);
-                Some((yes, Some((send, answer))))
-            }
-            None => g.done.get(&state).map(|yes| (*yes, None)),
-        };
-        drop(g);
+        let known = self.answered(&args);
         let (status, head, line) = match &known {
             Some((true, _)) => (
                 "200 OK",

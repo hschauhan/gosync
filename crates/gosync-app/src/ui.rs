@@ -5,14 +5,20 @@ use crate::demo::{DemoOp, OPS};
 use crate::icons::{self, Icon};
 use crate::settings::{Env, Settings, SignedIn, THEMES};
 use crate::theme::*;
+use crate::transfer::{
+    self, activity_row, current_row, overall, sign_colour, summary, Speed,
+};
 use crate::tray::{Look, Tray, TrayEvent};
-use crate::welcome::{folder_tree, DriveOff, Signing};
+use crate::tree::folder_tree;
+use crate::welcome::{DriveOff, Signing};
 use crate::worker::{describe, Cmd, Phase, View, Wake, Worker};
 use eframe::egui::{self, *};
 use gosync_core::{Action, Deletes, Mode};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -74,8 +80,19 @@ pub struct Gui {
     /// What the tray icon shows, to change it only when needed.
     look: Option<Look>,
     logo: Option<TextureHandle>,
-    /// Folder choice not applied yet.
-    pub draft: Option<HashSet<String>>,
+    /// Of all transfers together.
+    speed: Speed,
+    /// Of each file that is on its way.
+    speeds: std::collections::HashMap<String, Speed>,
+    /// The profile picture, as a file and ready to draw.
+    portrait: Option<(Arc<Vec<u8>>, Option<TextureHandle>)>,
+    /// Answers `gosync status` and the like.
+    #[cfg(unix)]
+    pub control: Option<Arc<crate::control::Control>>,
+    /// Ticks that have been changed but not applied yet.
+    pub draft: Option<gosync_core::Picks>,
+    /// What was answered before the first sync.
+    pub answers: crate::welcome::Answers,
     /// Closing the window now really ends the program.
     quitting: bool,
     /// Frames left in which to hide the window: eframe always shows it after
@@ -100,7 +117,8 @@ pub fn size(b: u64) -> String {
     match b {
         0..=999_999 => format!("{:.0} KB", b as f64 / 1e3),
         1_000_000..=999_999_999 => format!("{:.1} MB", b as f64 / 1e6),
-        _ => format!("{:.1} GB", b as f64 / 1e9),
+        1_000_000_000..=999_999_999_999 => format!("{:.1} GB", b as f64 / 1e9),
+        _ => format!("{:.1} TB", b as f64 / 1e12),
     }
 }
 
@@ -109,24 +127,64 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// What to say before the first step of a pass. A quick answer from Google is
+/// not worth a new headline.
+fn looking(l: gosync_core::Look) -> (String, String) {
+    match l.asking.map(|t| t.elapsed().as_secs()) {
+        Some(0..=2) => (
+            "Looking for changes".into(),
+            "Asking Google what is new".into(),
+        ),
+        Some(s @ 3..=19) => (
+            "Waiting for Google".into(),
+            format!("Asked for the list of your files {s} seconds ago"),
+        ),
+        Some(s) => {
+            let time = if s < 120 {
+                format!("{s} seconds")
+            } else {
+                format!("{} minutes", s / 60)
+            };
+            (
+                "Waiting for Google".into(),
+                format!("No complete answer for {time}. GoSync keeps trying"),
+            )
+        }
+        None if l.bytes == 0 => (
+            "Looking for changes".into(),
+            "Comparing this computer with Drive".into(),
+        ),
+        None => (
+            "Checking files on this computer".into(),
+            format!(
+                "{} read, {}",
+                count(l.files, "file", "files"),
+                size(l.bytes)
+            ),
+        ),
+    }
+}
+
+/// Of the box with the recent activity, for a window of this height.
+fn activity_height(window: f32) -> f32 {
+    (window * 0.55).clamp(300.0, 560.0)
+}
+
 /// Headline and explanation for the state we are in.
-fn headline(v: &View) -> (String, String) {
+pub fn headline(v: &View) -> (String, String) {
     let last = v.synced_at.map_or("Not synced yet".into(), |t| {
         format!("Last synced {}", ago(t.elapsed().as_secs()))
     });
     match v.phase {
         Phase::Syncing => match &v.progress {
-            Some((done, total, now)) => (
-                format!("Syncing {} of {total}", (done + 1).min(*total)),
-                now.clone(),
-            ),
-            None => (
-                "Looking for changes".into(),
-                "Comparing this computer with Drive".into(),
-            ),
+            Some(s) => (transfer::title(s), s.rows[0].path.clone()),
+            None => looking(v.looking.get()),
         },
         Phase::Paused => {
             ("Paused".into(), "Nothing is synced until you resume".into())
+        }
+        Phase::Offline if !v.error.is_empty() => {
+            ("Taking a break".into(), v.error.clone())
         }
         Phase::Offline => (
             "No connection".into(),
@@ -167,6 +225,8 @@ impl Gui {
     /// An empty window. `resume` or `start_demo` brings it to life.
     pub fn new(env: Env, wake: Wake, events: Receiver<TrayEvent>) -> Gui {
         Gui {
+            #[cfg(unix)]
+            control: None,
             worker: None,
             env,
             wake,
@@ -190,6 +250,10 @@ impl Gui {
             look: None,
             logo: None,
             draft: None,
+            answers: Default::default(),
+            speed: Speed::default(),
+            speeds: Default::default(),
+            portrait: None,
             quitting: false,
             hide_frames: 0,
         }
@@ -243,6 +307,7 @@ impl Gui {
         });
         self.saved = None;
         self.draft = None;
+        self.answers = Default::default();
         self.where_to.clear();
         self.page = Page::Status;
         let wake = self.wake.clone();
@@ -275,10 +340,16 @@ impl Gui {
             .unwrap_or_else(|| self.env.load_settings());
         s.theme = theme;
         if let (Some(w), Some(_)) = (&self.worker, &self.who) {
-            let v = w.view();
-            (s.two_way, s.every_min, s.notify, s.ready) =
-                (v.two_way, v.every_min, v.notify, v.ready);
-            (s.folder, s.excluded) = (v.folder.clone(), v.excluded.clone());
+            w.view().keep(&mut s);
+        }
+        #[cfg(unix)]
+        if let Some(c) = &self.control {
+            c.set(
+                self.worker
+                    .as_ref()
+                    .filter(|_| self.who.is_some())
+                    .map(|w| w.handle()),
+            )
         }
         if self.saved.as_ref() != Some(&s) {
             if let Err(e) = self.env.save_settings(&s) {
@@ -452,9 +523,13 @@ impl Gui {
             if self.demo_home.is_none() {
                 let email = self.w().view().about.email.clone();
                 ui.add(
-                    Label::new(RichText::new(email).size(12.0).color(p.dim))
-                        .truncate(),
-                );
+                    Label::new(
+                        RichText::new(&email).font(bold(13.0)).color(p.text),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&email);
+                ui.label(RichText::new("Signed in as").size(12.0).color(p.dim));
                 return;
             }
             if ui.button("Leave the demo").clicked() {
@@ -480,15 +555,19 @@ impl Gui {
     /// The large coloured card: the state, how far it is, and the main buttons.
     fn hero(&mut self, ui: &mut Ui) {
         let c = Color32::from_rgb;
-        let (phase, waiting, progress, (head, sub)) = {
+        let (phase, waiting, progress, (head, mut sub), step) = {
             let v = self.w().view();
             (
                 v.phase,
                 !v.held.is_empty(),
-                v.progress.as_ref().map(|p| p.0 as f32 / p.1.max(1) as f32),
+                v.progress.as_ref().map(overall),
                 headline(&v),
+                v.progress.clone(),
             )
         };
+        if let Some(s) = &step {
+            sub = summary(s, &self.speed)
+        }
         let (from, to) = match phase {
             Phase::Paused | Phase::Offline => {
                 (c(0x4B, 0x55, 0x63), c(0x6B, 0x72, 0x80))
@@ -515,9 +594,16 @@ impl Gui {
         let at = r.left_center() + vec2(68.0, 0.0);
         match phase {
             Phase::Syncing => {
-                ring(ui, at, 38.0, progress);
-                let text = progress
-                    .map_or(String::new(), |p| format!("{:.0}%", p * 100.0));
+                ring(
+                    ui,
+                    at,
+                    38.0,
+                    6.0,
+                    progress,
+                    Color32::from_white_alpha(55),
+                    Color32::WHITE,
+                );
+                let text = progress.map_or(String::new(), transfer::percent);
                 ui.painter().text(
                     at,
                     Align2::CENTER_CENTER,
@@ -593,6 +679,23 @@ impl Gui {
     /// The first page.
     fn status(&mut self, ui: &mut Ui) {
         let p = pal(ui);
+        let (step, traffic) = {
+            let v = self.w().view();
+            (v.progress.clone(), v.traffic.load(Relaxed))
+        };
+        if let Some(s) = &step {
+            let now = std::time::Instant::now();
+            self.speed.add(now, traffic);
+            self.speeds
+                .retain(|path, _| s.rows.iter().any(|r| r.path == *path));
+            for r in &s.rows {
+                self.speeds
+                    .entry(r.path.clone())
+                    .or_default()
+                    .add(now, r.moved())
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
         self.hero(ui);
         self.signing_card(ui);
         self.problem_card(ui);
@@ -691,68 +794,65 @@ impl Gui {
                 });
             })
         }
+        let (about, usage) = {
+            let v = self.w().view();
+            (v.about.clone(), v.usage_now())
+        };
+        crate::usage::storage_card(ui, &about, &usage);
         card(ui, |ui| {
             heading(ui, "Recent activity");
             let v = self.w().view();
-            if v.events.is_empty() {
+            if v.events.is_empty() && step.is_none() {
                 dim(
                     ui,
                     "Files that are copied, moved or deleted show up here.",
                 );
             }
             ui.spacing_mut().item_spacing.y = 7.0;
-            for e in v.events.iter().take(40) {
-                let Some((sign, what, path)) = describe(&e.what) else {
-                    continue;
-                };
-                let colour = match sign {
-                    Icon::Down => p.green,
-                    Icon::Up => p.blue,
-                    Icon::Trash => p.red,
-                    Icon::Warn => p.amber,
-                    _ => p.accent,
-                };
-                let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-                ui.horizontal(|ui| {
-                    badge(ui, sign, colour, 34.0);
-                    let w = ui.available_width() - 120.0;
-                    ui.allocate_ui_with_layout(
-                        vec2(w, 34.0),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.set_width(w);
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.add(
-                                Label::new(RichText::new(name).color(p.text))
-                                    .truncate(),
-                            );
-                            let place = if dir.is_empty() {
-                                what.to_string()
-                            } else {
-                                format!("{what} · {}", dir.replace('/', " › "))
+            if v.events.is_empty() && step.is_none() {
+                return;
+            }
+            // Always the same size, however much happens. What is on its way
+            // stays on top; the rest scrolls.
+            let high = activity_height(ui.ctx().content_rect().height());
+            ui.allocate_ui(vec2(ui.available_width(), high), |ui| {
+                ui.set_min_height(high);
+                for r in step.iter().flat_map(|s| &s.rows) {
+                    current_row(ui, r, self.speeds.get(&r.path))
+                }
+                ScrollArea::vertical()
+                    .id_salt("activity")
+                    .max_height(ui.available_height())
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        for e in &v.events {
+                            let Some((sign, what, path)) = describe(&e.what)
+                            else {
+                                continue;
                             };
-                            ui.add(
-                                Label::new(
-                                    RichText::new(place)
+                            activity_row(
+                                ui,
+                                |ui| {
+                                    badge(ui, sign, sign_colour(&p, sign), 34.0)
+                                },
+                                path,
+                                what,
+                                false,
+                                |ui| {
+                                    ui.add_space(9.0);
+                                    ui.label(
+                                        RichText::new(ago(e
+                                            .at
+                                            .elapsed()
+                                            .as_secs()))
                                         .size(12.0)
                                         .color(p.dim),
-                                )
-                                .truncate(),
+                                    );
+                                },
                             );
-                        },
-                    );
-                    ui.with_layout(
-                        Layout::right_to_left(Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new(ago(e.at.elapsed().as_secs()))
-                                    .size(12.0)
-                                    .color(p.dim),
-                            );
-                        },
-                    );
-                });
-            }
+                        }
+                    });
+            });
         });
     }
 
@@ -761,12 +861,12 @@ impl Gui {
         title(
             ui,
             "What to sync?",
-            "Unticked folders stop syncing. Copies already on this computer \
-                are kept.",
+            "Tick a folder, or only some of the folders in it. Unticked ones \
+                stop syncing; copies already on this computer are kept.",
         );
         let (folders, now) = {
             let v = self.w().view();
-            (v.folders.clone(), v.excluded.clone())
+            (v.folders.clone(), v.picks.clone())
         };
         let mut draft = self.draft.take().unwrap_or_else(|| now.clone());
         card(ui, |ui| {
@@ -782,19 +882,60 @@ impl Gui {
         ui.horizontal(|ui| {
             ui.add_enabled_ui(changed, |ui| {
                 if primary(ui, "Apply").clicked() {
-                    self.w().send(Cmd::Exclude(draft.clone()))
+                    self.w().send(Cmd::Pick(draft.clone()))
                 }
                 if ui.button("Undo").clicked() {
                     draft = now.clone()
                 }
             });
             if !folders.is_empty() && !changed {
-                dim(ui, "New Drive folders are synced automatically")
+                dim(ui, "New folders inside a ticked folder are synced too")
             }
         });
         if draft != now {
             self.draft = Some(draft)
         }
+    }
+
+    /// The profile picture, decoded once.
+    fn portrait(
+        &mut self,
+        ctx: &egui::Context,
+        file: &Arc<Vec<u8>>,
+    ) -> Option<TextureId> {
+        if file.is_empty() {
+            return None;
+        }
+        if !self
+            .portrait
+            .as_ref()
+            .is_some_and(|(f, _)| Arc::ptr_eq(f, file))
+        {
+            let mut reader =
+                image::ImageReader::new(std::io::Cursor::new(&file[..]))
+                    .with_guessed_format()
+                    .ok()?;
+            // The picture comes from outside, so do not trust its size.
+            let mut limits = image::Limits::default();
+            (limits.max_image_width, limits.max_image_height) =
+                (Some(2000), Some(2000));
+            reader.limits(limits);
+            let texture = reader.decode().ok().map(|i| {
+                let i = i.to_rgba8();
+                let picture = ColorImage::from_rgba_unmultiplied(
+                    [i.width() as usize, i.height() as usize],
+                    i.as_raw(),
+                );
+                ctx.load_texture(
+                    "portrait",
+                    picture,
+                    TextureOptions::LINEAR
+                        .with_mipmap_mode(Some(TextureFilter::Linear)),
+                )
+            });
+            self.portrait = Some((file.clone(), texture));
+        }
+        self.portrait.as_ref()?.1.as_ref().map(TextureHandle::id)
     }
 
     /// The page about the Google account.
@@ -803,9 +944,9 @@ impl Gui {
         title(ui, "Account", "");
         self.signing_card(ui);
         self.problem_card(ui);
-        let (about, demo) = {
+        let (about, usage, demo) = {
             let v = self.w().view();
-            (v.about.clone(), v.demo)
+            (v.about.clone(), v.usage_now(), v.demo)
         };
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -818,20 +959,24 @@ impl Gui {
                     Color32::from_rgb(0xB8, 0x3A, 0x08),
                     Color32::from_rgb(0xE8, 0x6A, 0x22),
                 );
-                let first = about
-                    .name
-                    .chars()
-                    .next()
-                    .unwrap_or('G')
-                    .to_uppercase()
-                    .to_string();
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    first,
-                    bold(26.0),
-                    Color32::WHITE,
-                );
+                if let Some(t) = self.portrait(ui.ctx(), &about.picture) {
+                    Image::new((t, r.size())).corner_radius(30).paint_at(ui, r);
+                } else {
+                    let first = about
+                        .name
+                        .chars()
+                        .next()
+                        .unwrap_or('G')
+                        .to_uppercase()
+                        .to_string();
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        first,
+                        bold(26.0),
+                        Color32::WHITE,
+                    );
+                }
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
                     ui.add_space(8.0);
@@ -841,42 +986,19 @@ impl Gui {
                             .font(bold(18.0))
                             .color(p.text),
                     );
-                    dim(
-                        ui,
-                        if demo {
-                            "Not connected to Google"
-                        } else {
-                            about.email.as_str()
-                        },
-                    );
+                    if demo {
+                        dim(ui, "Not connected to Google")
+                    } else {
+                        ui.label(
+                            RichText::new(&about.email)
+                                .font(bold(15.0))
+                                .color(p.text),
+                        );
+                    }
                 });
             });
         });
-        card(ui, |ui| {
-            heading(ui, "Drive storage");
-            match about.limit {
-                Some(total) => {
-                    let (r, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), 12.0),
-                        Sense::hover(),
-                    );
-                    ui.painter().rect_filled(r, 6.0, p.line);
-                    let w = (r.width()
-                        * (about.used as f32 / total.max(1) as f32).min(1.0))
-                    .max(12.0);
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(r.min, vec2(w, 12.0)),
-                        6.0,
-                        ORANGE,
-                    );
-                    dim(
-                        ui,
-                        format!("{} of {} used", size(about.used), size(total)),
-                    );
-                }
-                None => dim(ui, format!("{} used", size(about.used))),
-            }
-        });
+        crate::usage::storage_card(ui, &about, &usage);
         let mut leave = false;
         card(ui, |ui| {
             if demo {
@@ -1014,6 +1136,70 @@ impl Gui {
                     self.open_folder()
                 }
             });
+        });
+        card(ui, |ui| {
+            use crate::welcome::{
+                DELETED_HERE, DELETED_ON_DRIVE, EDITED_ON_BOTH,
+            };
+
+            /// A list to choose one thing from.
+            fn choice<T: Copy + PartialEq>(
+                ui: &mut Ui,
+                name: &str,
+                now: &mut T,
+                all: &[(T, &str)],
+            ) {
+                let text = all.iter().find(|a| a.0 == *now).map_or("", |a| a.1);
+                ComboBox::from_id_salt(name)
+                    .width(220.0)
+                    .selected_text(text)
+                    .show_ui(ui, |ui| {
+                        for (v, text) in all {
+                            ui.selectable_value(now, *v, *text);
+                        }
+                    });
+            }
+            let was = self.w().view().rules;
+            let mut r = was;
+            heading(ui, "When this computer and Drive differ");
+            dim(
+                ui,
+                "Replaced and deleted files go to GoSync's trash, Drive's \
+                    trash or Drive's version history. A file edited on one \
+                    side is never deleted because of the other. A large \
+                    deletion always asks first.",
+            );
+            line(ui);
+            row(
+                ui,
+                "Edited on both",
+                "The same file was edited here and on Drive.",
+                |ui| choice(ui, "both", &mut r.both_changed, EDITED_ON_BOTH),
+            );
+            line(ui);
+            row(
+                ui,
+                "Deleted on this computer",
+                "The file is still on Drive.",
+                |ui| choice(ui, "here", &mut r.deleted_here, DELETED_HERE),
+            );
+            line(ui);
+            row(
+                ui,
+                "Deleted on Drive",
+                "The file is still on this computer.",
+                |ui| {
+                    choice(
+                        ui,
+                        "there",
+                        &mut r.deleted_on_drive,
+                        DELETED_ON_DRIVE,
+                    )
+                },
+            );
+            if r != was {
+                self.w().send(Cmd::Rules(r))
+            }
         });
         card(ui, |ui| {
             let mut notify = self.w().view().notify;
@@ -1301,11 +1487,11 @@ mod tests {
         a.click("What to sync?");
         a.click("Photos");
         assert!(
-            a.h.state().w().view().excluded.is_empty(),
+            a.h.state().w().view().picks.off.is_empty(),
             "nothing changes before Apply"
         );
         a.click("Apply");
-        a.wait("choice", |v| v.excluded.len() == 1);
+        a.wait("choice", |v| v.picks.off.len() == 1);
         assert_eq!(a.files(), 24);
     }
 
@@ -1380,6 +1566,28 @@ mod tests {
     }
 
     impl App {
+        /// The questions before the first sync; Start waits for all of them.
+        fn answer(&mut self, direction: &str) {
+            for text in [
+                direction,
+                "Keep both versions",
+                "Delete it on Drive too",
+                "Delete it here too",
+            ] {
+                assert!(
+                    self.sees("Please answer the questions above"),
+                    "{text}"
+                );
+                self.click("Start");
+                assert!(
+                    !self.h.state().w().view().ready,
+                    "started without an answer"
+                );
+                self.click(text);
+            }
+            assert!(!self.sees("Please answer the questions above"));
+        }
+
         fn until(&mut self, what: &str, ok: impl Fn(&Gui) -> bool) {
             let start = Instant::now();
             while !ok(self.h.state()) {
@@ -1444,10 +1652,14 @@ mod tests {
         a.until("folders", |g| {
             g.worker.is_some() && !g.w().view().folders.is_empty()
         });
-        assert!(a.sees("Signed in as test@example.com"));
+        assert!(a.sees("test@example.com"));
         assert!(!e.folder.exists(), "nothing happens before Start");
         assert!(a.sees("No warranty"));
-        a.click("Skip");
+        // only a folder inside an unticked one
+        a.click("Everything");
+        assert!(a.sees("Tick what you want to sync"));
+        a.click("Inner");
+        a.answer("Download only");
         a.click("Start");
         a.wait("sync", |v| v.synced_at.is_some());
         let names = |d: &std::path::Path| {
@@ -1458,7 +1670,20 @@ mod tests {
             n.sort();
             n
         };
-        assert_eq!(names(&e.folder), [".gosync", "Keep", "c.txt"]);
+        assert_eq!(
+            (names(&e.folder), names(&e.folder.join("Skip"))),
+            (vec![".gosync".into(), "Skip".into()], vec!["Inner".into()])
+        );
+        a.click("What to sync?");
+        a.click("Everything");
+        a.click("Skip");
+        a.click("Apply");
+        let keep = e.folder.join("Keep/a.txt");
+        a.until("the rest", |g| {
+            keep.exists() && g.w().view().phase == Phase::Idle
+        });
+        assert_eq!(names(&e.folder), [".gosync", "Keep", "Skip", "c.txt"]);
+        a.click("Status");
         // download only until told otherwise
         std::fs::write(e.folder.join("mine.txt"), "mine").unwrap();
         a.click("Sync now");
@@ -1487,7 +1712,10 @@ mod tests {
         g.resume();
         let mut a = show(g, dir);
         a.wait("resumed", |v| v.synced_at.is_some());
-        assert_eq!(names(&e.folder), [".gosync", "Keep", "c.txt", "mine.txt"]);
+        assert_eq!(
+            names(&e.folder),
+            [".gosync", "Keep", "Skip", "c.txt", "mine.txt"]
+        );
         a.click("Settings");
         a.click("Both ways");
         a.wait("both ways", |v| {
@@ -1504,7 +1732,7 @@ mod tests {
                 && e.load_account().is_none()
                 && !e.record("test@example.com").exists()
         );
-        assert_eq!(names(&e.folder).len(), 4, "the files stay");
+        assert_eq!(names(&e.folder).len(), 5, "the files stay");
         assert!(!e.load_settings().ready && !e.load_settings().two_way);
     }
 
@@ -1529,8 +1757,9 @@ mod tests {
         a.until("folders", |g| {
             g.worker.is_some() && !g.w().view().folders.is_empty()
         });
+        a.answer("Both ways");
         a.click("Start");
-        a.wait("sync", |v| v.synced_at.is_some());
+        a.wait("sync", |v| v.synced_at.is_some() && v.two_way);
         s.state.lock().unwrap().revoked = true;
         for _ in 0..12 {
             if a.h.state().w().view().phase == Phase::SignedOut {
@@ -1550,6 +1779,78 @@ mod tests {
         assert!(
             a.sees("Up to date with Drive")
                 || a.sees("Everything is up to date")
+        );
+    }
+
+    #[test]
+    fn the_activity_box_keeps_its_size() {
+        let high = |n: usize| {
+            let mut h = Harness::builder()
+                .with_size(vec2(600.0, 700.0))
+                .build_ui(move |ui| {
+                    let high = activity_height(700.0);
+                    let r = ui.allocate_ui(vec2(500.0, high), |ui| {
+                        ui.set_min_height(high);
+                        ScrollArea::vertical()
+                            .max_height(ui.available_height())
+                            .auto_shrink(false)
+                            .show(ui, |ui| {
+                                for i in 0..n {
+                                    ui.label(format!("row {i}"));
+                                }
+                            });
+                    });
+                    ui.label(format!(
+                        "size {}",
+                        r.response.rect.height().round()
+                    ));
+                });
+            h.run_steps(3);
+            (0..2000)
+                .find(|s| h.query_by_label(&format!("size {s}")).is_some())
+                .unwrap()
+        };
+        assert_eq!(high(1), high(200));
+        assert!(
+            activity_height(400.0) >= 300.0 && activity_height(3000.0) <= 560.0
+        );
+    }
+
+    #[test]
+    fn says_what_it_is_waiting_for() {
+        let ago = |s| gosync_core::Look {
+            asking: Instant::now().checked_sub(Duration::from_secs(s)),
+            files: 0,
+            bytes: 0,
+        };
+        let read = |files, bytes| gosync_core::Look {
+            asking: None,
+            files,
+            bytes,
+        };
+        assert_eq!(looking(ago(0)).0, "Looking for changes");
+        assert_eq!(
+            looking(ago(10)),
+            (
+                "Waiting for Google".into(),
+                "Asked for the list of your files 10 seconds ago".into()
+            )
+        );
+        assert_eq!(
+            looking(ago(45)).1,
+            "No complete answer for 45 seconds. GoSync keeps trying"
+        );
+        assert_eq!(
+            looking(ago(180)).1,
+            "No complete answer for 3 minutes. GoSync keeps trying"
+        );
+        assert_eq!(looking(read(0, 0)).0, "Looking for changes");
+        assert_eq!(
+            looking(read(1200, 3_400_000_000)),
+            (
+                "Checking files on this computer".into(),
+                "1200 files read, 3.4 GB".into()
+            )
         );
     }
 

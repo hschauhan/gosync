@@ -2,17 +2,18 @@
 
 use crate::art::Cloud;
 use crate::chooser::{Choice, Chooser};
-use crate::icons::{self, Icon};
+use crate::icons::Icon;
 use crate::settings::SignedIn;
 use crate::theme::*;
-use crate::ui::{count, size, Gui};
-use crate::worker::{Cmd, FolderRow, Phase, Worker};
+use crate::tree::{folder_tree, Chosen};
+use crate::ui::{size, Gui};
+use crate::worker::{Cmd, Phase, Worker};
 use eframe::egui::*;
 use gosync_core::remote::RemoteError;
+use gosync_core::{BothChanged, OneSide, Rules};
 use gosync_google::{
     sign_in, Account, ClientKey, Google, SignInError, DRIVE_OFF,
 };
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver};
@@ -35,7 +36,8 @@ pub struct Signing {
     answer: Receiver<Answer>,
 }
 
-enum Answer {
+/// What came of a sign-in.
+pub enum Answer {
     Yes(SignedIn),
     /// Signed in, but Google Drive is not switched on for the key.
     DriveOff(Account),
@@ -51,8 +53,47 @@ pub struct DriveOff {
     answer: Option<Receiver<Answer>>,
 }
 
+/// The choices, in the same words everywhere.
+pub const EDITED_ON_BOTH: &[(BothChanged, &str)] = &[
+    (BothChanged::KeepBoth, "Keep both versions"),
+    (BothChanged::Newest, "Keep the newer one"),
+    (BothChanged::Drive, "Keep Drive's"),
+    (BothChanged::Here, "Keep this computer's"),
+];
+pub const DELETED_HERE: &[(OneSide, &str)] = &[
+    (OneSide::DeleteToo, "Delete it on Drive too"),
+    (OneSide::BringBack, "Bring it back"),
+];
+pub const DELETED_ON_DRIVE: &[(OneSide, &str)] = &[
+    (OneSide::DeleteToo, "Delete it here too"),
+    (OneSide::BringBack, "Bring it back"),
+];
+
+/// What the user must decide before the first sync. Nothing is chosen for them.
+#[derive(Clone, Copy, Default)]
+pub struct Answers {
+    two_way: Option<bool>,
+    edited: Option<BothChanged>,
+    deleted_here: Option<OneSide>,
+    deleted_on_drive: Option<OneSide>,
+}
+
+impl Answers {
+    /// Everything together, once all questions are answered.
+    fn all(&self) -> Option<(bool, Rules)> {
+        Some((
+            self.two_way?,
+            Rules {
+                both_changed: self.edited?,
+                deleted_here: self.deleted_here?,
+                deleted_on_drive: self.deleted_on_drive?,
+            },
+        ))
+    }
+}
+
 /// Asks Google whose Drive it is.
-fn look(account: Account, ep: gosync_google::Endpoints) -> Answer {
+pub fn look(account: Account, ep: gosync_google::Endpoints) -> Answer {
     match Google::new(account.clone(), ep).about() {
         Ok(about) => Answer::Yes(SignedIn::new(account, &about)),
         Err(RemoteError::Other(e)) if e == DRIVE_OFF => {
@@ -70,7 +111,7 @@ impl Drop for Signing {
 }
 
 /// Text or the path of a file, as typed, pasted or dropped.
-fn read_key(text: &str) -> Result<ClientKey, String> {
+pub fn read_key(text: &str) -> Result<ClientKey, String> {
     let t = text.trim().trim_matches('"');
     let path = t.strip_prefix("file://").unwrap_or(t);
     if !t.starts_with('{') && Path::new(path).is_file() {
@@ -101,87 +142,11 @@ fn newest_key_file(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Room on the disk that will hold `folder`, which may not exist yet.
-fn free_space(folder: &Path) -> Option<u64> {
+pub fn free_space(folder: &Path) -> Option<u64> {
     folder
         .ancestors()
         .find(|p| p.is_dir())
         .and_then(|p| fs4::available_space(p).ok())
-}
-
-/// Bytes in all folders that are ticked.
-pub fn chosen(rows: &[FolderRow], excluded: &HashSet<String>) -> u64 {
-    let (mut sum, mut off) = (0, None::<String>);
-    for r in rows {
-        if off.as_ref().is_some_and(|o| !r.path.starts_with(o)) {
-            off = None
-        }
-        if off.is_none() && excluded.contains(&r.id) {
-            off = Some(format!("{}/", r.path))
-        }
-        if off.is_none() {
-            sum += r.own_bytes
-        }
-    }
-    sum
-}
-
-/// Folders with tick boxes. `open` holds the ones that show what is in them.
-pub fn folder_tree(
-    ui: &mut Ui,
-    rows: &[FolderRow],
-    excluded: &mut HashSet<String>,
-    open: &mut HashSet<String>,
-) {
-    let small = rows.len() <= 30;
-    ui.spacing_mut().item_spacing.y = 2.0;
-    let (mut off, mut closed) = (None::<String>, None::<String>);
-    for r in rows.iter().skip(1) {
-        if off.as_ref().is_some_and(|o| !r.path.starts_with(o)) {
-            off = None
-        }
-        if closed.as_ref().is_some_and(|c| !r.path.starts_with(c)) {
-            closed = None
-        }
-        if closed.is_none() {
-            let (depth, name) = (
-                r.path.matches('/').count(),
-                r.path.rsplit('/').next().unwrap_or(&r.path),
-            );
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(depth as f32 * 24.0);
-                // In a short list everything starts open, and `open` holds the
-                // closed ones.
-                let is_open = open.contains(&r.id) != small;
-                if arrow(ui, r.has_folders, is_open, name)
-                    && !open.remove(&r.id)
-                {
-                    open.insert(r.id.clone());
-                }
-                let mut on = off.is_none() && !excluded.contains(&r.id);
-                let note = format!(
-                    "{}, {}",
-                    count(r.files, "file", "files"),
-                    size(r.bytes)
-                );
-                if tick(ui, &mut on, off.is_none(), Icon::Folder, name, &note)
-                    .changed()
-                {
-                    if on {
-                        excluded.remove(&r.id);
-                    } else {
-                        excluded.insert(r.id.clone());
-                    }
-                }
-                if r.has_folders && !is_open {
-                    closed = Some(format!("{}/", r.path))
-                }
-            });
-        }
-        if off.is_none() && excluded.contains(&r.id) {
-            off = Some(format!("{}/", r.path))
-        }
-    }
 }
 
 /// What the licence says about warranty, in plain words and hard to miss.
@@ -718,7 +683,7 @@ impl Gui {
         }
     }
 
-    /// Signed in for the first time: what to sync, and where to.
+    /// Signed in for the first time: what to sync, how, and where to.
     pub fn setup(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         ui.spacing_mut().item_spacing.y = 14.0;
@@ -735,11 +700,13 @@ impl Gui {
         title(
             ui,
             "What do you want to sync?",
-            &format!(
-                "Signed in as {email}. Nothing is downloaded until you press \
-                    Start."
-            ),
+            "Nothing is downloaded until you press Start.",
         );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            dim(ui, "Signed in as");
+            ui.label(RichText::new(&email).font(bold(16.0)).color(p.text));
+        });
         if !error.is_empty()
             || matches!(phase, Phase::Offline | Phase::Stuck | Phase::SignedOut)
         {
@@ -747,7 +714,7 @@ impl Gui {
                 ui.horizontal(|ui| {
                     badge(ui, Icon::Warn, p.amber, 34.0);
                     ui.label(match phase {
-                        Phase::Offline => {
+                        Phase::Offline if error.is_empty() => {
                             "Google cannot be reached. GoSync tries again \
                                 every 30 seconds."
                         }
@@ -783,31 +750,68 @@ impl Gui {
         }
         let mut draft = self.draft.take().unwrap_or_default();
         card(ui, |ui| {
-            if rows[0].own_bytes > 0 || rows[0].files > 0 {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui
-                        .allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                    icons::draw(
-                        ui.painter(),
-                        r.center(),
-                        15.0,
-                        Icon::Check,
-                        p.accent,
-                    );
-                    dim(
-                        ui,
-                        format!(
-                            "Always included: {} outside any folder, {}",
-                            count(rows[0].files, "file", "files"),
-                            size(rows[0].own_bytes)
-                        ),
-                    );
-                });
-            }
             folder_tree(ui, &rows, &mut draft, &mut self.open);
         });
+        card(ui, |ui| {
+            let a = &mut self.answers;
+
+            /// A question with a few answers side by side.
+            fn ask<T: Copy + PartialEq>(
+                ui: &mut Ui,
+                what: &str,
+                about: &str,
+                now: &mut Option<T>,
+                all: &[(T, &str)],
+            ) {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    heading(ui, what);
+                    dim(ui, about);
+                    let all: Vec<_> =
+                        all.iter().map(|(v, name)| (Some(*v), *name)).collect();
+                    ui.horizontal(|ui| segments(ui, now, &all));
+                });
+            }
+            ask(
+                ui,
+                "Which way should files go?",
+                "Download only never changes anything on Drive.",
+                &mut a.two_way,
+                &[(false, "Download only"), (true, "Both ways")],
+            );
+            ask(
+                ui,
+                "If a file was edited here and on Drive?",
+                "The version that is replaced goes to GoSync's trash or \
+                    Drive's version history.",
+                &mut a.edited,
+                EDITED_ON_BOTH,
+            );
+            let about = if a.two_way == Some(false) {
+                "Only used if you switch to Both ways later."
+            } else {
+                "The file is still on Drive."
+            };
+            ask(
+                ui,
+                "If you delete a file on this computer?",
+                about,
+                &mut a.deleted_here,
+                DELETED_HERE,
+            );
+            ask(
+                ui,
+                "If a file is deleted on Drive?",
+                "The file is still on this computer.",
+                &mut a.deleted_on_drive,
+                DELETED_ON_DRIVE,
+            );
+            dim(ui, "You can change all of this later in Settings.");
+        });
+        let answers = self.answers.all();
         let to = PathBuf::from(self.where_to.trim());
-        let (need, free) = (chosen(&rows, &draft), free_space(&to));
+        let (choice, free) = (Chosen::new(&rows, &draft), free_space(&to));
+        let need = choice.total();
         // Leaves some room, like the engine does.
         let fits = free.is_none_or(|f| f > need.saturating_add(500_000_000));
         let mut start = false;
@@ -830,22 +834,32 @@ impl Gui {
             if std::fs::read_dir(&to).is_ok_and(|mut d| d.next().is_some()) {
                 dim(
                     ui,
-                    "This folder already has files in it. They stay; if one \
-                        differs from Drive, you get both versions.",
+                    "This folder already has files in it. If one differs from \
+                        Drive, it counts as edited on both, and your answer \
+                        above decides.",
                 );
             }
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(fits && to.is_absolute(), |ui| {
-                    start = primary(ui, "Start").clicked()
-                });
+                ui.add_enabled_ui(
+                    fits && !choice.nothing()
+                        && answers.is_some()
+                        && to.is_absolute(),
+                    |ui| start = primary(ui, "Start").clicked(),
+                );
                 if ui.button("Sign out").clicked() {
                     self.sign_out()
                 }
-                let text = format!(
-                    "{} to sync, {} free on this disk",
-                    size(need),
-                    free.map_or("?".into(), size)
-                );
+                let text = if choice.nothing() {
+                    "Tick what you want to sync".into()
+                } else if fits && answers.is_none() {
+                    "Please answer the questions above".into()
+                } else {
+                    format!(
+                        "{} to sync, {} free on this disk",
+                        size(need),
+                        free.map_or("?".into(), size)
+                    )
+                };
                 ui.label(
                     RichText::new(if fits {
                         text
@@ -865,13 +879,18 @@ impl Gui {
                     files that can be copied.",
             );
         });
-        if start && self.worker.is_some() {
+        if let (true, true, Some((two_way, rules))) =
+            (start, self.worker.is_some(), answers)
+        {
             self.w().send(Cmd::Start {
-                excluded: std::mem::take(&mut draft),
+                picks: std::mem::take(&mut draft),
                 folder: to,
+                two_way,
+                rules,
             });
+            self.answers = Answers::default();
             self.where_to.clear();
         }
-        self.draft = Some(draft).filter(|d| !d.is_empty());
+        self.draft = Some(draft).filter(|d| *d != Default::default());
     }
 }

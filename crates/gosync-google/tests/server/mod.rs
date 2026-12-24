@@ -33,6 +33,8 @@ pub struct State {
     pub full: bool,
     /// The Drive API is not enabled for the app key.
     pub drive_off: bool,
+    /// Refuse everything for this reason, and say how many seconds to wait.
+    pub limit: Option<(u16, &'static str, u32)>,
     /// Accept a sign-in token for this many requests, then ask for a new one.
     pub token_uses: u32,
     pub hits: Vec<String>,
@@ -232,6 +234,13 @@ impl Server {
     /// Finds the service that a request is for.
     fn answer(&self, r: Req) -> Reply {
         let mut st = self.state.lock().unwrap();
+        if r.path.ends_with("/photo") {
+            assert!(
+                !r.head.contains_key("authorization"),
+                "the picture needs no token"
+            );
+            return Reply::Bytes(200, b"picture".to_vec(), vec![]);
+        }
         st.hits.push(format!("{} {}", r.method, r.path));
         if r.path == "/revoke" {
             st.revoked = true;
@@ -259,6 +268,16 @@ impl Server {
         match st.tokens.get_mut(&token) {
             Some(n) if *n > 0 => *n -= 1,
             _ => return refuse(401, "authError"),
+        }
+        if let Some((status, why, secs)) = st.limit {
+            let Reply::Json(_, v) = refuse(status, why) else {
+                unreachable!()
+            };
+            return Reply::Bytes(
+                status,
+                v.to_string().into_bytes(),
+                vec![("Retry-After".into(), secs.to_string())],
+            );
         }
         if st.drive_off {
             return refuse(403, "accessNotConfigured");
@@ -364,13 +383,17 @@ impl Server {
                     "user": {
                         "displayName": "Test Person",
                         "emailAddress": "test@example.com",
+                        "photoLink": self.endpoints().api + "/photo",
                     },
                     "storageQuota": {"limit": "15000000000", "usage": "123"},
                 }),
             ),
             ("GET", "/files/root") => Reply::Json(200, json!({"id": "root"})),
             ("GET", "/files/generateIds") => {
-                Reply::Json(200, json!({"ids": [self.drive.d().fresh_id()]}))
+                let n: usize = r.q["count"].parse().unwrap();
+                let ids: Vec<String> =
+                    (0..n).map(|_| self.drive.d().fresh_id()).collect();
+                Reply::Json(200, json!({"ids": ids}))
             }
             ("GET", "/changes/startPageToken") => Reply::Json(
                 200,

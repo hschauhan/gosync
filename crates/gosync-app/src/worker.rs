@@ -6,12 +6,13 @@ use crate::icons::Icon;
 use crate::settings::{Env, Settings, SignedIn};
 use gosync_core::pretend::Fake;
 use gosync_core::{
-    Action, Deletes, Engine, Mode, Options, RemoteError, SyncError,
+    Action, Deletes, Engine, Mode, Options, Picks, RemoteError, Rules,
+    SyncError,
 };
 use gosync_google::{About, Google};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -23,11 +24,16 @@ pub enum Cmd {
     Sync,
     /// What to do with a large deletion that was held back.
     Deletes(Deletes),
-    Exclude(HashSet<String>),
+    /// Other folders were ticked.
+    Pick(Picks),
+    /// Other choices for conflicts and deletions.
+    Rules(Rules),
     /// First run: folders chosen, go.
     Start {
-        excluded: HashSet<String>,
+        picks: Picks,
         folder: PathBuf,
+        two_way: bool,
+        rules: Rules,
     },
     /// Download only, or both ways.
     Mode(Mode),
@@ -60,91 +66,135 @@ pub struct Event {
     pub at: Instant,
 }
 
-/// A folder on Drive, with everything below it counted.
+/// A folder on Drive and what lies directly in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FolderRow {
     pub id: String,
     pub path: String,
     pub own_bytes: u64,
-    /// Files on Drive that are in the chosen folders and the others.
-    pub files: usize,
-    pub bytes: u64,
+    pub own_files: usize,
     pub has_folders: bool,
 }
 
-fn add_up(list: Vec<gosync_core::FolderInfo>) -> Vec<FolderRow> {
-    let mut rows: Vec<FolderRow> = list
-        .into_iter()
+/// Sorted as a tree: a folder comes right before what is in it.
+fn as_tree(mut list: Vec<gosync_core::FolderInfo>) -> Vec<FolderRow> {
+    list.sort_by_cached_key(|f| {
+        f.path
+            .split('/')
+            .map(|s| (s.to_lowercase(), s.to_string()))
+            .collect::<Vec<_>>()
+    });
+    let with: HashSet<String> = list
+        .iter()
+        .filter_map(|f| Some(f.path.rsplit_once('/')?.0.to_string()))
+        .collect();
+    list.into_iter()
         .map(|f| FolderRow {
+            has_folders: with.contains(&f.path),
             id: f.id,
             path: f.path,
             own_bytes: f.bytes,
-            files: f.files,
-            bytes: f.bytes,
-            has_folders: false,
+            own_files: f.files,
         })
-        .collect();
-    let index: std::collections::HashMap<String, usize> = rows
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(i, r)| (r.path.clone(), i))
-        .collect();
-    // Longest paths first, so that each folder is complete before its parent
-    // takes it in.
-    let mut order: Vec<usize> = (1..rows.len()).collect();
-    order
-        .sort_by_key(|i| std::cmp::Reverse(rows[*i].path.matches('/').count()));
-    for i in order {
-        if let Some(&up) = rows[i]
-            .path
-            .rsplit_once('/')
-            .and_then(|(p, _)| index.get(p))
-        {
-            let (files, bytes) = (rows[i].files, rows[i].bytes);
-            rows[up].files += files;
-            rows[up].bytes += bytes;
-            rows[up].has_folders = true;
+        .collect()
+}
+
+/// What fills the Drive, from the record.
+fn count_up(engine: &Engine<Drive>) -> crate::usage::Usage {
+    let mut sum = crate::usage::Usage::default();
+    let _ = engine.each_file(|name, bytes, here| sum.add(name, bytes, here));
+    sum
+}
+
+/// A step that is running, for example one of several downloads.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub icon: Icon,
+    pub words: &'static str,
+    pub path: String,
+    pub size: u64,
+    moved: Arc<AtomicU64>,
+}
+
+impl Row {
+    /// A step in words. What needs no words is a comparison.
+    fn new(a: &Action, size: u64, moved: Arc<AtomicU64>) -> Row {
+        let (icon, words, path) =
+            describe(a).unwrap_or((Icon::Check, "Comparing", ""));
+        Row {
+            icon,
+            words,
+            path: path.to_string(),
+            size,
+            moved,
         }
     }
-    // Sorted as a tree: a folder comes right before what is in it.
-    rows.sort_by(|a, b| {
-        a.path
-            .split('/')
-            .map(str::to_lowercase)
-            .cmp(b.path.split('/').map(str::to_lowercase))
-            .then(a.path.cmp(&b.path))
-    });
-    rows
+
+    /// Bytes that are through.
+    pub fn moved(&self) -> u64 {
+        self.moved.load(Relaxed).min(self.size)
+    }
 }
+
+/// What is happening now. There is always at least one row.
+#[derive(Clone, Debug)]
+pub struct Step {
+    pub at: gosync_core::Progress,
+    pub rows: Vec<Row>,
+}
+
+/// How often to look for changes in the folder between passes.
+const LOOK: Duration =
+    Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
+
+/// How long a file must rest before it is uploaded.
+const CALM: Duration =
+    Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
+
+/// Downloads at the same time.
+const LANES: usize = 4;
 
 /// Everything the window shows.
 #[derive(Default)]
 pub struct View {
     pub phase: Phase,
-    /// Steps done, steps in all, and what is happening now.
-    pub progress: Option<(usize, usize, String)>,
+    pub progress: Option<Step>,
+    /// What happens before the first step of a pass.
+    pub looking: Arc<gosync_core::Looking>,
+    /// Bytes of the current upload that are through already.
+    pub moved: Arc<AtomicU64>,
+    /// Bytes of all files since the start.
+    pub traffic: Arc<AtomicU64>,
     /// Why it is stuck, or what it is waiting for.
     pub error: String,
     /// The newest first.
     pub events: VecDeque<Event>,
+    /// All events so far, also those that are no longer in the list.
+    pub logged: usize,
+    /// Nobody is there to see a notification.
+    pub headless: bool,
     /// What could not be synced, and why.
     pub issues: Vec<String>,
     /// Deletions that wait for the user.
     pub held: Vec<Action>,
     /// Changes that stay here because of "Download only".
     pub not_sent: usize,
+    /// Something was being edited just now, and goes up in a moment.
+    pub fresh: bool,
     pub synced_at: Option<Instant>,
     /// The first row stands for files that are in no folder.
     pub folders: Arc<Vec<FolderRow>>,
-    pub excluded: HashSet<String>,
+    pub picks: Picks,
+    pub rules: Rules,
     pub two_way: bool,
     pub notify: bool,
     pub every_min: u64,
     pub folder: PathBuf,
     pub ready: bool,
+    /// Files on Drive that are in the chosen folders and the others.
     pub files: usize,
     pub about: About,
+    pub usage: crate::usage::Usage,
     /// A pretend Drive, not a real one.
     pub demo: bool,
     pub offline_demo: bool,
@@ -153,14 +203,62 @@ pub struct View {
 /// Tells the window to draw itself again.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// The thread that syncs. Dropping it ends the thread.
-pub struct Worker {
-    pub view: Arc<Mutex<View>>,
+/// Sees and steers a worker. Outlives it without harm.
+#[derive(Clone)]
+pub struct Handle {
+    view: Arc<Mutex<View>>,
     paused: Arc<AtomicBool>,
     /// Breaks off whatever is being transferred.
     halt: Arc<AtomicBool>,
+    /// Commands that wait. A pass makes way for them, and goes on after them.
+    waiting: Arc<AtomicU64>,
     send: Sender<Cmd>,
+}
+
+/// The thread that syncs. Dropping it ends the thread.
+pub struct Worker {
+    handle: Handle,
     thread: Option<JoinHandle<()>>,
+}
+
+impl std::ops::Deref for Worker {
+    type Target = Handle;
+
+    fn deref(&self) -> &Handle {
+        &self.handle
+    }
+}
+
+impl View {
+    /// With the parts of the files that are arriving.
+    pub fn usage_now(&self) -> crate::usage::Usage {
+        let mut u = self.usage;
+        for r in self
+            .progress
+            .iter()
+            .flat_map(|s| &s.rows)
+            .filter(|r| r.icon == Icon::Down)
+        {
+            u.arrived(&r.path, r.moved())
+        }
+        u
+    }
+
+    /// Puts what the user chose into the settings.
+    pub fn keep(&self, s: &mut Settings) {
+        (s.two_way, s.every_min, s.notify, s.ready, s.rules) = (
+            self.two_way,
+            self.every_min,
+            self.notify,
+            self.ready,
+            self.rules,
+        );
+        (s.folder, s.excluded, s.included) = (
+            self.folder.clone(),
+            self.picks.off.clone(),
+            self.picks.on.clone(),
+        );
+    }
 }
 
 /// What an action means to a person: icon, words, path. None for bookkeeping.
@@ -184,6 +282,9 @@ pub fn describe(a: &Action) -> Option<(Icon, &'static str, &str)> {
         }
         TrashRemote { path, .. } => {
             (Icon::Trash, "Moved to Drive's trash", path)
+        }
+        SetAside { path } => {
+            (Icon::Trash, "Replaced by the version from Drive", path)
         }
         KeepBoth { path } => {
             (Icon::Warn, "Changed on both sides, kept both", path)
@@ -222,14 +323,21 @@ impl Worker {
         wake: Wake,
     ) -> Worker {
         let g = Google::new(who.account.clone(), env.google.clone());
-        let halt = g.stop.clone();
+        let (halt, moved, traffic) =
+            (g.stop.clone(), g.moved.clone(), g.traffic.clone());
         let view = View {
+            moved,
+            traffic,
             two_way: s.two_way,
             ready: s.ready,
             folder: s.folder.clone(),
             notify: s.notify,
             every_min: s.every_min,
-            excluded: s.excluded.clone(),
+            picks: Picks {
+                off: s.excluded.clone(),
+                on: s.included.clone(),
+            },
+            rules: s.rules,
             about: About {
                 name: who.name.clone(),
                 email: who.email.clone(),
@@ -259,28 +367,37 @@ impl Worker {
     ) -> Worker {
         let view = Arc::new(Mutex::new(view));
         let (send, recv) = channel();
-        let mut w = Worker {
+        let handle = Handle {
             view: view.clone(),
             paused: Default::default(),
             halt,
+            waiting: Default::default(),
             send,
-            thread: None,
         };
-        let (paused, halt) = (w.paused.clone(), w.halt.clone());
-        w.thread = Some(std::thread::spawn(move || {
+        let waiting = handle.waiting.clone();
+        let (paused, halt) = (handle.paused.clone(), handle.halt.clone());
+        let thread = Some(std::thread::spawn(move || {
             Loop {
                 record,
                 view,
                 play,
                 paused,
                 halt,
+                waiting,
                 wake,
             }
             .run(drive, recv)
         }));
-        w
+        Worker { handle, thread }
     }
 
+    /// For others who want to look or give commands.
+    pub fn handle(&self) -> Handle {
+        self.handle.clone()
+    }
+}
+
+impl Handle {
     /// What there is to show. Hold it only for a moment: the worker waits.
     pub fn view(&self) -> MutexGuard<'_, View> {
         self.view.lock().unwrap_or_else(|e| e.into_inner())
@@ -289,6 +406,9 @@ impl Worker {
     /// Passes on a command. A running pass stops for it, except for "sync now",
     /// which it is doing already.
     pub fn send(&self, c: Cmd) {
+        if !matches!(c, Cmd::Sync) {
+            self.waiting.fetch_add(1, Relaxed);
+        }
         let _ = self.send.send(c);
     }
 
@@ -335,6 +455,7 @@ struct Loop {
     play: Option<Fake>,
     paused: Arc<AtomicBool>,
     halt: Arc<AtomicBool>,
+    waiting: Arc<AtomicU64>,
     wake: Wake,
 }
 
@@ -354,7 +475,10 @@ impl Loop {
             } else {
                 Mode::DownloadOnly
             },
-            excluded: v.excluded.clone(),
+            picks: v.picks.clone(),
+            rules: v.rules,
+            lanes: LANES,
+            calm: CALM,
             ..Default::default()
         };
         if self.play.is_some() {
@@ -377,6 +501,7 @@ impl Loop {
             }
         };
         let mut due = Instant::now();
+        let (mut seen, mut look_at) = (0, Instant::now());
         loop {
             if Instant::now() >= due {
                 if !self.paused.load(Relaxed) {
@@ -391,21 +516,51 @@ impl Loop {
                 // Seconds until the next pass. Offline: soon. A limit at
                 // Google: later.
                 let wait = if v.phase == Phase::Offline {
-                    30
+                    if v.error.is_empty() {
+                        30
+                    } else {
+                        300
+                    }
                 } else {
                     v.every_min.max(1) * 60
                 };
-                due = Instant::now() + Duration::from_secs(wait);
+                let wait = if v.fresh {
+                    CALM + CALM / 4
+                } else {
+                    Duration::from_secs(wait)
+                };
+                due = Instant::now() + wait;
+                drop(v);
+                seen = engine.looked;
+                look_at = Instant::now() + LOOK;
             }
-            let first = match recv
-                .recv_timeout(due.saturating_duration_since(Instant::now()))
-            {
+            let first = match recv.recv_timeout(
+                due.min(look_at).saturating_duration_since(Instant::now()),
+            ) {
                 Ok(c) => c,
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= look_at {
+                        // Something new in the folder goes up at once, not only
+                        // when the next pass is due.
+                        let begin = Instant::now();
+                        let now = engine.peek();
+                        look_at =
+                            Instant::now() + LOOK.max(begin.elapsed() * 50);
+                        let v = self.view.lock().unwrap();
+                        if now != seen && v.ready && v.phase == Phase::Idle {
+                            due = Instant::now()
+                        }
+                        seen = now;
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             for c in std::iter::once(first).chain(recv.try_iter()) {
                 due = Instant::now();
+                if !matches!(c, Cmd::Sync) {
+                    self.waiting.fetch_sub(1, Relaxed);
+                }
                 match c {
                     Cmd::Sync => {}
                     Cmd::Deletes(d) => engine.options.deletes = d,
@@ -413,11 +568,20 @@ impl Loop {
                         engine.options.mode = m;
                         self.set(|v| v.two_way = m == Mode::TwoWay);
                     }
-                    Cmd::Exclude(ids) => {
-                        engine.options.excluded = ids.clone();
-                        self.set(|v| v.excluded = ids);
+                    Cmd::Rules(r) => {
+                        engine.options.rules = r;
+                        self.set(|v| v.rules = r);
                     }
-                    Cmd::Start { excluded, folder } => {
+                    Cmd::Pick(picks) => {
+                        engine.options.picks = picks.clone();
+                        self.set(|v| v.picks = picks);
+                    }
+                    Cmd::Start {
+                        picks,
+                        folder,
+                        two_way,
+                        rules,
+                    } => {
                         // Made only here: a folder that vanishes later must not
                         // come back empty.
                         if let Err(e) = std::fs::create_dir_all(&folder) {
@@ -425,11 +589,18 @@ impl Loop {
                             self.set(|v| v.error = why);
                             continue;
                         }
-                        engine.options.excluded = excluded.clone();
+                        engine.options.picks = picks.clone();
+                        engine.options.mode = if two_way {
+                            Mode::TwoWay
+                        } else {
+                            Mode::DownloadOnly
+                        };
+                        engine.options.rules = rules;
                         engine.set_folder(&folder);
                         self.set(|v| {
-                            (v.excluded, v.folder, v.ready, v.phase) =
-                                (excluded, folder, true, Phase::Idle)
+                            (v.two_way, v.rules) = (two_way, rules);
+                            (v.picks, v.folder, v.ready, v.phase) =
+                                (picks, folder, true, Phase::Idle);
                         });
                     }
                     Cmd::Demo(op) => {
@@ -455,12 +626,14 @@ impl Loop {
         self.set(|v| (v.phase, v.error) = (Phase::Setup, String::new()));
         let result = engine.folders();
         let about = engine.remote.about();
+        let usage = count_up(engine);
         self.set(|v| {
+            v.error.clear();
             if let Some(a) = about {
                 v.about = a
             }
             match result {
-                Ok(f) => v.folders = Arc::new(add_up(f)),
+                Ok(f) => (v.folders, v.usage) = (Arc::new(as_tree(f)), usage),
                 Err(e) => self.failed(v, e),
             }
         });
@@ -474,6 +647,12 @@ impl Loop {
                 Phase::Idle
             }
             SyncError::Remote(RemoteError::Offline) => Phase::Offline,
+            SyncError::Remote(RemoteError::Busy) => {
+                v.error = "GoSync made as many requests as Google allows for \
+                    now, and goes on in 5 minutes"
+                    .into();
+                Phase::Offline
+            }
             SyncError::Remote(RemoteError::SignedOut) => Phase::SignedOut,
             e => {
                 v.error = e.to_string();
@@ -487,10 +666,24 @@ impl Loop {
         self.set(|v| {
             v.phase = Phase::Syncing;
             v.progress = None;
+            v.looking.ask();
+            engine.looking = v.looking.clone();
         });
+        // After a start: a long pass must not leave the window empty until it
+        // ends.
+        if self.view.lock().unwrap().folders.is_empty() {
+            if let Ok(f) = engine.folders() {
+                let (about, usage) = (engine.remote.about(), count_up(engine));
+                self.set(|v| {
+                    if let Some(a) = about {
+                        v.about = a
+                    }
+                    (v.folders, v.usage) = (Arc::new(as_tree(f)), usage);
+                });
+            }
+        }
         let (view, wake) = (self.view.clone(), self.wake.clone());
-        let halt = self.halt.clone();
-        let mut before: Option<(usize, Action)> = None;
+        let (halt, waiting) = (self.halt.clone(), self.waiting.clone());
         let log = |v: &mut View, a: Action| {
             if describe(&a).is_some() {
                 v.events.push_front(Event {
@@ -498,30 +691,64 @@ impl Loop {
                     at: Instant::now(),
                 });
                 v.events.truncate(200);
+                v.logged += 1;
             }
         };
-        let last = Arc::new(Mutex::new(None));
-        let last2 = last.clone();
+        // How many steps are under "Recent activity" already. The rest is added
+        // after the pass.
+        let logged = Arc::new(AtomicU64::new(0));
+        let logged2 = logged.clone();
         engine.progress = Some(Box::new(move |p| {
             {
                 let mut v = view.lock().unwrap();
-                match before.take() {
-                    Some((n, a)) if p.done > n => log(&mut v, a),
-                    _ => {}
+                logged2.store(p.done as u64, Relaxed);
+                for a in &p.finished {
+                    // In the bar at once, not only after the next look at all
+                    // files.
+                    if let Action::Download { path, .. } = a {
+                        let size = v
+                            .progress
+                            .as_ref()
+                            .and_then(|s| {
+                                s.rows.iter().find(|r| r.path == *path)
+                            })
+                            .map_or(0, |r| r.size);
+                        v.usage.arrived(path, size);
+                    }
+                    log(&mut v, a.clone())
                 }
-                let now = describe(&p.next)
-                    .map_or(String::new(), |(_, _, path)| path.to_string());
-                v.progress = Some((p.done, p.total, now));
+                let mut rows: Vec<Row> = p
+                    .active
+                    .iter()
+                    .map(|a| Row::new(&a.action, a.size, a.moved.clone()))
+                    .collect();
+                if rows.is_empty() {
+                    v.moved.store(0, Relaxed);
+                    rows.push(Row::new(&p.next, p.size, v.moved.clone()));
+                }
+                v.progress = Some(Step { at: p, rows });
             }
-            before = Some((p.done, p.next.clone()));
-            *last2.lock().unwrap() = before.clone();
             wake();
-            !halt.load(Relaxed)
+            !halt.load(Relaxed) && waiting.load(Relaxed) == 0
+        }));
+        // The storage bar follows a long pass.
+        let (view, wake) = (self.view.clone(), self.wake.clone());
+        engine.files = Some(Box::new(move |each| {
+            let mut sum = crate::usage::Usage::default();
+            each(&mut |name, bytes, here| sum.add(name, bytes, here));
+            let mut v = view.lock().unwrap();
+            // What was uploaded since then also fills the storage. Google is
+            // asked after the pass.
+            v.about.used =
+                (v.about.used + sum.files()).saturating_sub(v.usage.files());
+            v.usage = sum;
+            drop(v);
+            wake();
         }));
         let result = engine.sync();
-        engine.progress = None;
+        (engine.progress, engine.files) = (None, None);
         let folders = if result.is_ok() {
-            engine.folders().ok().map(add_up)
+            engine.folders().ok().map(as_tree)
         } else {
             None
         };
@@ -530,6 +757,7 @@ impl Loop {
         } else {
             None
         };
+        let usage = count_up(engine);
         let (mut message, mut ok) = (None, false);
         self.set(|v| {
             v.progress = None;
@@ -538,19 +766,14 @@ impl Loop {
                 v.about = a
             }
             if let Some(f) = folders {
-                v.files = f
-                    .iter()
-                    .filter(|r| !r.path.contains('/'))
-                    .map(|r| r.files)
-                    .sum();
+                v.usage = usage;
+                v.files = f.iter().map(|r| r.own_files).sum();
                 v.folders = Arc::new(f);
             }
             match result {
                 Ok(r) => {
-                    if let Some((n, a)) = last.lock().unwrap().take() {
-                        if r.done.len() > n {
-                            log(v, a)
-                        }
+                    for a in r.done.iter().skip(logged.load(Relaxed) as usize) {
+                        log(v, a.clone())
                     }
                     let conflicts = r
                         .done
@@ -582,6 +805,7 @@ impl Loop {
                     }
                     v.held = r.held.clone();
                     v.not_sent = r.not_sent;
+                    v.fresh = r.fresh > 0;
                     v.issues = r.issues.clone();
                     v.issues.extend(r.failed.iter().map(|(a, why)| {
                         format!("{}: {why}", describe(a).map_or("", |d| d.2))
@@ -596,7 +820,7 @@ impl Loop {
                 }
                 Err(e) => self.failed(v, e),
             }
-            if !v.notify {
+            if !v.notify || v.headless {
                 message = None
             }
         });

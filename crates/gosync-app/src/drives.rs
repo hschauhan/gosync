@@ -1,7 +1,7 @@
 //! The drive in use: Google, or the pretend one of the demo.
 
 use gosync_core::pretend::Fake;
-use gosync_core::remote::{Changes, Remote, RemoteFile, Result};
+use gosync_core::remote::{Changes, Remote, RemoteFile, Result, Transfer};
 use gosync_google::{About, Google};
 use std::fs::File;
 use std::path::Path;
@@ -17,10 +17,11 @@ impl Drive {
     pub fn about(&mut self) -> Option<About> {
         match self {
             Drive::Demo(f) => Some(About {
+                picture: Default::default(),
                 name: "Demo account".into(),
-                email: String::new(),
+                email: "someone.long.name@example.com".into(),
                 used: f.d().live().iter().map(|f| f.size).sum(),
-                limit: Some(15_000_000_000),
+                limit: Some(1_000_000),
             }),
             Drive::Google(g) => g.about().ok(),
         }
@@ -37,6 +38,13 @@ impl Drive {
 
 // Every call is passed on unchanged.
 impl Remote for Drive {
+    fn helper(&self, t: &Transfer) -> Box<dyn Remote + Send> {
+        match self {
+            Drive::Demo(d) => d.helper(t),
+            Drive::Google(g) => g.helper(t),
+        }
+    }
+
     fn root_id(&mut self) -> Result<String> {
         self.on().root_id()
     }

@@ -89,7 +89,10 @@ pub struct Settings {
     /// Minutes between two passes.
     pub every_min: u64,
     pub notify: bool,
+    /// Folders that are unticked, and ticked ones inside those.
     pub excluded: HashSet<String>,
+    pub included: HashSet<String>,
+    pub rules: gosync_core::Rules,
     /// The user has chosen folders and pressed Start.
     pub ready: bool,
     /// One of `THEMES`.
@@ -104,6 +107,8 @@ impl Default for Settings {
             every_min: 5,
             notify: true,
             excluded: HashSet::new(),
+            included: HashSet::new(),
+            rules: Default::default(),
             ready: false,
             theme: "system".into(),
         }

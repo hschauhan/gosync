@@ -8,6 +8,7 @@
 use crate::local::{join, name, parent, within, Local, LocalEntry};
 use crate::remote::{Kind, RemoteFile};
 use crate::store::{Base, BaseEntry};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// One step towards making both sides the same.
@@ -37,6 +38,9 @@ pub enum Action {
     TrashRemote { id: String, path: String },
     /// Renames the local copy, so that both versions are kept.
     KeepBoth { path: String },
+    /// Moves the local version to `.gosync/trash`, to make room for the one
+    /// from Drive.
+    SetAside { path: String },
 }
 
 impl Action {
@@ -57,6 +61,46 @@ impl Action {
     pub fn deletes(&self) -> bool {
         matches!(self, Action::TrashLocal { .. } | Action::TrashRemote { .. })
     }
+}
+
+/// A file has different content on the two sides, and neither is the older one.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub enum BothChanged {
+    /// The one from here gets a new name.
+    #[default]
+    KeepBoth,
+    /// The one that was changed last wins.
+    Newest,
+    /// Drive's version wins.
+    Drive,
+    /// The version from this computer wins.
+    Here,
+}
+
+/// Something was deleted on one side only.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub enum OneSide {
+    /// Delete it on the other side too.
+    #[default]
+    DeleteToo,
+    /// Copy it back from the other side.
+    BringBack,
+}
+
+/// What the user wants in the cases that have no single right answer. Whatever
+/// is chosen, the version that loses stays in a trash or in Drive's history.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(default)]
+pub struct Rules {
+    pub both_changed: BothChanged,
+    pub deleted_here: OneSide,
+    pub deleted_on_drive: OneSide,
 }
 
 /// What the local system cannot store.
@@ -133,6 +177,62 @@ pub enum State {
     Gone,
 }
 
+/// Which Drive folders are synced, by ID. A folder without a mark does what the
+/// folder above it does; the root is on unless it is marked off.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picks {
+    /// Marked as not synced.
+    pub off: HashSet<String>,
+    /// Marked as synced, inside a folder that is not.
+    pub on: HashSet<String>,
+}
+
+impl Picks {
+    /// Whether a folder is synced, given what the folder above it does.
+    pub fn wants(&self, id: &str, above: bool) -> bool {
+        if self.off.contains(id) {
+            false
+        } else {
+            above || self.on.contains(id)
+        }
+    }
+
+    /// The same for the same choice.
+    pub fn name(&self) -> String {
+        let list = |s: &HashSet<String>| {
+            let mut v: Vec<_> = s.iter().map(String::as_str).collect();
+            v.sort();
+            v.join(",")
+        };
+        format!("-{} +{}", list(&self.off), list(&self.on))
+    }
+
+    /// Folders with a picked folder somewhere below them.
+    fn on_the_way<'m>(
+        &self,
+        mirror: &'m HashMap<String, RemoteFile>,
+    ) -> HashSet<&'m str> {
+        let mut out = HashSet::new();
+        for id in self.on.iter().filter(|id| !self.off.contains(*id)) {
+            // From every picked folder up to the root, until a known one is
+            // met.
+            let live = |id: &str| {
+                mirror
+                    .get(id)
+                    .filter(|f| !f.trashed && f.kind == Kind::Folder)
+            };
+            let mut at = live(id).and_then(|f| f.parent.as_deref());
+            while let Some(f) = at.and_then(live) {
+                if !out.insert(f.id.as_str()) {
+                    break;
+                }
+                at = f.parent.as_deref();
+            }
+        }
+        out
+    }
+}
+
 /// Drive as a tree of paths.
 #[derive(Debug, Default)]
 pub struct RemoteView {
@@ -144,8 +244,10 @@ pub struct RemoteView {
     pub children: HashMap<String, Vec<String>>,
     /// What cannot be synced, in words for the user.
     pub issues: Vec<String>,
-    /// Paths of folders the user does not want synced.
+    /// Paths the user does not want synced.
     pub excluded: BTreeSet<String>,
+    /// Folders that are only there because a picked folder is somewhere below.
+    pub passages: BTreeSet<String>,
 }
 
 impl RemoteView {
@@ -157,17 +259,26 @@ impl RemoteView {
         root: &str,
         base: &Base,
         rules: NameRules,
-        excluded: &HashSet<String>,
+        picks: &Picks,
     ) -> RemoteView {
         let mut v = RemoteView::default();
+        let on_the_way = picks.on_the_way(mirror);
         for f in mirror.values().filter(|f| !f.trashed && f.id != root) {
             if let Some(p) = &f.parent {
                 v.children.entry(p.clone()).or_default().push(f.id.clone());
             }
         }
-        let mut queue =
-            VecDeque::from([(root.to_string(), Some(String::new()))]);
-        while let Some((folder, at)) = queue.pop_front() {
+        // Folder by folder: its ID, its path if it has one here, and whether it
+        // is synced.
+        let mut queue = VecDeque::from([(
+            root.to_string(),
+            Some(String::new()),
+            picks.wants(root, true),
+        )]);
+        while let Some((folder, at, above)) = queue.pop_front() {
+            if let (Some(p), false) = (&at, above) {
+                v.passages.insert(p.clone());
+            }
             let mut kids: Vec<&RemoteFile> = v
                 .children
                 .get(&folder)
@@ -185,32 +296,52 @@ impl RemoteView {
                     f.id.clone(),
                 )
             });
-            let mut used = HashSet::new();
+            let mut used = HashMap::new();
             for f in kids {
                 if v.state.contains_key(&f.id) {
                     continue;
                 }
                 let mut state = State::Held;
+                let wanted = if f.kind == Kind::Folder {
+                    picks.wants(&f.id, above)
+                } else {
+                    above
+                };
                 if let Some(path) = here(f) {
+                    // Nobody needs to hear about things they did not choose.
+                    let matters = wanted || on_the_way.contains(f.id.as_str());
+                    let twin = used.get(&rules.key(&f.name)).copied();
                     let own = at.as_deref() == Some("")
                         && rules.key(&f.name) == crate::local::OWN_DIR;
                     if f.kind == Kind::Other {
                     } else if let Some(why) = rules.problem(&f.name) {
-                        v.issues.push(format!("{path}: {why}"));
+                        if matters {
+                            v.issues.push(format!("{path}: {why}"))
+                        }
                     } else if own || crate::local::ignored(&f.name) {
                     } else if f.kind == Kind::File && f.md5.is_none() {
-                        v.issues.push(format!(
-                            "{path}: Drive gives no checksum for this file"
-                        ));
-                    } else if !used.insert(rules.key(&f.name)) {
-                        v.issues.push(format!(
-                            "{path}: another item in this Drive folder has the \
-                                same name"
-                        ));
-                    } else if excluded.contains(&f.id) {
+                        if matters {
+                            v.issues.push(format!(
+                                "{path}: Drive gives no checksum for this file"
+                            ))
+                        }
+                    } else if let Some(twin) = twin {
+                        // An identical copy leaves nothing missing here.
+                        if matters
+                            && (f.md5.is_none() || twin != f.md5.as_ref())
+                        {
+                            v.issues.push(format!(
+                                "{path}: another item in this Drive folder has \
+                                    the same name. Rename one of them on \
+                                    Drive to sync both"
+                            ));
+                        }
+                    } else if !matters {
+                        used.insert(rules.key(&f.name), f.md5.as_ref());
                         v.excluded.insert(path);
                         v.excluded.extend(base.path_of.get(&f.id).cloned());
                     } else {
+                        used.insert(rules.key(&f.name), f.md5.as_ref());
                         v.by_path.insert(path.clone(), f.id.clone());
                         state = State::At(path);
                     }
@@ -221,7 +352,7 @@ impl RemoteView {
                     } else {
                         None
                     };
-                    queue.push_back((f.id.clone(), next));
+                    queue.push_back((f.id.clone(), next, wanted));
                 }
                 v.state.insert(f.id.clone(), state);
             }
@@ -348,6 +479,11 @@ impl<'a> Planner<'a> {
                 && self.local_dir(dir)
     }
 
+    /// In an unticked folder that is only here for something below it.
+    fn unwanted(&self, path: &str) -> bool {
+        self.view.passages.contains(parent(path))
+    }
+
     /// Not in the base and not on Drive: it appeared here.
     fn new_locally(&self, path: &str) -> bool {
         !self.base.by_path.contains_key(path)
@@ -387,6 +523,7 @@ pub fn plan(
     view: &RemoteView,
     local: &Local,
     root: &str,
+    rules: &Rules,
 ) -> Plan {
     use Action::*;
     let mut p = Planner {
@@ -487,6 +624,9 @@ pub fn plan(
             continue;
         }
         let Some(id) = view.by_path.get(path) else {
+            if p.unwanted(path) {
+                continue;
+            }
             folders.push(MakeRemoteFolder { path: path.into() });
             made.insert(path);
             continue;
@@ -645,13 +785,27 @@ pub fn plan(
             Some(e) if !e.is_dir && Some(&e.md5) == f.md5.as_ref() => {
                 Adopt { id, path: to }
             }
-            Some(_) => KeepBoth { path: to },
+            Some(e) if e.is_dir => KeepBoth { path: to },
+            // Two different versions: the user decided what to do with them.
+            Some(e) => match rules.both_changed {
+                BothChanged::KeepBoth => KeepBoth { path: to },
+                BothChanged::Here => UploadEdit { id, path: to },
+                BothChanged::Newest
+                    if e.mtime_ns / 1_000_000 > f.modified_ms =>
+                {
+                    UploadEdit { id, path: to }
+                }
+                BothChanged::Newest | BothChanged::Drive => {
+                    SetAside { path: to }
+                }
+            },
         });
     }
     for (path, e) in &local.entries {
         if !e.is_dir
             && p.new_locally(path)
             && !p.skip(path)
+            && !p.unwanted(path)
             && p.ready(parent(path))
         {
             files.push(UploadNew { path: path.clone() });

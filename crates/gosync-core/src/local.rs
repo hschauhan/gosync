@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// GoSync's own folder inside the synced folder: marker, unfinished downloads,
@@ -73,6 +75,11 @@ pub fn full(root: &Path, rel: &str) -> PathBuf {
 /// Reads in small pieces, so that large files need no more memory than small
 /// ones.
 pub fn hash_file(path: &Path) -> io::Result<String> {
+    hash_told(path, |_| {})
+}
+
+/// The same, and `tell` hears about every piece that was read.
+fn hash_told(path: &Path, tell: impl Fn(u64)) -> io::Result<String> {
     let mut f = File::open(path)?;
     let mut h = Md5::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -85,9 +92,82 @@ pub fn hash_file(path: &Path) -> io::Result<String> {
                     .map(|b| format!("{b:02x}"))
                     .collect())
             }
-            n => h.update(&buf[..n]),
+            n => {
+                h.update(&buf[..n]);
+                tell(n as u64)
+            }
         }
     }
+}
+
+/// What a pass is busy with before its first step, for whoever wants to show
+/// it.
+#[derive(Default)]
+pub struct Looking(Mutex<Look>);
+
+/// What `Looking` says at one moment.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Look {
+    /// Since when Google has been asked for its files. None: this computer's
+    /// files are being read.
+    pub asking: Option<Instant>,
+    /// Files whose contents were read in this look, and their size.
+    pub files: usize,
+    pub bytes: u64,
+}
+
+impl Looking {
+    /// What is going on right now.
+    pub fn get(&self) -> Look {
+        *self.0.lock().unwrap()
+    }
+
+    /// From now on Google is being asked.
+    pub fn ask(&self) {
+        *self.0.lock().unwrap() = Look {
+            asking: Some(Instant::now()),
+            files: 0,
+            bytes: 0,
+        }
+    }
+
+    /// From now on local files are being read.
+    pub fn read(&self) {
+        *self.0.lock().unwrap() = Look::default()
+    }
+
+    fn add(&self, files: usize, bytes: u64) {
+        let mut l = self.0.lock().unwrap();
+        l.files += files;
+        l.bytes += bytes;
+    }
+}
+
+/// Changes whenever a file is added, edited, renamed or deleted. Much cheaper
+/// than a scan.
+pub fn fingerprint(root: &Path) -> u64 {
+    /// One folder, and everything below it.
+    fn walk(dir: &Path, top: bool, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Ok(list) = fs::read_dir(dir) else { return };
+        for e in list.flatten() {
+            let name = e.file_name();
+            if top && name == OWN_DIR || name.to_str().is_some_and(ignored) {
+                continue;
+            }
+            let Ok(m) = e.metadata() else { continue }; // does not follow links
+            (&name, m.is_dir()).hash(h);
+            if m.is_dir() {
+                walk(&e.path(), false, h)
+            } else {
+                (m.len(), mtime_ns(&m)).hash(h)
+            }
+            0u8.hash(h);
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    walk(root, true, &mut h);
+    std::hash::Hasher::finish(&h)
 }
 
 /// Reads the whole folder. Only files that look changed are opened; for the
@@ -96,19 +176,20 @@ pub fn scan(
     root: &Path,
     base: &Base,
     cache: &mut HashCache,
+    looking: &Looking,
 ) -> io::Result<Local> {
     let mut out = Local::default();
-    walk(root, "", base, cache, &mut out)?;
+    walk(root, "", base, cache, looking, &mut out)?;
     cache.retain(|p, _| out.entries.contains_key(p));
     Ok(out)
 }
 
-/// One folder, and everything below it.
 fn walk(
     root: &Path,
     rel: &str,
     base: &Base,
     cache: &mut HashCache,
+    looking: &Looking,
     out: &mut Local,
 ) -> io::Result<()> {
     for item in fs::read_dir(full(root, rel))? {
@@ -144,7 +225,7 @@ fn walk(
                     checked_ns,
                 },
             );
-            if let Err(e) = walk(root, &path, base, cache, out) {
+            if let Err(e) = walk(root, &path, base, cache, looking, out) {
                 out.unreadable.insert(path, e.to_string());
             }
         } else if meta.is_file() {
@@ -170,8 +251,11 @@ fn walk(
             };
             let (md5, checked_ns) = match known {
                 Some(k) => k,
-                None => match hash_file(&item.path()) {
-                    Ok(h) => (h, checked_ns),
+                None => match hash_told(&item.path(), |n| looking.add(0, n)) {
+                    Ok(h) => {
+                        looking.add(1, 0);
+                        (h, checked_ns)
+                    }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => {
                         out.unreadable.insert(path, e.to_string());
@@ -221,4 +305,43 @@ pub fn within(path: &str, top: &str) -> bool {
         || (path.len() > top.len()
             && path.starts_with(top)
             && path.as_bytes()[top.len()] == b'/')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_only_what_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("a")).unwrap();
+        fs::write(dir.path().join("a/one"), vec![1; 600_000]).unwrap();
+        fs::write(dir.path().join("two"), b"12345").unwrap();
+        for p in ["a/one", "two"] {
+            File::options()
+                .write(true)
+                .open(dir.path().join(p))
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::now()
+                        - std::time::Duration::from_secs(3600),
+                )
+                .unwrap();
+        }
+        let (mut cache, looking) = (HashCache::new(), Looking::default());
+        looking.ask();
+        assert!(looking.get().asking.is_some());
+        looking.read();
+        scan(dir.path(), &Base::default(), &mut cache, &looking).unwrap();
+        let l = looking.get();
+        assert!(l.asking.is_none());
+        assert_eq!((l.files, l.bytes), (2, 600_005));
+        looking.read();
+        scan(dir.path(), &Base::default(), &mut cache, &looking).unwrap();
+        assert_eq!(
+            (looking.get().files, looking.get().bytes),
+            (0, 0),
+            "known files are not read again"
+        );
+    }
 }
