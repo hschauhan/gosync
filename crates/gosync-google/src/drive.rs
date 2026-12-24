@@ -120,8 +120,8 @@ pub struct Google {
     hint: Option<Duration>,
 }
 
-/// A piece of an upload, on its way no faster than the limit allows. Counts what
-/// is sent, so that the window can show it.
+/// A piece of an upload, on its way no faster than the limit allows. Counts
+/// what is sent, so that the window can show it.
 struct Piece<'a> {
     left: &'a [u8],
     limits: Arc<Limits>,

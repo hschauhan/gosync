@@ -1153,10 +1153,19 @@ impl Gui {
                 "Downloads at the same time",
                 "Uploads get up to half as many beside them.",
                 |ui| {
-                    let slider = Slider::new(&mut lanes, 1..=MOST_LANES);
-                    let r = ui.add(slider);
-                    r.widget_info(|| {
-                        WidgetInfo::slider(true, lanes as f64, "Downloads")
+                    let list = ComboBox::from_id_salt("lanes")
+                        .width(160.0)
+                        .height(600.0) // all of them without scrolling
+                        .selected_text(lanes.to_string())
+                        .show_ui(ui, |ui| {
+                            for n in 1..=MOST_LANES {
+                                let words = n.to_string();
+                                ui.selectable_value(&mut lanes, n, words);
+                            }
+                        });
+                    list.response.widget_info(|| {
+                        let name = "Number of downloads";
+                        WidgetInfo::labeled(Role::ComboBox, true, name)
                     });
                 },
             );
@@ -1613,6 +1622,10 @@ mod tests {
             a.h.run_steps(3);
             a.click("2 MB/s");
         }
+        let list = "Number of downloads";
+        a.h.get_by_role_and_label(Role::ComboBox, list).click();
+        a.h.run_steps(3);
+        a.click("7");
         let v = a.h.state().w().view();
         let limits = &v.pace.limits;
         assert_eq!(
@@ -1622,7 +1635,6 @@ mod tests {
 
         // what is chosen is what will be saved, and comes back after a start
         let mut s = Settings::default();
-        v.pace.lanes.set(7);
         v.keep(&mut s);
         assert_eq!(
             (s.lanes, s.limit_down, s.limit_up),
