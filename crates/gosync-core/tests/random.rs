@@ -253,7 +253,7 @@ fn run(seed: u64, picky: bool) -> (usize, usize) {
         e.options.deletes = Deletes::Allow;
         e.options.picks = picks.clone();
         e.options.rules = rules;
-        e.options.lanes = if seed % 3 == 0 { 3 } else { 1 };
+        e.options.lanes = if seed % 3 == 0 { 3 } else { 1 }.into();
         w.drive.d().garble = if seed % 5 == 0 { r.below(3) } else { 0 };
         story.lock().unwrap().push(format!("PICKS {picks:?}"));
         if r.one_in(8) {

@@ -6,10 +6,10 @@ use crate::icons::Icon;
 use crate::settings::{Env, Settings, SignedIn};
 use gosync_core::pretend::Fake;
 use gosync_core::{
-    Action, Deletes, Engine, Mode, Options, Picks, RemoteError, Rules,
+    Action, Deletes, Engine, Lanes, Mode, Options, Picks, RemoteError, Rules,
     SyncError,
 };
-use gosync_google::{About, Google};
+use gosync_google::{About, Google, Limits};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -151,8 +151,34 @@ const LOOK: Duration =
 const CALM: Duration =
     Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
 
-/// Downloads at the same time.
-const LANES: usize = 4;
+/// How much of the connection syncing may use. All of it can be changed while
+/// files are on their way.
+#[derive(Clone, Debug)]
+pub struct Pace {
+    /// Downloads at the same time.
+    pub lanes: Lanes,
+    /// Bytes a second.
+    pub limits: Arc<Limits>,
+}
+
+impl Pace {
+    /// As the user has set it.
+    fn new(s: &Settings) -> Pace {
+        let limits = Limits::default();
+        limits.down.set(s.limit_down);
+        limits.up.set(s.limit_up);
+        Pace {
+            lanes: s.lanes.into(),
+            limits: Arc::new(limits),
+        }
+    }
+}
+
+impl Default for Pace {
+    fn default() -> Pace {
+        Pace::new(&Settings::default())
+    }
+}
 
 /// Everything the window shows.
 #[derive(Default)]
@@ -191,6 +217,7 @@ pub struct View {
     pub two_way: bool,
     pub notify: bool,
     pub every_min: u64,
+    pub pace: Pace,
     pub folder: PathBuf,
     pub ready: bool,
     /// Files on Drive that are in the chosen folders and the others.
@@ -255,6 +282,9 @@ impl View {
             self.ready,
             self.rules,
         );
+        s.lanes = self.pace.lanes.get();
+        s.limit_down = self.pace.limits.down.get();
+        s.limit_up = self.pace.limits.up.get();
         (s.folder, s.excluded, s.included) = (
             self.folder.clone(),
             self.picks.off.clone(),
@@ -324,7 +354,9 @@ impl Worker {
         s: &Settings,
         wake: Wake,
     ) -> Worker {
-        let g = Google::new(who.account.clone(), env.google.clone());
+        let mut g = Google::new(who.account.clone(), env.google.clone());
+        let pace = Pace::new(s);
+        g.limits = pace.limits.clone();
         let (halt, moved, traffic) =
             (g.stop.clone(), g.moved.clone(), g.traffic.clone());
         let view = View {
@@ -335,6 +367,7 @@ impl Worker {
             folder: s.folder.clone(),
             notify: s.notify,
             every_min: s.every_min,
+            pace,
             picks: Picks {
                 off: s.excluded.clone(),
                 on: s.included.clone(),
@@ -491,7 +524,7 @@ impl Loop {
             },
             picks: v.picks.clone(),
             rules: v.rules,
-            lanes: LANES,
+            lanes: v.pace.lanes.clone(),
             calm: CALM,
             ..Default::default()
         };

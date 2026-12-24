@@ -40,6 +40,17 @@ paste the address of that page into the terminal. The exit code of `gosync statu
 is 0 if all is well, 1 if GoSync needs you and 3 if it is not running. It also
 works while the window is open. `gosync --help` lists the other commands.
 
+## Not taking up the whole connection
+
+Under Settings you choose how many files are downloaded at the same time (1 to
+10), and a limit for all downloads and for all uploads together. Changes count at
+once, also for files that are on their way. In a terminal:
+
+    gosync limit                 # shows the limits
+    gosync limit down 2M         # 2 MB/s; also 500K, or off
+    gosync limit up 300K
+    gosync limit files 6         # downloads at the same time
+
 ## The Google key
 
 Every app needs a key from Google. To build GoSync with one, so that users only

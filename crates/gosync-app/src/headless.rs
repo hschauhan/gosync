@@ -148,8 +148,8 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
                 _ => std::thread::sleep(Duration::from_secs(1)),
             }
         },
-        ["pause" | "resume" | "sync" | "stop" | "log" | "deletions"
-        | "folders", ..] => ask(env, io, words),
+        ["pause" | "resume" | "sync" | "stop" | "log" | "limit"
+        | "deletions" | "folders", ..] => ask(env, io, words),
         _ => {
             eprintln!(
                 "gosync: unknown command {}\n{}",
@@ -891,6 +891,23 @@ mod tests {
             assert_eq!(go(e, &["folders", "add", "Skip"], &[]).0, 0);
             until("the added folder", || there("Skip/no.txt"));
             until("the saved choice", || e.load_settings().included.len() == 2);
+
+            // limits, from the terminal
+            let (_, text) = go(e, &["limit"], &[]);
+            assert!(text.contains("Download limit: No limit"), "{text}");
+            assert!(text.contains("same time: 4"), "{text}");
+            assert_eq!(go(e, &["limit", "down", "2.5M"], &[]).0, 0);
+            assert_eq!(go(e, &["limit", "up", "300K"], &[]).0, 0);
+            assert_eq!(go(e, &["limit", "files", "10"], &[]).0, 0);
+            for bad in [["up", "5"], ["files", "0"], ["files", "11"]] {
+                assert_eq!(go(e, &["limit", bad[0], bad[1]], &[]).0, 1);
+            }
+            let (_, text) = go(e, &["limit"], &[]);
+            assert!(text.contains("Download limit: 2.5 MB/s"), "{text}");
+            until("the saved limits", || {
+                let s = e.load_settings();
+                (s.lanes, s.limit_down, s.limit_up) == (10, 2_500_000, 300_000)
+            });
 
             // a new file goes up by itself
             std::fs::write(e.folder.join("Keep/typed.txt"), "typed").unwrap();

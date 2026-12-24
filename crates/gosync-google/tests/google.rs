@@ -375,6 +375,90 @@ fn counts_what_it_moves() {
     );
 }
 
+/// Two transfers share one limit, in both directions.
+#[test]
+fn speed_limits() {
+    let s = Server::start();
+    let text = "x".repeat(150_000);
+    let ids = ["a", "b"].map(|n| s.drive.d().add("root", n, &text));
+    let g = drive(&s);
+    let time = |work: &(dyn Fn(usize) + Sync)| {
+        let t = Instant::now();
+        std::thread::scope(|scope| {
+            for i in 0..2 {
+                scope.spawn(move || work(i));
+            }
+        });
+        t.elapsed().as_secs_f64()
+    };
+    let helper = || {
+        let t = gosync_core::remote::Transfer::default();
+        (g.helper(&t), t)
+    };
+    let helpers = [helper(), helper()].map(std::sync::Mutex::new);
+    let down = |i: usize| {
+        let mut to = tempfile::tempfile().unwrap();
+        helpers[i]
+            .lock()
+            .unwrap()
+            .0
+            .download(&ids[i], &mut to)
+            .unwrap();
+        assert_eq!(to.metadata().unwrap().len(), 150_000);
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("up.bin");
+    std::fs::write(&from, &text).unwrap();
+    let up = |i: usize| {
+        let mut h = helpers[i].lock().unwrap();
+        let f = h.0.update_file(&ids[i], &from).unwrap();
+        assert_eq!((f.size, h.1.moved.load(Relaxed)), (150_000, 150_000));
+    };
+
+    assert!(time(&down) < 0.5 && time(&up) < 0.5, "no limit");
+    g.limits.down.set(300_000);
+    let secs = time(&down);
+    assert!((0.8..1.6).contains(&secs), "down: {secs}");
+    assert!(time(&up) < 0.5, "the other direction is free");
+    g.limits.up.set(300_000);
+    let secs = time(&up);
+    assert!((0.8..1.6).contains(&secs), "up: {secs}");
+}
+
+/// Neither a new limit nor a stop has to wait for the old limit.
+#[test]
+fn a_speed_limit_can_be_changed_on_the_way() {
+    let s = Server::start();
+    let id = s.drive.d().add("root", "a", &"x".repeat(300_000));
+    let mut g = drive(&s);
+    let dir = tempfile::tempdir().unwrap();
+    let from = dir.path().join("up.bin");
+    std::fs::write(&from, "x".repeat(300_000)).unwrap();
+    let limits = g.limits.clone();
+    let later = |f: Box<dyn FnOnce() + Send>| {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            f()
+        })
+    };
+    // at this speed it would take half a minute
+    limits.down.set(10_000);
+    let l = limits.clone();
+    let t = Instant::now();
+    let help = later(Box::new(move || l.down.set(0)));
+    g.download(&id, &mut tempfile::tempfile().unwrap()).unwrap();
+    assert!((0.3..1.5).contains(&t.elapsed().as_secs_f64()));
+    help.join().unwrap();
+
+    limits.up.set(10_000);
+    let stop = g.stop.clone();
+    let t = Instant::now();
+    let help = later(Box::new(move || stop.store(true, Relaxed)));
+    assert_eq!(g.update_file(&id, &from), Err(RemoteError::Stopped));
+    assert!((0.3..1.5).contains(&t.elapsed().as_secs_f64()));
+    help.join().unwrap();
+}
+
 #[test]
 fn request_limits() {
     let s = Server::start();

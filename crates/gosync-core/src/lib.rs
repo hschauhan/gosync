@@ -12,8 +12,8 @@ pub mod remote;
 pub mod store;
 
 pub use engine::{
-    Active, Deletes, Engine, FolderInfo, Mode, Options, Progress, Report,
-    SyncError, Whole,
+    Active, Deletes, Engine, FolderInfo, Lanes, Mode, Options, Progress,
+    Report, SyncError, Whole,
 };
 pub use local::{Look, Looking};
 pub use plan::{Action, BothChanged, NameRules, OneSide, Picks, Rules};

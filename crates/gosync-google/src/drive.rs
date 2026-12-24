@@ -1,6 +1,7 @@
 //! `Remote` for Google Drive.
 
 use crate::auth::{ask_token, Account, TokenError};
+use crate::brake::{Limits, PIECE};
 use crate::text::{encode, format_time, parse_time, query};
 use crate::Endpoints;
 use gosync_core::remote::{
@@ -15,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use ureq::http::{self, Method};
+use ureq::{AsSendBody, SendBody};
 
 /// Drive's type for folders.
 const FOLDER: &str = "application/vnd.google-apps.folder";
@@ -101,6 +103,8 @@ pub struct Google {
     pub moved: Arc<AtomicU64>,
     /// Bytes of all files that went through since the start. Shows the speed.
     pub traffic: Arc<AtomicU64>,
+    /// How fast all transfers together may be.
+    pub limits: Arc<Limits>,
     /// First wait after a refusal; it doubles each time.
     pub patience: Duration,
     /// The last answer was "too many requests", and how long Google wants us to
@@ -114,6 +118,35 @@ pub struct Google {
     picture: (String, Arc<Vec<u8>>),
     /// How long Google wants us to wait.
     hint: Option<Duration>,
+}
+
+/// A piece of an upload, on its way no faster than the limit allows. Counts what
+/// is sent, so that the window can show it.
+struct Piece<'a> {
+    left: &'a [u8],
+    limits: Arc<Limits>,
+    moved: Arc<AtomicU64>,
+    traffic: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Read for Piece<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.left.len().min(buf.len()).min(self.limits.up.piece());
+        if n == 0 {
+            return Ok(0);
+        }
+        let stopped = || self.stop.load(Relaxed) || self.cancel.load(Relaxed);
+        if !self.limits.up.hold(n, stopped) {
+            return Err(std::io::Error::other("stopped"));
+        }
+        buf[..n].copy_from_slice(&self.left[..n]);
+        self.left = &self.left[n..];
+        self.moved.fetch_add(n as u64, Relaxed);
+        self.traffic.fetch_add(n as u64, Relaxed);
+        Ok(n)
+    }
 }
 
 /// The error text when the key may not use Drive yet.
@@ -200,6 +233,7 @@ impl Google {
             stop: Default::default(),
             moved: Default::default(),
             traffic: Default::default(),
+            limits: Default::default(),
             patience: Duration::from_secs(1),
             limited: false,
             ids: vec![],
@@ -270,7 +304,7 @@ impl Google {
         method: &Method,
         url: &str,
         headers: &[(&str, String)],
-        body: &[u8],
+        body: impl AsSendBody,
     ) -> Result<http::Response<ureq::Body>> {
         let token = self.token()?;
         let mut r = http::Request::builder()
@@ -538,15 +572,21 @@ impl Google {
                 } else {
                     format!("bytes {at}-{}/{size}", at + len - 1)
                 };
+                let length = piece.len().to_string();
+                let mut piece = Piece {
+                    left: &piece,
+                    limits: self.limits.clone(),
+                    moved: self.moved.clone(),
+                    traffic: self.traffic.clone(),
+                    stop: self.stop.clone(),
+                    cancel: self.cancel.clone(),
+                };
                 let got = self
                     .once(
                         &Method::PUT,
                         &session,
-                        &[
-                            ("Content-Range", range),
-                            ("Content-Length", piece.len().to_string()),
-                        ],
-                        &piece,
+                        &[("Content-Range", range), ("Content-Length", length)],
+                        SendBody::from_reader(&mut piece),
                     )
                     .and_then(|mut r| {
                         let range = r
@@ -577,8 +617,6 @@ impl Google {
                         if have > size {
                             return Err(odd(have));
                         }
-                        self.traffic
-                            .fetch_add(have.saturating_sub(at), Relaxed);
                         if have > at {
                             failed = 0
                         } else {
@@ -604,6 +642,7 @@ impl Google {
                     }
                     Err(e) if e != RemoteError::Offline => return Err(e),
                     _ => {
+                        self.check_stop()?;
                         failed += 1;
                         if failed >= TRIES {
                             return Err(self.give_up());
@@ -627,6 +666,7 @@ impl Remote for Google {
             stop: self.stop.clone(),
             moved: t.moved.clone(),
             traffic: self.traffic.clone(),
+            limits: self.limits.clone(),
             patience: self.patience,
             limited: false,
             ids: vec![],
@@ -744,7 +784,7 @@ impl Remote for Google {
         let url = format!("{}/files/{}?alt=media", self.ep.api, encode(id));
         let (mut at, mut failed, mut renewed) =
             (to.metadata().map_err(local)?.len(), 0, false);
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = vec![0u8; PIECE];
         self.moved.store(at, Relaxed);
         loop {
             self.check_stop()?;
@@ -754,7 +794,7 @@ impl Remote for Google {
                 vec![]
             };
             let before = at;
-            match self.once(&Method::GET, &url, &headers, b"") {
+            match self.once(&Method::GET, &url, &headers, ()) {
                 Err(RemoteError::Offline) => {}
                 Err(e) => return Err(e),
                 Ok(mut r) => match r.status().as_u16() {
@@ -776,13 +816,19 @@ impl Remote for Google {
                         // in.
                         let whole = loop {
                             self.check_stop()?;
-                            match body.read(&mut buf) {
+                            let part = self.limits.down.piece();
+                            match body.read(&mut buf[..part]) {
                                 Ok(0) => break want.is_none_or(|w| w == at),
                                 Ok(n) => {
                                     to.write_all(&buf[..n]).map_err(local)?;
                                     at += n as u64;
                                     self.moved.store(at, Relaxed);
                                     self.traffic.fetch_add(n as u64, Relaxed);
+                                    // What we do not read, Google cannot send:
+                                    // this slows down the connection itself.
+                                    self.limits
+                                        .down
+                                        .hold(n, || self.check_stop().is_err());
                                 }
                                 Err(_) => break false,
                             }

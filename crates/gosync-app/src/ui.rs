@@ -3,10 +3,11 @@
 use crate::art::Cloud;
 use crate::demo::{DemoOp, OPS};
 use crate::icons::{self, Icon};
-use crate::settings::{Env, Settings, SignedIn, THEMES};
+use crate::settings::{Env, Settings, SignedIn, MOST_LANES, THEMES};
 use crate::theme::*;
 use crate::transfer::{
-    self, activity_row, current_row, overall, sign_colour, summary, Speed,
+    self, activity_row, current_row, limit_words, overall, sign_colour,
+    summary, Speed,
 };
 use crate::tray::{Look, Tray, TrayEvent};
 use crate::tree::folder_tree;
@@ -1138,6 +1139,57 @@ impl Gui {
             });
         });
         card(ui, |ui| {
+            /// The limits to choose from, in thousands of bytes a second.
+            const LIMITS: [u64; 12] = [
+                0, 100, 250, 500, 1_000, 2_000, 3_000, 5_000, 10_000, 20_000,
+                50_000, 100_000,
+            ];
+
+            // The worker reads these all the time, so a change counts at once.
+            let pace = self.w().view().pace.clone();
+            let mut lanes = pace.lanes.get();
+            row(
+                ui,
+                "Downloads at the same time",
+                "Uploads get up to half as many beside them.",
+                |ui| {
+                    let slider = Slider::new(&mut lanes, 1..=MOST_LANES);
+                    let r = ui.add(slider);
+                    r.widget_info(|| {
+                        WidgetInfo::slider(true, lanes as f64, "Downloads")
+                    });
+                },
+            );
+            pace.lanes.set(lanes);
+            for (name, about, brake) in [
+                (
+                    "Download limit",
+                    "For all downloads together.",
+                    &pace.limits.down,
+                ),
+                ("Upload limit", "For all uploads together.", &pace.limits.up),
+            ] {
+                line(ui);
+                let mut rate = brake.get();
+                row(ui, name, about, |ui| {
+                    let list = ComboBox::from_id_salt(name)
+                        .width(160.0)
+                        .height(600.0) // all of them without scrolling
+                        .selected_text(limit_words(rate))
+                        .show_ui(ui, |ui| {
+                            for r in LIMITS.map(|r| r * 1000) {
+                                let words = limit_words(r);
+                                ui.selectable_value(&mut rate, r, words);
+                            }
+                        });
+                    list.response.widget_info(|| {
+                        WidgetInfo::labeled(Role::ComboBox, true, name)
+                    });
+                });
+                brake.set(rate);
+            }
+        });
+        card(ui, |ui| {
             use crate::welcome::{
                 DELETED_HERE, DELETED_ON_DRIVE, EDITED_ON_BOTH,
             };
@@ -1549,6 +1601,33 @@ mod tests {
         a.click("Resume");
         a.wait("resumed", |v| v.files > 30);
         assert_eq!(a.files(), before + 12);
+    }
+
+    #[test]
+    fn limits_can_be_set_in_the_settings() {
+        let mut a = app();
+        a.click("Settings");
+        assert!(a.sees("Downloads at the same time"));
+        for name in ["Download limit", "Upload limit"] {
+            a.h.get_by_role_and_label(Role::ComboBox, name).click();
+            a.h.run_steps(3);
+            a.click("2 MB/s");
+        }
+        let v = a.h.state().w().view();
+        let limits = &v.pace.limits;
+        assert_eq!(
+            (limits.down.get(), limits.up.get()),
+            (2_000_000, 2_000_000)
+        );
+
+        // what is chosen is what will be saved, and comes back after a start
+        let mut s = Settings::default();
+        v.pace.lanes.set(7);
+        v.keep(&mut s);
+        assert_eq!(
+            (s.lanes, s.limit_down, s.limit_up),
+            (7, 2_000_000, 2_000_000)
+        );
     }
 
     #[test]

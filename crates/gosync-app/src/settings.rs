@@ -89,6 +89,11 @@ pub struct Settings {
     /// Minutes between two passes.
     pub every_min: u64,
     pub notify: bool,
+    /// Downloads at the same time, from 1 to 10.
+    pub lanes: usize,
+    /// Limits for all transfers together, in bytes a second; 0 is no limit.
+    pub limit_down: u64,
+    pub limit_up: u64,
     /// Folders that are unticked, and ticked ones inside those.
     pub excluded: HashSet<String>,
     pub included: HashSet<String>,
@@ -106,6 +111,9 @@ impl Default for Settings {
             two_way: false,
             every_min: 5,
             notify: true,
+            lanes: 4,
+            limit_down: 0,
+            limit_up: 0,
             excluded: HashSet::new(),
             included: HashSet::new(),
             rules: Default::default(),
@@ -114,6 +122,9 @@ impl Default for Settings {
         }
     }
 }
+
+/// More downloads than this at the same time only annoy Google.
+pub const MOST_LANES: usize = 10;
 
 /// The themes and their names in the settings file.
 pub const THEMES: &[(ThemePreference, &str)] = &[
@@ -182,6 +193,7 @@ impl Env {
             s.folder = self.folder.clone()
         }
         s.every_min = s.every_min.clamp(1, 60);
+        s.lanes = s.lanes.clamp(1, MOST_LANES);
         s
     }
 

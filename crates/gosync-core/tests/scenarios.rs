@@ -758,7 +758,7 @@ fn three_downloads_at_a_time() {
         let seen = Arc::new(Mutex::new(vec![]));
         let s = seen.clone();
         let mut e = w.engine();
-        e.options.lanes = 3;
+        e.options.lanes = 3.into();
         e.progress = Some(Box::new(move |p| {
             assert!(
                 p.active.iter().any(|a| a.action == p.next)
@@ -825,7 +825,7 @@ fn downloads_really_overlap() {
         }
         w.drive.d().delay = std::time::Duration::from_millis(60);
         let mut e = w.engine();
-        e.options.lanes = lanes;
+        e.options.lanes = lanes.into();
         let t = std::time::Instant::now();
         e.sync().unwrap();
         w.drive.d().delay = Default::default();
@@ -834,6 +834,41 @@ fn downloads_really_overlap() {
     };
     let (one, three) = (time(1), time(3));
     assert!(three < one * 7 / 10, "{one:?} {three:?}");
+}
+
+/// The user moves the slider while files are on their way.
+#[test]
+fn lanes_can_be_changed_during_a_pass() {
+    use std::sync::{Arc, Mutex};
+    let w = World::new();
+    for i in 0..30 {
+        w.drive.d().add("root", &format!("f{i}.txt"), "x");
+    }
+    w.drive.d().delay = std::time::Duration::from_millis(15);
+    let mut e = w.engine();
+    e.options.lanes = 1.into();
+    let (lanes, seen) = (e.options.lanes.clone(), Arc::new(Mutex::new(vec![])));
+    let log = seen.clone();
+    e.progress = Some(Box::new(move |p| {
+        log.lock().unwrap().push((p.done, p.active.len()));
+        match p.done {
+            5 => lanes.set(6),
+            20 => lanes.set(2),
+            _ => {}
+        }
+        true
+    }));
+    assert_eq!(e.sync().unwrap().done.len(), 30);
+    w.drive.d().delay = Default::default();
+    let seen = seen.lock().unwrap();
+    let most = |from: usize, to: usize| {
+        let part = seen.iter().filter(|s| (from..to).contains(&s.0));
+        part.map(|s| s.1).max().unwrap()
+    };
+    assert_eq!((most(0, 5), most(6, 20)), (1, 6), "{seen:?}");
+    // the ones on their way were finished, then only two at a time
+    assert!(most(26, 30) <= 2, "{seen:?}");
+    same(&w);
 }
 
 #[test]
@@ -882,7 +917,7 @@ fn meddle(
     }
     w.drive.d().delay = std::time::Duration::from_millis(25);
     let mut e = w.engine();
-    e.options.lanes = 4;
+    e.options.lanes = 4.into();
     e.options.look_every = look;
     let mut once = false;
     e.progress = Some(Box::new(move |p| {

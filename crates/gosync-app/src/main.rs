@@ -43,6 +43,8 @@ without a window:
   gosync status [--watch | --json]      what is going on
   gosync pause | resume | sync | stop
   gosync folders [add | remove PATH]    show or change what is synced
+  gosync limit [down | up SPEED]        slow it down: 500K, 2M or off
+  gosync limit files NUMBER             downloads at the same time, 1 to 10
   gosync deletions [allow | restore]    a large deletion that waits for you
   gosync log                            the latest changes
   gosync logout                         sign out; synced files stay";

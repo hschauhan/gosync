@@ -46,6 +46,33 @@ impl Speed {
     }
 }
 
+/// A limit in words.
+pub fn limit_words(rate: u64) -> String {
+    match rate {
+        0 => "No limit".into(),
+        r if r < 1_000_000 => format!("{} KB/s", r as f64 / 1e3),
+        r => format!("{} MB/s", r as f64 / 1e6),
+    }
+}
+
+/// Reads a limit such as "500K", "2.5M" or "off", in bytes a second. A bare
+/// number is not accepted: nobody could know what was meant.
+#[cfg(unix)]
+pub fn parse_limit(text: &str) -> Option<u64> {
+    let t = text.trim().to_lowercase();
+    if ["off", "none", "0"].contains(&t.as_str()) {
+        return Some(0);
+    }
+    let t = t.trim_end_matches("/s").trim_end_matches('b');
+    let (number, unit) = match t.strip_suffix('k') {
+        Some(n) => (n, 1e3),
+        None => (t.strip_suffix('m')?, 1e6),
+    };
+    let rate = number.trim().parse::<f64>().ok()? * unit;
+    // Below this, nothing would ever arrive.
+    (10_000.0..=1e10).contains(&rate).then_some(rate as u64)
+}
+
 /// In words. None if hardly anything moves.
 pub fn time_left(bytes: u64, speed: f64) -> Option<String> {
     if speed < 1000.0 {
@@ -232,6 +259,23 @@ pub fn summary(s: &Step, speed: &Speed) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn limits_in_words_and_back() {
+        for (text, rate, words) in [
+            ("500K", 500_000, "500 KB/s"),
+            ("2.5 MB/s", 2_500_000, "2.5 MB/s"),
+            ("10m", 10_000_000, "10 MB/s"),
+            ("off", 0, "No limit"),
+        ] {
+            assert_eq!(parse_limit(text), Some(rate), "{text}");
+            assert_eq!(limit_words(rate), words);
+        }
+        for bad in ["", "5", "K", "-1M", "1K", "fast", "nanM", "infM"] {
+            assert_eq!(parse_limit(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn percentages() {

@@ -10,7 +10,7 @@ use crate::store::{Base, BaseEntry, Store};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -34,7 +34,7 @@ pub struct Options {
     pub rules: Rules,
     /// How many files may be downloaded at the same time. With more than one,
     /// half as many again may be uploaded beside them.
-    pub lanes: usize,
+    pub lanes: Lanes,
     /// How often to look for changes in the folder, and on Drive, while files
     /// are on their way.
     pub look_every: Duration,
@@ -47,6 +47,29 @@ pub struct Options {
     pub picks: Picks,
     /// Downloads stop when the disk would have less than this many bytes left.
     pub keep_free: u64,
+}
+
+/// The number of transfers at the same time. All copies share it, so it can be
+/// changed while a pass runs: files that are on their way are finished first.
+#[derive(Clone, Debug)]
+pub struct Lanes(Arc<AtomicUsize>);
+
+impl Lanes {
+    /// At least one.
+    pub fn get(&self) -> usize {
+        self.0.load(Relaxed).max(1)
+    }
+
+    /// Changes it everywhere.
+    pub fn set(&self, n: usize) {
+        self.0.store(n, Relaxed)
+    }
+}
+
+impl From<usize> for Lanes {
+    fn from(n: usize) -> Lanes {
+        Lanes(Arc::new(AtomicUsize::new(n)))
+    }
 }
 
 /// What to do with deletions.
@@ -115,7 +138,7 @@ impl Default for Options {
             delete_limit: 10,
             deletes: Deletes::Ask,
             rules: Rules::default(),
-            lanes: 1,
+            lanes: 1.into(),
             look_every: Duration::from_secs(3),
             ask_every: Duration::from_secs(60),
             calm: Duration::ZERO,
@@ -708,7 +731,7 @@ impl<R: Remote> Engine<R> {
                 look_at = Instant::now()
                     + self.options.look_every.max(begin.elapsed() * 20);
             }
-            let lanes = self.options.lanes;
+            let lanes = self.options.lanes.get();
             // Folders first, but only those whose parent is there. When nothing
             // else runs, the check in `prepare` finds out what is wrong with
             // the parent.

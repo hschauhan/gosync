@@ -3,8 +3,11 @@
 //! the command goes in, and one JSON value comes back.
 
 use crate::settings::Env;
+use crate::settings::MOST_LANES;
 use crate::theme::Mark;
-use crate::transfer::{overall, percent, summary, Speed};
+use crate::transfer::{
+    limit_words, overall, parse_limit, percent, summary, Speed,
+};
 use crate::tree::{pick, Chosen};
 use crate::ui::{ago, headline};
 use crate::worker::{describe, Cmd, Handle, Phase};
@@ -250,6 +253,41 @@ impl Control {
                 } else {
                     format!("{n} items are brought back.")
                 })
+            }
+            ["limit"] => {
+                let pace = w.view().pace.clone();
+                json!([
+                    format!(
+                        "Download limit: {}",
+                        limit_words(pace.limits.down.get())
+                    ),
+                    format!(
+                        "Upload limit: {}",
+                        limit_words(pace.limits.up.get())
+                    ),
+                    format!("Downloads at the same time: {}", pace.lanes.get()),
+                ])
+            }
+            ["limit", "files", n] => {
+                let n = n
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=MOST_LANES).contains(n))
+                    .ok_or("Please give a number from 1 to 10.")?;
+                w.view().pace.lanes.set(n);
+                json!(format!("Downloads at the same time: {n}"))
+            }
+            ["limit", way @ ("down" | "up"), speed] => {
+                let rate = parse_limit(speed)
+                    .ok_or("Please give a speed such as 500K or 2M, or off.")?;
+                let limits = w.view().pace.limits.clone();
+                let (name, brake) = if *way == "down" {
+                    ("Download", &limits.down)
+                } else {
+                    ("Upload", &limits.up)
+                };
+                brake.set(rate);
+                json!(format!("{name} limit: {}", limit_words(rate)))
             }
             ["folders"] => {
                 let v = w.view();
