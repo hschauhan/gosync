@@ -16,8 +16,8 @@ window, a tray icon, and a mode for servers without a screen.
   deleted files go to the trash.
 - **Works without a window,** for example over ssh on a server.
 
-GoSync used to be a Python program. This is a complete rewrite in Rust. The old
-version (0.53) is in the branch `python-0.x`.
+This is a complete rewrite in Rust. The Python version (2015-2022) is deprecated
+and no longer here; [this is where to find it](#the-old-python-version).
 
 > [!WARNING]
 > ## No warranty. Use at your own risk.
@@ -192,6 +192,26 @@ above.
 To build GoSync with a key inside, so that users only have to sign in:
 
     GOSYNC_CLIENT_ID=... GOSYNC_CLIENT_SECRET=... cargo build --release
+
+## The old Python version
+
+GoSync was a Python program from 2015 to 2022. That version is **deprecated**: it
+is no longer developed, and it has been removed from the main branch. This one is
+a new program, written from scratch in Rust.
+
+The old code is still in the branch
+[`python-0.x`](https://github.com/hschauhan/gosync/tree/python-0.x):
+
+    git clone -b python-0.x https://github.com/hschauhan/gosync.git gosync-python
+
+or, if you have cloned GoSync already:
+
+    git switch python-0.x      # and back: git switch master
+
+Many thanks to the two developers who helped with the Python version:
+
+- [Alain Robillard](https://github.com/arentoine), who wrote a large part of it
+- [Elichai Turkel](https://github.com/elichai), who corrected the instructions
 
 ## License
 
