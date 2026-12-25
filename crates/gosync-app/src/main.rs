@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod art;
+mod browser;
 mod chooser;
 #[cfg(unix)]
 mod control;
@@ -187,6 +188,7 @@ fn main() -> eframe::Result {
                     "settings" => gui.page = ui::Page::Settings,
                     "key" => gui.own_key = true,
                     "choose" => gui.choose_file(),
+                    "signin" => gui.sign_in_button(),
                     "setup" => gui.w().view().ready = false, // with --demo
                     // with --demo: looks like the real thing
                     "real" => gui.demo_home = None,

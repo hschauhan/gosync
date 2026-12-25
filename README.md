@@ -80,11 +80,13 @@ make your own. It is free, and you do it once.
 2. Press **Open Google's page**, and sign in there with the account whose Drive
    you want to sync. Create a key; if Google asks for a type, choose **Desktop
    app**. Download the key file (`client_secret_….json`).
-3. Load that file in GoSync. Your browser opens for the sign-in. Google warns
+3. Load that file in GoSync. Your browser opens for the sign-in. If it is not the
+   browser you use for Google, click the right one in GoSync. Google warns
    that it has not verified the app: that is your own key. Continue, and tick the
    box for Google Drive.
 4. If the Drive API is not switched on for your key, GoSync says so and opens the
    page where you press **Enable**.
+   Wrong key? **Use another key** is on every page of the sign-in.
 5. Answer the questions about what to sync, and press **Start**.
 
 If Google signs you out after seven days, your key is still in testing. Open

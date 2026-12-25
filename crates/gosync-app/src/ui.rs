@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The pages in the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +62,8 @@ pub struct Gui {
     pub own_key: bool,
     /// What has been typed there.
     pub key_text: String,
+    /// The key files in the downloads, and when they were last looked for.
+    pub key_files: Option<(Instant, Vec<crate::welcome::KeyFile>)>,
     /// The folder typed in before the first sync.
     pub where_to: String,
     /// Folders opened (or closed) in the tree.
@@ -74,7 +76,7 @@ pub struct Gui {
     /// Asking whether the user really wants to sign out.
     confirm_out: bool,
     /// The settings as they are on disk.
-    saved: Option<Settings>,
+    pub saved: Option<Settings>,
     pub page: Page,
     events: Receiver<TrayEvent>,
     tray: Option<Tray>,
@@ -109,7 +111,8 @@ pub fn ago(secs: u64) -> String {
         s @ 60..=119 => format!("{} minute ago", s / 60),
         s @ 120..=3599 => format!("{} minutes ago", s / 60),
         s @ 3600..=7199 => format!("{} hour ago", s / 3600),
-        s => format!("{} hours ago", s / 3600),
+        s @ 7200..=172_799 => format!("{} hours ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
     }
 }
 
@@ -238,6 +241,7 @@ impl Gui {
             problem: String::new(),
             own_key: false,
             key_text: String::new(),
+            key_files: None,
             where_to: String::new(),
             open: HashSet::new(),
             big_logo: None,
@@ -302,10 +306,7 @@ impl Gui {
             return;
         };
         let env = self.env.clone();
-        let _ = env.save_settings(&Settings {
-            theme: env.load_settings().theme,
-            ..Default::default()
-        });
+        let _ = env.save_settings(&env.load_settings().without_account());
         self.saved = None;
         self.draft = None;
         self.answers = Default::default();
@@ -377,7 +378,7 @@ impl Gui {
         self.poll_sign_in(ui.ctx());
         let p = pal(ui);
         let ready = self.worker.as_ref().map(|w| w.view().ready);
-        if ready != Some(true) {
+        if ready != Some(true) || self.own_key {
             CentralPanel::default()
                 .frame(Frame::new().fill(p.back))
                 .show(ui, |ui| {
@@ -391,7 +392,9 @@ impl Gui {
                                 .inner_margin(Margin::symmetric(side as i8, 28))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    if ready.is_none() {
+                                    if self.own_key {
+                                        self.own_key_page(ui)
+                                    } else if ready.is_none() {
                                         self.welcome(ui)
                                     } else {
                                         self.setup(ui)
@@ -655,6 +658,9 @@ impl Gui {
                     if on_colour(ui, "Sign in", true).clicked() {
                         self.sign_in_button()
                     }
+                    if on_colour(ui, "Use another key", false).clicked() {
+                        self.own_key = true
+                    }
                 } else if self.w().paused() {
                     if on_colour(ui, "Resume", true).clicked() {
                         self.w().pause(false)
@@ -685,7 +691,7 @@ impl Gui {
             (v.progress.clone(), v.traffic.load(Relaxed))
         };
         if let Some(s) = &step {
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             self.speed.add(now, traffic);
             self.speeds
                 .retain(|path, _| s.rows.iter().any(|r| r.path == *path));
@@ -1397,7 +1403,6 @@ mod tests {
     use crate::theme;
     use egui_kittest::{kittest::Queryable, Harness};
     use std::sync::Arc;
-    use std::time::Instant;
 
     struct App {
         h: Harness<'static, Gui>,
@@ -1428,6 +1433,8 @@ mod tests {
         Env {
             google,
             open: Arc::new(|_| {}),
+            open_in: Arc::new(|_, _| true),
+            browsers: vec![],
             config: dir.join("config"),
             data: dir.join("data"),
             folder: dir.join("Google Drive"),
@@ -1856,6 +1863,111 @@ mod tests {
         );
         assert_eq!(names(&e.folder).len(), 5, "the files stay");
         assert!(!e.load_settings().ready && !e.load_settings().two_way);
+    }
+
+    /// Two keys, and a browser that is signed in to Google as somebody else:
+    /// everything can be put right by clicking.
+    #[test]
+    fn a_wrong_key_and_a_wrong_browser() {
+        use std::sync::Mutex;
+        let (s, good) = google();
+        s.drive.d().add("root", "c.txt", "ccc");
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = env(dir.path(), s.endpoints());
+        let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+        // the default browser never gets anywhere
+        let log = opened.clone();
+        e.open = Arc::new(move |url| {
+            log.lock().unwrap().push(format!("default {url}"))
+        });
+        let log = opened.clone();
+        e.open_in = Arc::new(move |b, url| {
+            log.lock().unwrap().push(format!("{} {url}", b.name));
+            if url.contains("client_id=right") {
+                good(url)
+            }
+            true
+        });
+        e.browsers = ["Chrome", "Firefox"]
+            .map(crate::browser::Browser::named)
+            .to_vec();
+        let last = |what: &str| {
+            let all = opened.lock().unwrap();
+            let last = all.last().unwrap();
+            assert!(last.starts_with(what), "{last} is not {what}");
+            assert!(last.contains("select_account"), "{last}");
+        };
+        let downloads = dir.path().join("Downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        for (n, name) in ["right", "wrong"].iter().enumerate() {
+            let f = downloads.join(format!("client_secret_{name}.json"));
+            std::fs::write(
+                &f,
+                format!(
+                    r#"{{"installed": {{
+                        "client_id": "{name}.apps.googleusercontent.com",
+                        "project_id": "{name}-project",
+                        "client_secret": "y"
+                    }}}}"#
+                ),
+            )
+            .unwrap();
+            let at = std::time::SystemTime::now()
+                - Duration::from_secs(1000 - 500 * n as u64);
+            let f = std::fs::File::options().write(true).open(&f).unwrap();
+            f.set_modified(at).unwrap();
+        }
+        let mut a = show(
+            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1),
+            dir,
+        );
+        a.click("Sign in with Google");
+        assert!(a.sees("Which one?"));
+        a.click("Use wrong-project");
+        a.until("the browser", |_| !opened.lock().unwrap().is_empty());
+        last("default ");
+        assert!(a.sees("Continue in your browser"));
+
+        // out of the sign-in and to the other key
+        a.click("Use another key");
+        assert!(a.h.state().signing.is_none());
+        assert!(a.sees("used last time"));
+        let before = opened.lock().unwrap().len();
+        a.click("Use right-project");
+        a.until("the browser again", |_| {
+            opened.lock().unwrap().len() > before
+        });
+        last("default ");
+        a.h.run_steps(3);
+        a.click("Firefox");
+        last("Firefox ");
+        a.until("folders", |g| {
+            g.worker.is_some() && !g.w().view().folders.is_empty()
+        });
+        assert_eq!(e.load_key().unwrap().id.split('.').next(), Some("right"));
+
+        // the wrong account: out again, and the browser is still known
+        a.click("Sign out");
+        a.until("signed out", |g| g.closing.is_none());
+        assert!(a.sees("With the key right"));
+        s.state.lock().unwrap().revoked = false;
+        assert_eq!(e.load_settings().browser, "Firefox");
+        a.click("Sign in with Google");
+        a.until("in again", |g| {
+            g.worker.is_some() && !g.w().view().folders.is_empty()
+        });
+        last("Firefox ");
+        a.answer("Download only");
+        a.click("Start");
+        a.wait("sync", |v| v.synced_at.is_some());
+
+        // Google ends the sign-in later: another key is one click away
+        a.h.state().w().view().phase = Phase::SignedOut;
+        a.h.run_steps(3);
+        a.click("Use another key");
+        assert!(a.sees("Your own Google key"));
+        a.click("Back");
+        assert!(a.sees("Account"));
     }
 
     #[test]

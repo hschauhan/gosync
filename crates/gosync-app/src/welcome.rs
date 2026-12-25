@@ -6,7 +6,7 @@ use crate::icons::Icon;
 use crate::settings::SignedIn;
 use crate::theme::*;
 use crate::tree::{folder_tree, Chosen};
-use crate::ui::{size, Gui};
+use crate::ui::{ago, size, Gui};
 use crate::worker::{Cmd, Phase, Worker};
 use eframe::egui::*;
 use gosync_core::remote::RemoteError;
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Where Google lets people make a key of their own.
 const PERSONAL: &str =
@@ -128,17 +128,55 @@ pub fn read_key(text: &str) -> Result<ClientKey, String> {
     ClientKey::parse(t)
 }
 
-/// The key file that was downloaded last. Google names them all alike.
-fn newest_key_file(dir: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
+/// A key file from Google. They all have similar names, so the user must see
+/// what is inside.
+#[derive(Clone)]
+pub struct KeyFile {
+    path: PathBuf,
+    id: String,
+    project: String,
+    changed: Option<SystemTime>,
+}
+
+/// The key files in a folder, the newest first and each key only once.
+fn key_files(dir: &Path) -> Vec<KeyFile> {
+    let mut all: Vec<KeyFile> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
         .flatten()
         .filter(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
             n.starts_with("client_secret") && n.ends_with(".json")
         })
-        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
-        .map(|e| e.path())
+        .filter_map(|e| {
+            let path = e.path();
+            let key = read_key(&path.display().to_string()).ok()?;
+            let text = std::fs::read_to_string(&path).ok()?;
+            let inside: serde_json::Value = serde_json::from_str(&text).ok()?;
+            Some(KeyFile {
+                id: key.id,
+                project: inside["installed"]["project_id"]
+                    .as_str()
+                    .unwrap_or("without a name")
+                    .into(),
+                changed: e.metadata().and_then(|m| m.modified()).ok(),
+                path,
+            })
+        })
+        .collect();
+    all.sort_by_key(|k| std::cmp::Reverse(k.changed));
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|k| seen.insert(k.id.clone()));
+    all
+}
+
+/// The first part of a client ID, enough to find it on Google's page.
+fn short_id(id: &str) -> String {
+    let start = id.split('.').next().unwrap_or_default();
+    match start.char_indices().nth(22) {
+        Some((end, _)) => format!("{}…", &start[..end]),
+        None => start.into(),
+    }
 }
 
 /// Room on the disk that will hold `folder`, which may not exist yet.
@@ -220,11 +258,12 @@ impl Gui {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Mutex::new(String::new())),
         );
-        let (env, wake, c, u) = (
+        let (env, wake, c, u, browser) = (
             self.env.clone(),
             self.wake.clone(),
             cancel.clone(),
             url.clone(),
+            self.browser(),
         );
         std::thread::spawn(move || {
             let result = sign_in(
@@ -232,7 +271,7 @@ impl Gui {
                 &env.google,
                 |to| {
                     *u.lock().unwrap() = to.into();
-                    (env.open)(to);
+                    env.browse(&browser, to);
                 },
                 &c,
             );
@@ -251,6 +290,59 @@ impl Gui {
             url,
             answer,
         });
+    }
+
+    /// The name of the browser the user has chosen, or nothing.
+    fn browser(&self) -> String {
+        match &self.saved {
+            Some(s) => s.browser.clone(),
+            None => self.env.load_settings().browser,
+        }
+    }
+
+    /// Opens a link in the browser the user has chosen.
+    fn browse(&self, url: &str) {
+        self.env.browse(&self.browser(), url)
+    }
+
+    /// One button for each browser. A click opens `url` there, and the next
+    /// links too.
+    fn browser_buttons(&mut self, ui: &mut Ui, url: &str) {
+        if self.env.browsers.len() < 2 || url.is_empty() {
+            return;
+        }
+        let mut chosen = None;
+        dim(
+            ui,
+            "Not the right browser? Click the one you use for Google:",
+        );
+        ui.horizontal_wrapped(|ui| {
+            for b in &self.env.browsers {
+                if ui.button(&b.name).clicked() {
+                    chosen = Some(b.name.clone())
+                }
+            }
+        });
+        let Some(name) = chosen else { return };
+        let mut s = self
+            .saved
+            .clone()
+            .unwrap_or_else(|| self.env.load_settings());
+        s.browser = name;
+        if let Err(e) = self.env.save_settings(&s) {
+            self.problem = format!("The settings could not be saved: {e}")
+        }
+        self.saved = Some(s);
+        self.browse(url)
+    }
+
+    /// Ends a sign-in that is going on, and asks for a key.
+    fn another_key(&mut self) {
+        self.signing = None;
+        self.drive_off = None;
+        self.problem.clear();
+        self.key_files = None;
+        self.own_key = true
     }
 
     /// Sign in with whatever key there is, or ask for one.
@@ -349,7 +441,7 @@ impl Gui {
     fn drive_off_card(&mut self, ui: &mut Ui) {
         let Some(d) = &self.drive_off else { return };
         let (page, p) = (d.account.key.drive_page(), pal(ui));
-        let mut stop = false;
+        let (mut stop, mut other) = (false, false);
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 badge(ui, Icon::Cloud, p.accent, 48.0);
@@ -369,13 +461,12 @@ impl Gui {
             });
             ui.horizontal(|ui| {
                 if primary(ui, "Open Google's page").clicked() {
-                    (self.env.open)(&page)
+                    self.browse(&page)
                 }
-                if ui.button("Copy the link").clicked() {
-                    ui.ctx().copy_text(page.clone())
-                }
+                other = ui.button("Use another key").clicked();
                 stop = ui.button("Cancel").clicked();
             });
+            self.browser_buttons(ui, &page);
             ui.horizontal(|ui| {
                 ui.add(Spinner::new().size(18.0).color(ORANGE));
                 dim(
@@ -388,6 +479,9 @@ impl Gui {
         if stop {
             self.drive_off = None
         }
+        if other {
+            self.another_key()
+        }
     }
 
     /// The card shown while the browser is open. True if there is one.
@@ -398,7 +492,7 @@ impl Gui {
         }
         let Some(s) = &self.signing else { return false };
         let url = s.url.lock().unwrap().clone();
-        let mut stop = false;
+        let (mut stop, mut other) = (false, false);
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add(Spinner::new().size(26.0).color(ORANGE));
@@ -412,7 +506,12 @@ impl Gui {
                     );
                 });
             });
+            self.browser_buttons(ui, &url);
             ui.horizontal(|ui| {
+                other = ui
+                    .button("Use another key")
+                    .on_hover_text("If Google shows an error for this one")
+                    .clicked();
                 if ui
                     .button("Copy the link")
                     .on_hover_text("If no browser opened")
@@ -425,6 +524,9 @@ impl Gui {
         });
         if stop {
             self.signing = None
+        }
+        if other {
+            self.another_key()
         }
         true
     }
@@ -455,11 +557,7 @@ impl Gui {
 
     /// The very first page.
     pub fn welcome(&mut self, ui: &mut Ui) {
-        let p = pal(ui);
         ui.spacing_mut().item_spacing.y = 14.0;
-        if self.own_key {
-            return self.own_key_page(ui);
-        }
         let (r, _) = ui.allocate_exact_size(
             vec2(ui.available_width(), 196.0),
             Sense::hover(),
@@ -516,7 +614,8 @@ impl Gui {
         if self.signing_card(ui) {
             return;
         }
-        let has_key = self.app_key().is_some();
+        let key = self.app_key();
+        let mut other = false;
         card(ui, |ui| {
             heading(ui, "Sign in");
             dim(
@@ -534,20 +633,35 @@ impl Gui {
                 if ui.button("Try the demo").clicked() {
                     self.start_demo(false)
                 }
+                let text = if key.is_some() {
+                    "Use another key"
+                } else {
+                    "Use my own Google key"
+                };
+                other = ui.button(text).clicked();
             });
+            if let Some(k) = &key {
+                dim(ui, &format!("With the key {}", short_id(&k.id)))
+            }
         });
-        let text = if has_key {
-            "Use a different Google key"
-        } else {
-            "Use my own Google key"
-        };
-        if ui
-            .add(Button::new(RichText::new(text).color(p.accent)).frame(false))
-            .clicked()
-        {
-            self.own_key = true
+        if other {
+            self.another_key()
         }
         disclaimer(ui);
+    }
+
+    /// The key files in the downloads. A new one is seen within two seconds.
+    fn key_files(&mut self) -> Vec<KeyFile> {
+        let fresh = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
+        match &self.key_files {
+            Some((at, files)) if at.elapsed() < fresh => files.clone(),
+            _ => {
+                let dir = self.env.downloads.as_deref();
+                let files = dir.map(key_files).unwrap_or_default();
+                self.key_files = Some((Instant::now(), files.clone()));
+                files
+            }
+        }
     }
 
     /// Opens the dialog for the key file.
@@ -557,7 +671,7 @@ impl Gui {
     }
 
     /// Explains how to get a key from Google, and takes it.
-    fn own_key_page(&mut self, ui: &mut Ui) {
+    pub fn own_key_page(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         let mut found = ui.input(|i| {
             i.raw
@@ -605,8 +719,9 @@ impl Gui {
                     download the key file (.json).",
             );
             if ui.button("Open Google's page").clicked() {
-                (self.env.open)(PERSONAL)
+                self.browse(PERSONAL)
             }
+            self.browser_buttons(ui, PERSONAL);
         });
         card(ui, |ui| {
             step(
@@ -616,9 +731,32 @@ impl Gui {
                 "Choose the file you downloaded, or drop it on this window. \
                     Your browser then opens for the sign-in.",
             );
-            let ready = self.env.downloads.as_deref().and_then(newest_key_file);
+            let files = self.key_files();
+            let ready = files.first().map(|k| k.path.clone());
+            if files.len() > 1 {
+                dim(ui, "There are several in your downloads. Which one?");
+                let used = self.env.load_key().map(|k| k.id);
+                for k in files.iter().take(6) {
+                    ui.horizontal(|ui| {
+                        let name = format!("Use {}", k.project);
+                        if ui.button(name).clicked() {
+                            found = Some(k.path.display().to_string())
+                        }
+                        let age = k
+                            .changed
+                            .and_then(|t| t.elapsed().ok())
+                            .map_or(String::new(), |a| ago(a.as_secs()));
+                        let last = if used.as_ref() == Some(&k.id) {
+                            ", used last time"
+                        } else {
+                            ""
+                        };
+                        dim(ui, &format!("{}, {age}{last}", short_id(&k.id)));
+                    });
+                }
+            }
             ui.horizontal_wrapped(|ui| {
-                if let Some(f) = &ready {
+                if let (Some(f), 1) = (&ready, files.len()) {
                     if primary(ui, "Use the key file in Downloads")
                         .on_hover_text(f.display().to_string())
                         .clicked()
@@ -702,11 +840,20 @@ impl Gui {
             "What do you want to sync?",
             "Nothing is downloaded until you press Start.",
         );
+        let mut out = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
             dim(ui, "Signed in as");
             ui.label(RichText::new(&email).font(bold(16.0)).color(p.text));
+            ui.add_space(8.0);
+            out = ui
+                .button("Sign out")
+                .on_hover_text("To use another account or another key")
+                .clicked();
         });
+        if out {
+            return self.sign_out();
+        }
         if !error.is_empty()
             || matches!(phase, Phase::Offline | Phase::Stuck | Phase::SignedOut)
         {
@@ -740,9 +887,6 @@ impl Gui {
                     );
                 })
             });
-            if ui.button("Sign out").clicked() {
-                self.sign_out()
-            }
             return;
         }
         if self.where_to.is_empty() {
@@ -846,9 +990,6 @@ impl Gui {
                         && to.is_absolute(),
                     |ui| start = primary(ui, "Start").clicked(),
                 );
-                if ui.button("Sign out").clicked() {
-                    self.sign_out()
-                }
                 let text = if choice.nothing() {
                     "Tick what you want to sync".into()
                 } else if fits && answers.is_none() {

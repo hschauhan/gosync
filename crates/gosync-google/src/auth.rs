@@ -267,7 +267,8 @@ pub fn sign_in_with(
             ("code_challenge_method", "S256"),
             ("state", &state),
             ("access_type", "offline"),
-            ("prompt", "consent"),
+            // The browser may know several accounts: always ask which one.
+            ("prompt", "select_account consent"),
         ])
     ));
 

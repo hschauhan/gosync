@@ -1,5 +1,6 @@
 //! What GoSync remembers between runs, and where.
 
+use crate::browser::Browser;
 use eframe::egui::ThemePreference;
 use gosync_google::{About, Account, ClientKey, Endpoints};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -13,8 +14,12 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Env {
     pub google: Endpoints,
-    /// Opens a link in the browser.
+    /// Opens a link in the default browser.
     pub open: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Opens a link in one of `browsers`. False if that did not work.
+    pub open_in: Arc<dyn Fn(&Browser, &str) -> bool + Send + Sync>,
+    /// The browsers the user can choose from.
+    pub browsers: Vec<Browser>,
     /// For the settings and the sign-in.
     pub config: PathBuf,
     /// For the sync record.
@@ -34,6 +39,8 @@ impl Env {
             open: Arc::new(|url| {
                 let _ = open::that_detached(url);
             }),
+            open_in: Arc::new(|browser, url| browser.open(url)),
+            browsers: crate::browser::installed(),
             config: dirs::config_dir()
                 .unwrap_or_else(|| home.join(".config"))
                 .join("gosync"),
@@ -43,6 +50,14 @@ impl Env {
             folder: home.join("Google Drive"),
             downloads: dirs::download_dir()
                 .or_else(|| Some(home.join("Downloads"))),
+        }
+    }
+
+    /// Opens a link in the browser of that name, or else in the default one.
+    pub fn browse(&self, name: &str, url: &str) {
+        let chosen = self.browsers.iter().find(|b| b.name == name);
+        if !chosen.is_some_and(|b| (self.open_in)(b, url)) {
+            (self.open)(url)
         }
     }
 
@@ -102,6 +117,19 @@ pub struct Settings {
     pub ready: bool,
     /// One of `THEMES`.
     pub theme: String,
+    /// The name of the browser for signing in. Empty: the default one.
+    pub browser: String,
+}
+
+impl Settings {
+    /// What stays after signing out: how this computer is set up.
+    pub fn without_account(self) -> Settings {
+        Settings {
+            theme: self.theme,
+            browser: self.browser,
+            ..Default::default()
+        }
+    }
 }
 
 impl Default for Settings {
@@ -119,6 +147,7 @@ impl Default for Settings {
             rules: Default::default(),
             ready: false,
             theme: "system".into(),
+            browser: String::new(),
         }
     }
 }

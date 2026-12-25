@@ -402,11 +402,8 @@ fn alone(env: &Env) -> Result<std::fs::File, String> {
 fn logout(env: &Env, io: &Io) -> Result<(), String> {
     let _lock = alone(env)?;
     let who = env.load_account().ok_or("nobody is signed in")?;
-    env.save_settings(&Settings {
-        theme: env.load_settings().theme,
-        ..Default::default()
-    })
-    .map_err(|e| e.to_string())?;
+    env.save_settings(&env.load_settings().without_account())
+        .map_err(|e| e.to_string())?;
     env.forget(&who.email);
     gosync_google::auth::sign_out(&who.account, &env.google);
     io.say("Signed out. The synced files stay on this computer.");
@@ -791,6 +788,8 @@ mod tests {
         let env = Env {
             google: s.endpoints(),
             open: Arc::new(|_| panic!("there is no browser here")),
+            open_in: Arc::new(|_, _| panic!("there is no browser here")),
+            browsers: vec![],
             config: dir.path().join("config"),
             data: dir.path().join("data"),
             folder: dir.path().join("Google Drive"),
