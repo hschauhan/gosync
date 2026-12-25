@@ -68,6 +68,8 @@ pub struct Control {
     pub reload: AtomicBool,
     /// Brings the window to the front.
     pub show: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Quits the window.
+    pub quit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 /// Where the socket is. The folder can only be opened by the user.
@@ -102,6 +104,7 @@ impl Control {
             stop: Default::default(),
             reload: Default::default(),
             show: Mutex::new(None),
+            quit: Mutex::new(None),
         });
         let me = c.clone();
         std::thread::spawn(move || {
@@ -156,10 +159,13 @@ impl Control {
     fn answer(&self, words: &[&str]) -> Result<Value, String> {
         match words {
             ["stop"] if self.window => {
-                return Err(
-                    "GoSync is running with a window. Please quit it there."
-                        .into(),
-                )
+                return match &*self.quit.lock().unwrap() {
+                    Some(f) => {
+                        f();
+                        Ok(json!("GoSync stops."))
+                    }
+                    None => Err("GoSync is still starting.".into()),
+                }
             }
             ["stop"] => {
                 self.stop.store(true, Relaxed);

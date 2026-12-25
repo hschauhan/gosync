@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="orange" gradientUnits="userSpaceOnUse" x1="20" y1="30"
+        x2="240" y2="210">
+      <stop offset="0" stop-color="#ff9a4d"/>
+      <stop offset="1" stop-color="#d9480f"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(0 9)">
+    <g fill="url(#orange)">
+      <ellipse cx="124" cy="82" rx="62" ry="52"/>
+      <ellipse cx="68" cy="108" rx="46" ry="42"/>
+      <ellipse cx="74" cy="160" rx="64" ry="46"/>
+      <ellipse cx="196" cy="104" rx="32" ry="30"/>
+      <ellipse cx="182" cy="160" rx="64" ry="48"/>
+      <ellipse cx="128" cy="140" rx="74" ry="62"/>
+    </g>
+    <path fill="none" stroke="#fff" stroke-width="17" stroke-linecap="round"
+        stroke-linejoin="round" d="M100 106V176M78 154L100 176L122 154 M156 176V106M134 128L156 106L178 128"/>
+  </g>
+</svg>

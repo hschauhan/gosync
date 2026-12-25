@@ -180,62 +180,48 @@ pub fn free_space(folder: &Path) -> Option<u64> {
         .and_then(|p| fs4::available_space(p).ok())
 }
 
-/// What the licence says about warranty, in plain words and hard to miss.
+/// What sections 11 and 12 of the licence say, in a small box at the bottom of
+/// the page, or after its end if the page is longer than the window.
 pub fn disclaimer(ui: &mut Ui) {
-    let p = pal(ui);
-    let glow = p
-        .card
-        .lerp_to_gamma(Color32::from_rgb(0xF5, 0x9E, 0x0B), 0.14);
     let link = "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html";
-    let frame = Frame::new()
-        .fill(glow)
-        .stroke(Stroke::new(2.0, p.amber))
-        .corner_radius(14)
-        .inner_margin(18);
-    frame.show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_top(|ui| {
-            badge(ui, Icon::Warn, p.amber, 56.0);
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
-                ui.label(
-                    RichText::new("No warranty. Use at your own risk.")
-                        .font(bold(20.0))
-                        .color(p.text),
-                );
-                ui.label(
-                    RichText::new(
-                        "GoSync is free software, provided \"as is\", without \
-                            warranty of any kind. As far as the law allows, \
-                            the authors are not responsible for any damage \
-                            from using it, including lost or damaged files.",
-                    )
-                    .color(p.text),
-                );
-                ui.label(
-                    RichText::new(
-                        "Syncing is not a backup. Keep a separate copy of \
-                            files you cannot lose.",
-                    )
-                    .font(bold(14.0))
-                    .color(p.text),
-                );
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    dim(ui, "Full terms:");
-                    ui.hyperlink_to(
-                        RichText::new(
-                            "GNU General Public License, version 2 or later",
-                        )
-                        .size(13.0)
-                        .color(p.accent),
-                        link,
-                    );
-                });
-            });
-        });
+    let p = pal(ui);
+    // The height is known from the last frame.
+    let id = Id::unique("disclaimer");
+    let high = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(120.0);
+    let free = ui.clip_rect().bottom() - ui.cursor().top() - high - 28.0;
+    ui.add_space(free.max(0.0));
+
+    let grey = TextFormat::simple(FontId::proportional(12.0), p.dim);
+    let mut text = text::LayoutJob::default();
+    text.append("NO WARRANTY.", 0.0, TextFormat::simple(bold(12.0), p.red));
+    // Goes away by itself with the first version that is no alpha.
+    let what = if env!("CARGO_PKG_VERSION").contains("alpha") {
+        " This is alpha software, provided"
+    } else {
+        " This software is provided"
+    };
+    text.append(what, 0.0, grey.clone());
+    text.append(
+        " \"as is\", without warranty of any kind. To the extent permitted by \
+            law, the developers are not liable for any damages, including \
+            loss of data.",
+        0.0,
+        grey,
+    );
+    let top = ui.cursor().top();
+    card(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(text);
+        ui.hyperlink_to(
+            RichText::new("License: GNU GPL, version 2 or later")
+                .size(12.0)
+                .color(p.dim)
+                .underline(),
+            link,
+        );
     });
+    let high = ui.min_rect().bottom() - top;
+    ui.data_mut(|d| d.insert_temp(id, high));
 }
 
 /// What to do now, in large letters. Signing in has three such steps.
@@ -581,7 +567,7 @@ impl Gui {
     pub fn welcome(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 14.0;
         let (r, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), 196.0),
+            vec2(ui.available_width(), 110.0),
             Sense::hover(),
         );
         gradient(
@@ -601,26 +587,26 @@ impl Gui {
                 )
             })
             .id();
-        let at = r.left_center() + vec2(104.0, 0.0);
+        let at = r.left_center() + vec2(60.0, 0.0);
         ui.painter().circle_filled(
             at,
-            72.0,
+            40.0,
             Color32::from_rgb(0xFF, 0xF4, 0xEC),
         );
         ui.painter().image(
             logo,
-            Rect::from_center_size(at, Vec2::splat(112.0)),
+            Rect::from_center_size(at, Vec2::splat(62.0)),
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             Color32::WHITE,
         );
         let mut text =
             ui.new_child(UiBuilder::new().max_rect(Rect::from_min_max(
-                pos2(r.left() + 208.0, r.top() + 48.0),
-                r.right_bottom() - vec2(24.0, 20.0),
+                pos2(r.left() + 120.0, r.top() + 26.0),
+                r.right_bottom() - vec2(20.0, 12.0),
             )));
         text.label(
             RichText::new("Your Google Drive, on this computer")
-                .font(bold(25.0))
+                .font(bold(19.0))
                 .color(Color32::WHITE),
         );
         text.label(
@@ -628,7 +614,7 @@ impl Gui {
                 "GoSync starts by only downloading. Nothing on Drive changes \
                     unless you turn that on later.",
             )
-            .size(15.0)
+            .size(13.0)
             .color(Color32::WHITE),
         );
 
@@ -639,7 +625,7 @@ impl Gui {
         let key = self.app_key();
         let mut other = false;
         card(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical_centered(|ui| {
                 if self.closing.is_some() {
                     ui.spinner();
                     dim(ui, "Finishing the last transfer");
@@ -925,7 +911,6 @@ impl Gui {
         // Leaves some room, like the engine does.
         let fits = free.is_none_or(|f| f > need.saturating_add(500_000_000));
         let mut start = false;
-        disclaimer(ui);
         card(ui, |ui| {
             let label = ui
                 .label(
@@ -986,6 +971,7 @@ impl Gui {
                     files that can be copied.",
             );
         });
+        disclaimer(ui);
         if let (true, true, Some((two_way, rules))) =
             (start, self.worker.is_some(), answers)
         {

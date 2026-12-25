@@ -19,16 +19,10 @@ window, a tray icon, and a mode for servers without a screen.
 This is a complete rewrite in Rust. The Python version (2015-2022) is deprecated
 and no longer here; [this is where to find it](#the-old-python-version).
 
-> [!WARNING]
-> ## No warranty. Use at your own risk.
-> GoSync is provided "as is", without warranty of any kind. As far as the law
-> allows, the authors are not responsible for any damage from using it,
-> including lost or damaged files. Syncing is not a backup: keep a separate copy
-> of files you cannot lose. See sections 11 and 12 of the [LICENSE](LICENSE).
-
 **This is an early version (1.0 alpha).** It has synced a large real Drive with
-tens of thousands of files, but hardly anybody has tried it yet. So please start with "Download only", and [report](https://github.com/hschauhan/gosync/issues)
-what goes wrong.
+tens of thousands of files, but hardly anybody has tried it yet. So please start
+with "Download only", and [report](https://github.com/hschauhan/gosync/issues)
+what goes wrong. There is [no warranty](#no-warranty-and-license).
 
 ## Install it
 
@@ -53,18 +47,21 @@ The Rust in Debian, Ubuntu and Fedora is often too old. Get it from
 
 `rustc --version` shows which one you have.
 
-### 2. Get GoSync and build it
+### 2. Install GoSync
 
     git clone https://github.com/hschauhan/gosync.git
     cd gosync
-    cargo build --release
+    ./build.sh --install
 
-The first build downloads the libraries and takes a while: about 5 minutes on a
-fast laptop, longer on an older one. It needs about 1 GB of disk space.
+This builds GoSync and puts it into your menu, under **Internet**. The first time
+takes a while: about 5 minutes on a fast laptop, longer on an older one. It needs
+about 1 GB of disk space.
 
-### 3. Start it
-
-    ./target/release/gosync
+| | |
+|---|---|
+| Update | `git pull && ./build.sh --install` |
+| Remove | `./build.sh --uninstall` (your files and settings stay) |
+| Only build | `./build.sh` |
 
 ## Use it with your Google Drive
 
@@ -85,10 +82,7 @@ and you do it once.
 Something wrong? **Use another key** is on every page of the sign-in, and
 **Sign out** lets you start over with another account.
 
-Closing the window leaves GoSync in the tray. To have the command `gosync`
-everywhere, install it to `~/.cargo/bin`:
-
-    cargo install --path crates/gosync-app
+Closing the window leaves GoSync in the tray.
 
 ## Pictures
 
@@ -102,7 +96,8 @@ The account in these pictures is made up.
 
 ## Without a window
 
-For servers, and for computers without a desktop:
+For servers, and for computers without a desktop. The program is
+`~/.local/bin/gosync`; if your terminal does not find `gosync`, use that path.
 
     gosync login --key client_secret.json   # sign in, with a browser on any computer
     gosync setup                            # what to sync, and how
@@ -208,7 +203,12 @@ Many thanks to the two developers who helped with the Python version:
 - [Alain Robillard](https://github.com/arentoine), who wrote a large part of it
 - [Elichai Turkel](https://github.com/elichai), who corrected the instructions
 
-## License
+## No warranty and license
+
+**NO WARRANTY.** This is alpha software, provided "as is", without warranty of any
+kind. To the extent permitted by law, the developers are not liable for any
+damages, including loss of data. See sections 11 and 12 of the
+[GNU GPL, version 2](LICENSE).
 
 Some libraries GoSync uses (winit, glutin) are under the Apache License 2.0, which
 fits GPL version 3 but not version 2. So the source code is "version 2 or later",

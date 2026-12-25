@@ -1,12 +1,12 @@
-//! The GoSync cloud, cut from the original icon, in any size and with a status
-//! dot.
+//! The GoSync cloud in any size, with a dot for the status. The original is
+//! assets/gosync.svg; the pictures beside it are made from that.
 
 use crate::worker::Phase;
 use eframe::egui::{Color32, ColorImage};
 
 const ICON: &[u8] = include_bytes!("../../../assets/GoSyncIcon.png");
 
-/// The original icon, as pixels.
+/// The icon, as pixels.
 pub struct Cloud {
     /// RGBA, one byte each.
     px: Vec<u8>,
@@ -25,28 +25,23 @@ impl Cloud {
         }
     }
 
-    /// The cloud without the lettering below it, on a transparent square.
+    /// The cloud on a transparent square.
     pub fn rgba(&self, size: usize) -> Vec<u8> {
-        let (w, top) = (self.w, 14 * self.w / 512);
-        let (h, pad) = (392 * w / 512, 60 * w / 512);
+        let w = self.w;
         let mut out = vec![0; size * size * 4];
         // Every new pixel is the average of the ones it covers, weighted by how
         // solid they are. Otherwise the edges would get a dark rim.
         for y in 0..size {
             for x in 0..size {
-                let (x0, x1) =
-                    (x * w / size, ((x + 1) * w / size).max(x * w / size + 1));
-                let (y0, y1) =
-                    (y * w / size, ((y + 1) * w / size).max(y * w / size + 1));
+                let part = |n: usize| {
+                    let from = n * w / size;
+                    from..((n + 1) * w / size).max(from + 1)
+                };
                 let (mut sum, mut n) = ([0u32; 4], 0);
-                for sy in y0..y1 {
-                    for sx in x0..x1 {
+                for sy in part(y) {
+                    for sx in part(x) {
                         n += 1;
-                        if sy < pad || sy - pad >= h - top {
-                            continue;
-                        }
-                        let p =
-                            &self.px[((sy - pad + top) * w + sx) * 4..][..4];
+                        let p = &self.px[(sy * w + sx) * 4..][..4];
                         let a = p[3] as u32;
                         for c in 0..3 {
                             sum[c] += p[c] as u32 * a

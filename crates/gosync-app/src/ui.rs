@@ -382,6 +382,20 @@ impl Gui {
     /// Draws one frame: the welcome, the first choices, or the sidebar and a
     /// page.
     pub fn draw(&mut self, ui: &mut Ui) {
+        self.pages(ui);
+        // eframe leaves links alone unless it brings its own way to open them.
+        ui.ctx().output_mut(|o| {
+            o.commands.retain(|c| match c {
+                OutputCommand::OpenUrl(link) => {
+                    (self.env.open)(&link.url);
+                    false
+                }
+                _ => true,
+            })
+        });
+    }
+
+    fn pages(&mut self, ui: &mut Ui) {
         self.poll_sign_in(ui.ctx());
         let p = pal(ui);
         let ready = self.worker.as_ref().map(|w| w.view().ready);
@@ -1313,7 +1327,6 @@ impl Gui {
                 },
             );
         });
-        crate::welcome::disclaimer(ui);
         card(ui, |ui| {
             heading(ui, &format!("GoSync {}", env!("CARGO_PKG_VERSION")));
             dim(
@@ -1325,6 +1338,7 @@ impl Gui {
                 "https://github.com/hschauhan/GoSync",
             );
         });
+        crate::welcome::disclaimer(ui);
     }
 }
 
@@ -1765,7 +1779,7 @@ mod tests {
             Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1),
             dir,
         );
-        assert!(a.sees("No warranty"));
+        assert!(a.sees("NO WARRANTY"));
         a.click("Sign in with Google"); // no key in this build: the guide opens
         assert!(a.sees("Get your free key from Google"));
         std::fs::write(
@@ -1797,7 +1811,7 @@ mod tests {
         });
         assert!(a.sees("test@example.com"));
         assert!(!e.folder.exists(), "nothing happens before Start");
-        assert!(a.sees("No warranty"));
+        assert!(a.sees("NO WARRANTY"));
         // only a folder inside an unticked one
         a.click("Everything");
         assert!(a.sees("Tick what you want to sync"));
@@ -1877,6 +1891,26 @@ mod tests {
         );
         assert_eq!(names(&e.folder).len(), 5, "the files stay");
         assert!(!e.load_settings().ready && !e.load_settings().two_way);
+    }
+
+    #[test]
+    fn links_open_in_the_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = env(dir.path(), Default::default());
+        let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = opened.clone();
+        e.open = Arc::new(move |url| log.lock().unwrap().push(url.into()));
+        let mut a = show(
+            Gui::new(e, Arc::new(|| {}), std::sync::mpsc::channel().1),
+            dir,
+        );
+        assert!(a.sees("NO WARRANTY"));
+        a.click("License: GNU GPL, version 2 or later");
+        let opened = opened.lock().unwrap();
+        assert_eq!(
+            *opened,
+            ["https://www.gnu.org/licenses/old-licenses/gpl-2.0.html"]
+        );
     }
 
     /// No key yet: after Google's page was opened, a new file in the downloads

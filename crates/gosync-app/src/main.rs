@@ -147,9 +147,11 @@ fn main() -> eframe::Result {
             });
             #[cfg(unix)]
             if let Some(c) = &control {
-                let on = on.clone();
+                let (open, quit) = (on.clone(), on.clone());
                 *c.show.lock().unwrap() =
-                    Some(Box::new(move || on(tray::TrayEvent::Open)));
+                    Some(Box::new(move || open(tray::TrayEvent::Open)));
+                *c.quit.lock().unwrap() =
+                    Some(Box::new(move || quit(tray::TrayEvent::Quit)));
             }
             let tray = tray::Tray::new(look, on, hidden);
             // without a tray there would be no way in
