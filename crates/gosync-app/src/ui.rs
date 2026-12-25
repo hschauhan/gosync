@@ -62,8 +62,6 @@ pub struct Gui {
     pub problem: String,
     /// On the page for the user's own Google key.
     pub own_key: bool,
-    /// What has been typed there.
-    pub key_text: String,
     /// When Google's page for making a key was opened. A key file that is newer
     /// is taken without asking.
     pub key_wanted: Option<std::time::SystemTime>,
@@ -246,7 +244,6 @@ impl Gui {
             chooser: None,
             problem: String::new(),
             own_key: false,
-            key_text: String::new(),
             key_files: None,
             key_wanted: None,
             where_to: String::new(),
@@ -1770,10 +1767,7 @@ mod tests {
         );
         assert!(a.sees("No warranty"));
         a.click("Sign in with Google"); // no key in this build: the guide opens
-        assert!(a.sees("Your own Google key"));
-        a.click("Use this");
-        assert!(a.sees("A client ID ends with"));
-        a.click("OK");
+        assert!(a.sees("Get your free key from Google"));
         std::fs::write(
             a.dir.path().join("Downloads/client_secret_1.json"),
             r#"{"installed": {
@@ -1788,11 +1782,14 @@ mod tests {
         a.click("Up one folder");
         assert_eq!(a.h.state().chooser.as_ref().unwrap().dir(), a.dir.path());
         a.click("Cancel");
-        assert!(a.sees("Use the key file in Downloads"));
+        assert!(a.sees("Use this key"));
         a.click("Choose a file");
         a.click("client_secret_1.json");
         a.until("Drive is off", |g| g.drive_off.is_some());
-        assert!(a.sees("One more step: switch on Google Drive"));
+        assert!(a.sees("Switch on Google Drive"));
+        a.click("Open Google's page");
+        a.h.run_steps(5);
+        assert!(a.sees("Click \"Enable\" on Google's page"));
         // no second sign-in, no click
         s.state.lock().unwrap().drive_off = false;
         a.until("folders", |g| {
@@ -1912,15 +1909,15 @@ mod tests {
             dir,
         );
         a.click("Sign in with Google");
-        assert!(!a.sees("Waiting for the key file"));
+        assert!(!a.sees("Waiting for the download"));
         a.click("Open Google's page");
         a.h.run_steps(5);
-        assert!(a.sees("Waiting for the key file"), "took an old key");
+        assert!(a.sees("Waiting for the download"), "took an old key");
         // half of the file is not taken
         let (file, text) = key("new");
         std::fs::write(&file, &text[..30]).unwrap();
         a.h.run_steps(5);
-        assert!(a.sees("Waiting for the key file"));
+        assert!(a.sees("Waiting for the download"));
         assert_eq!(a.h.state().problem, "");
         std::fs::write(&file, text).unwrap();
         a.until("folders", |g| {
@@ -1986,11 +1983,11 @@ mod tests {
             dir,
         );
         a.click("Sign in with Google");
-        assert!(a.sees("Which one?"));
+        assert!(a.sees("Use right-project"));
         a.click("Use wrong-project");
         a.until("the browser", |_| !opened.lock().unwrap().is_empty());
         last("default ");
-        assert!(a.sees("Continue in your browser"));
+        assert!(a.sees("Sign in on Google's page"));
 
         // out of the sign-in and to the other key
         a.click("Use another key");
@@ -2013,7 +2010,6 @@ mod tests {
         // the wrong account: out again, and the browser is still known
         a.click("Sign out");
         a.until("signed out", |g| g.closing.is_none());
-        assert!(a.sees("With the key right"));
         s.state.lock().unwrap().revoked = false;
         assert_eq!(e.load_settings().browser, "Firefox");
         a.click("Sign in with Google");
@@ -2029,7 +2025,7 @@ mod tests {
         a.h.state().w().view().phase = Phase::SignedOut;
         a.h.run_steps(3);
         a.click("Use another key");
-        assert!(a.sees("Your own Google key"));
+        assert!(a.sees("Get your free key from Google"));
         a.click("Back");
         assert!(a.sees("Account"));
     }

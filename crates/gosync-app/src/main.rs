@@ -194,6 +194,8 @@ fn main() -> eframe::Result {
                     "settings" => gui.page = ui::Page::Settings,
                     "key" => gui.own_key = true,
                     "choose" => gui.choose_file(),
+                    "enable" => gui.show_step_three(false),
+                    "enabling" => gui.show_step_three(true),
                     "signin" => gui.sign_in_button(),
                     "setup" => gui.w().view().ready = false, // with --demo
                     // with --demo: looks like the real thing

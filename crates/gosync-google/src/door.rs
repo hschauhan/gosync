@@ -193,8 +193,8 @@ impl Door {
         let (status, head, line) = match &known {
             Some((true, _)) => (
                 "200 OK",
-                "Almost done",
-                "You can close this page and go back to GoSync.",
+                "Now go back to GoSync",
+                "You can close this page.",
             ),
             Some((false, _)) => (
                 "200 OK",

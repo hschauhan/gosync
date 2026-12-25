@@ -48,6 +48,8 @@ pub enum Answer {
 /// Signed in, and waiting for the user to switch on Drive.
 pub struct DriveOff {
     account: Account,
+    /// The user has opened the page with the "Enable" button.
+    opened: bool,
     /// When Google was last asked whether Drive is on.
     looked: Instant,
     answer: Option<Receiver<Answer>>,
@@ -157,7 +159,7 @@ fn key_files(dir: &Path) -> Vec<KeyFile> {
                 id: key.id,
                 project: inside["installed"]["project_id"]
                     .as_str()
-                    .unwrap_or("without a name")
+                    .unwrap_or("this key")
                     .into(),
                 changed: e.metadata().and_then(|m| m.modified()).ok(),
                 path,
@@ -168,15 +170,6 @@ fn key_files(dir: &Path) -> Vec<KeyFile> {
     let mut seen = std::collections::HashSet::new();
     all.retain(|k| seen.insert(k.id.clone()));
     all
-}
-
-/// The first part of a client ID, enough to find it on Google's page.
-fn short_id(id: &str) -> String {
-    let start = id.split('.').next().unwrap_or_default();
-    match start.char_indices().nth(22) {
-        Some((end, _)) => format!("{}…", &start[..end]),
-        None => start.into(),
-    }
 }
 
 /// Room on the disk that will hold `folder`, which may not exist yet.
@@ -242,6 +235,40 @@ pub fn disclaimer(ui: &mut Ui) {
                 });
             });
         });
+    });
+}
+
+/// What to do now, in large letters. Signing in has three such steps.
+fn next_step(ui: &mut Ui, number: u8, text: &str) {
+    let p = pal(ui);
+    ui.spacing_mut().item_spacing.y = 10.0;
+    ui.label(
+        RichText::new(format!("Step {number} of 3"))
+            .font(bold(13.0))
+            .color(p.accent),
+    );
+    ui.label(RichText::new(text).font(bold(24.0)).color(p.text));
+}
+
+/// The number of something to click, in a circle.
+fn number(ui: &mut Ui, n: &str) {
+    let p = pal(ui);
+    let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 13.0, p.soft);
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        n,
+        bold(14.0),
+        p.accent,
+    );
+}
+
+/// GoSync is waiting for something that happens in the browser.
+fn waiting(ui: &mut Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add(Spinner::new().size(18.0).color(ORANGE));
+        dim(ui, text);
     });
 }
 
@@ -312,11 +339,8 @@ impl Gui {
             return false;
         }
         let mut chosen = None;
-        dim(
-            ui,
-            "Not the right browser? Click the one you use for Google:",
-        );
         ui.horizontal_wrapped(|ui| {
+            dim(ui, "Wrong browser? Use");
             for b in &self.env.browsers {
                 if ui.button(&b.name).clicked() {
                     chosen = Some(b.name.clone())
@@ -427,8 +451,10 @@ impl Gui {
                 self.signed_in(who)
             }
             Some(Answer::DriveOff(account)) => {
+                let opened = self.drive_off.as_ref().is_some_and(|d| d.opened);
                 self.drive_off = Some(DriveOff {
                     account,
+                    opened,
                     looked: Instant::now(),
                     answer: None,
                 })
@@ -438,45 +464,51 @@ impl Gui {
         }
     }
 
+    /// For pictures: as if Drive were not switched on yet.
+    #[cfg(debug_assertions)]
+    pub fn show_step_three(&mut self, opened: bool) {
+        let id = "1-a.apps.googleusercontent.com".to_string();
+        self.drive_off = Some(DriveOff {
+            account: Account {
+                key: ClientKey { id, secret: None },
+                refresh_token: String::new(),
+            },
+            opened,
+            looked: Instant::now(),
+            answer: None,
+        })
+    }
+
     /// Asks the user to switch on Drive for the key.
     fn drive_off_card(&mut self, ui: &mut Ui) {
         let Some(d) = &self.drive_off else { return };
-        let (page, p) = (d.account.key.drive_page(), pal(ui));
-        let (mut stop, mut other) = (false, false);
+        let (page, opened) = (d.account.key.drive_page(), d.opened);
+        let (mut stop, mut other, mut open) = (false, false, false);
         card(ui, |ui| {
+            if opened {
+                next_step(ui, 3, "Click \"Enable\" on Google's page");
+                waiting(ui, "Waiting for Google. This can take a few minutes.");
+                self.browser_buttons(ui, &page);
+            } else {
+                next_step(ui, 3, "Switch on Google Drive");
+                ui.label("Open Google's page and click \"Enable\" there.");
+                open = primary(ui, "Open Google's page").clicked();
+            }
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                badge(ui, Icon::Cloud, p.accent, 48.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(
-                        RichText::new("One more step: switch on Google Drive")
-                            .font(bold(20.0))
-                            .color(p.text),
-                    );
-                    ui.label(
-                        "You are signed in, but your key may not use Google \
-                            Drive yet. Open Google's page and press \
-                            \"Enable\".",
-                    );
-                });
-            });
-            ui.horizontal(|ui| {
-                if primary(ui, "Open Google's page").clicked() {
-                    self.browse(&page)
+                if opened {
+                    open = ui.button("Open the page again").clicked()
                 }
                 other = ui.button("Use another key").clicked();
                 stop = ui.button("Cancel").clicked();
             });
-            self.browser_buttons(ui, &page);
-            ui.horizontal(|ui| {
-                ui.add(Spinner::new().size(18.0).color(ORANGE));
-                dim(
-                    ui,
-                    "GoSync goes on by itself as soon as Drive is on. Google \
-                        can take a few minutes.",
-                );
-            });
         });
+        if open {
+            self.browse(&page);
+            if let Some(d) = &mut self.drive_off {
+                d.opened = true
+            }
+        }
         if stop {
             self.drive_off = None
         }
@@ -495,28 +527,17 @@ impl Gui {
         let url = s.url.lock().unwrap().clone();
         let (mut stop, mut other) = (false, false);
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(Spinner::new().size(26.0).color(ORANGE));
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    heading(ui, "Continue in your browser");
-                    dim(
-                        ui,
-                        "Choose your Google account and tick the box for \
-                            Google Drive. GoSync never sees your password.",
-                    );
-                });
-            });
+            next_step(ui, 2, "Sign in on Google's page");
+            waiting(ui, "Waiting for you to sign in and allow Google Drive.");
             self.browser_buttons(ui, &url);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                other = ui
-                    .button("Use another key")
-                    .on_hover_text("If Google shows an error for this one")
-                    .clicked();
-                if ui
-                    .button("Copy the link")
-                    .on_hover_text("If no browser opened")
-                    .clicked()
+                other = ui.button("Use another key").clicked();
+                if self.env.browsers.is_empty()
+                    && ui
+                        .button("Copy the link")
+                        .on_hover_text("If no browser opened")
+                        .clicked()
                 {
                     ui.ctx().copy_text(url)
                 }
@@ -618,12 +639,6 @@ impl Gui {
         let key = self.app_key();
         let mut other = false;
         card(ui, |ui| {
-            heading(ui, "Sign in");
-            dim(
-                ui,
-                "Your browser opens Google's own sign-in page. After that you \
-                    choose which folders to sync.",
-            );
             ui.horizontal(|ui| {
                 if self.closing.is_some() {
                     ui.spinner();
@@ -640,9 +655,6 @@ impl Gui {
                     other = ui.button("Use another key").clicked()
                 }
             });
-            if let Some(k) = &key {
-                dim(ui, &format!("With the key {}", short_id(&k.id)))
-            }
         });
         if other {
             self.another_key()
@@ -679,137 +691,73 @@ impl Gui {
                 .first()
                 .map(|f| f.path().display().to_string())
         });
-        title(
-            ui,
-            "Your own Google key",
-            if ClientKey::builtin().is_none() {
-                "Google wants a key for every app. Yours is free, takes a \
-                    minute, and you only do this once."
-            } else {
-                "GoSync then uses your key instead of its own."
-            },
-        );
         self.problem_card(ui);
-        let step = |ui: &mut Ui, n: &str, head: &str, text: &str| {
-            ui.horizontal(|ui| {
-                let (r, _) =
-                    ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 17.0, p.soft);
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    n,
-                    bold(16.0),
-                    p.accent,
-                );
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    heading(ui, head);
-                    dim(ui, text);
-                });
-            });
-        };
         card(ui, |ui| {
-            step(
-                ui,
-                "1",
-                "Make a key",
-                "On Google's page: choose \"Desktop app\", accept the terms, \
-                    press \"Continue\", then \"Download JSON\". Be signed in \
-                    there with the account whose Drive you want to sync: \
-                    the key works only with that one.",
-            );
-            let mut asked = primary(ui, "Open Google's page").clicked();
-            if asked {
-                self.browse(PERSONAL)
+            next_step(ui, 1, "Get your free key from Google");
+            ui.label("On Google's page, click:");
+            for (n, text) in [
+                ("1", "Desktop app"),
+                ("2", "Accept the terms, then Continue"),
+                ("3", "Download JSON"),
+            ] {
+                ui.horizontal(|ui| {
+                    number(ui, n);
+                    ui.label(
+                        RichText::new(text).font(bold(16.0)).color(p.text),
+                    );
+                });
             }
-            asked |= self.browser_buttons(ui, PERSONAL);
+            dim(ui, "Use the Google account whose Drive you want to sync.");
+            let mut asked = if self.key_wanted.is_some() {
+                waiting(ui, "Waiting for the download");
+                self.browser_buttons(ui, PERSONAL)
+            } else {
+                false
+            };
+            let again = self.key_wanted.is_some();
+            let open = if again {
+                ui.button("Open the page again")
+            } else {
+                primary(ui, "Open Google's page")
+            };
+            if open.clicked() {
+                self.browse(PERSONAL);
+                asked = true
+            }
             if asked {
                 self.key_wanted = Some(SystemTime::now())
             }
         });
+        let files = self.key_files();
+        // just made and downloaded: no need to ask
+        if let Some(k) = files.first().filter(|k| {
+            matches!((k.changed, self.key_wanted), (Some(c), Some(w)) if c >= w)
+        }) {
+            found = Some(k.path.display().to_string())
+        }
         card(ui, |ui| {
-            step(
-                ui,
-                "2",
-                "Sign in with it",
-                "GoSync goes on by itself as soon as the file is in your \
-                    downloads, and opens the sign-in. If you have a key file \
-                    already, choose it here or drop it on this window.",
-            );
-            let files = self.key_files();
-            if let Some(since) = self.key_wanted {
+            heading(ui, "Do you have a key already?");
+            let used = self.env.load_key().map(|k| k.id);
+            for k in files.iter().take(6) {
                 ui.horizontal(|ui| {
-                    ui.add(Spinner::new().size(18.0).color(ORANGE));
-                    dim(ui, "Waiting for the key file");
-                });
-                // just made and downloaded: no need to ask
-                if let Some(k) = files.first().filter(|k| {
-                    k.changed.is_some_and(|changed| changed >= since)
-                }) {
-                    found = Some(k.path.display().to_string())
-                }
-            }
-            let ready = files.first().map(|k| k.path.clone());
-            if files.len() > 1 {
-                dim(ui, "There are several in your downloads. Which one?");
-                let used = self.env.load_key().map(|k| k.id);
-                for k in files.iter().take(6) {
-                    ui.horizontal(|ui| {
-                        let name = format!("Use {}", k.project);
-                        if ui.button(name).clicked() {
-                            found = Some(k.path.display().to_string())
-                        }
-                        let age = k
-                            .changed
-                            .and_then(|t| t.elapsed().ok())
-                            .map_or(String::new(), |a| ago(a.as_secs()));
-                        let last = if used.as_ref() == Some(&k.id) {
-                            ", used last time"
-                        } else {
-                            ""
-                        };
-                        dim(ui, &format!("{}, {age}{last}", short_id(&k.id)));
-                    });
-                }
-            }
-            ui.horizontal_wrapped(|ui| {
-                if let (Some(f), 1) = (&ready, files.len()) {
-                    if primary(ui, "Use the key file in Downloads")
-                        .on_hover_text(f.display().to_string())
-                        .clicked()
-                    {
-                        found = Some(f.display().to_string());
+                    if ui.button(format!("Use {}", k.project)).clicked() {
+                        found = Some(k.path.display().to_string())
                     }
-                }
-                let clicked = if ready.is_some() {
-                    ui.button("Choose a file")
-                } else {
-                    ui.button("Choose a file")
-                }
-                .clicked();
-                if clicked {
-                    self.choose_file();
-                }
-            });
-            let label = ui
-                .label(
-                    RichText::new("Or paste the client ID")
-                        .size(12.0)
-                        .color(p.dim),
-                )
-                .id;
-            ui.horizontal(|ui| {
-                let edit = TextEdit::singleline(&mut self.key_text)
-                    .hint_text("something.apps.googleusercontent.com")
-                    .desired_width(ui.available_width() - 110.0)
-                    .margin(Margin::symmetric(10, 8))
-                    .background_color(p.soft);
-                ui.add(edit).labelled_by(label);
-                if ui.button("Use this").clicked() {
-                    found = Some(self.key_text.clone())
-                }
-            });
+                    let age = k
+                        .changed
+                        .and_then(|t| t.elapsed().ok())
+                        .map_or(String::new(), |a| ago(a.as_secs()));
+                    let last = if used.as_ref() == Some(&k.id) {
+                        ", used last time"
+                    } else {
+                        ""
+                    };
+                    dim(ui, format!("downloaded {age}{last}"));
+                });
+            }
+            if ui.button("Choose a file").clicked() {
+                self.choose_file();
+            }
         });
         if ui.button("Back").clicked() {
             (self.own_key, self.key_wanted) = (false, None)
@@ -829,7 +777,6 @@ impl Gui {
                 self.env.save_key(&k).map(|()| k).map_err(|e| e.to_string())
             }) {
                 Ok(k) => {
-                    self.key_text.clear();
                     self.chooser = None;
                     (self.own_key, self.key_wanted) = (false, None);
                     // the browser is in front: the story goes on there
