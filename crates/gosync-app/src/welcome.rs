@@ -306,10 +306,10 @@ impl Gui {
     }
 
     /// One button for each browser. A click opens `url` there, and the next
-    /// links too.
-    fn browser_buttons(&mut self, ui: &mut Ui, url: &str) {
+    /// links too. True if one was clicked.
+    fn browser_buttons(&mut self, ui: &mut Ui, url: &str) -> bool {
         if self.env.browsers.len() < 2 || url.is_empty() {
-            return;
+            return false;
         }
         let mut chosen = None;
         dim(
@@ -323,7 +323,7 @@ impl Gui {
                 }
             }
         });
-        let Some(name) = chosen else { return };
+        let Some(name) = chosen else { return false };
         let mut s = self
             .saved
             .clone()
@@ -333,7 +333,8 @@ impl Gui {
             self.problem = format!("The settings could not be saved: {e}")
         }
         self.saved = Some(s);
-        self.browse(url)
+        self.browse(url);
+        true
     }
 
     /// Ends a sign-in that is going on, and asks for a key.
@@ -630,15 +631,14 @@ impl Gui {
                 } else if primary(ui, "Sign in with Google").clicked() {
                     self.sign_in_button();
                 }
+                #[cfg(any(test, debug_assertions))]
                 if ui.button("Try the demo").clicked() {
                     self.start_demo(false)
                 }
-                let text = if key.is_some() {
-                    "Use another key"
-                } else {
-                    "Use my own Google key"
-                };
-                other = ui.button(text).clicked();
+                // without a key, signing in asks for one anyway
+                if key.is_some() {
+                    other = ui.button("Use another key").clicked()
+                }
             });
             if let Some(k) = &key {
                 dim(ui, &format!("With the key {}", short_id(&k.id)))
@@ -683,8 +683,8 @@ impl Gui {
             ui,
             "Your own Google key",
             if ClientKey::builtin().is_none() {
-                "This copy of GoSync has no key of its own yet, so it needs \
-                    one from you. It is free, and you only do this once."
+                "Google wants a key for every app. Yours is free, takes a \
+                    minute, and you only do this once."
             } else {
                 "GoSync then uses your key instead of its own."
             },
@@ -714,24 +714,42 @@ impl Gui {
                 ui,
                 "1",
                 "Make a key",
-                "Use the Google account whose Drive you want to sync. If \
-                    Google asks for a type, choose \"Desktop app\". Then \
-                    download the key file (.json).",
+                "On Google's page: choose \"Desktop app\", accept the terms, \
+                    press \"Continue\", then \"Download JSON\". Be signed in \
+                    there with the account whose Drive you want to sync: \
+                    the key works only with that one.",
             );
-            if ui.button("Open Google's page").clicked() {
+            let mut asked = primary(ui, "Open Google's page").clicked();
+            if asked {
                 self.browse(PERSONAL)
             }
-            self.browser_buttons(ui, PERSONAL);
+            asked |= self.browser_buttons(ui, PERSONAL);
+            if asked {
+                self.key_wanted = Some(SystemTime::now())
+            }
         });
         card(ui, |ui| {
             step(
                 ui,
                 "2",
-                "Load the key file",
-                "Choose the file you downloaded, or drop it on this window. \
-                    Your browser then opens for the sign-in.",
+                "Sign in with it",
+                "GoSync goes on by itself as soon as the file is in your \
+                    downloads, and opens the sign-in. If you have a key file \
+                    already, choose it here or drop it on this window.",
             );
             let files = self.key_files();
+            if let Some(since) = self.key_wanted {
+                ui.horizontal(|ui| {
+                    ui.add(Spinner::new().size(18.0).color(ORANGE));
+                    dim(ui, "Waiting for the key file");
+                });
+                // just made and downloaded: no need to ask
+                if let Some(k) = files.first().filter(|k| {
+                    k.changed.is_some_and(|changed| changed >= since)
+                }) {
+                    found = Some(k.path.display().to_string())
+                }
+            }
             let ready = files.first().map(|k| k.path.clone());
             if files.len() > 1 {
                 dim(ui, "There are several in your downloads. Which one?");
@@ -767,7 +785,7 @@ impl Gui {
                 let clicked = if ready.is_some() {
                     ui.button("Choose a file")
                 } else {
-                    primary(ui, "Choose a file")
+                    ui.button("Choose a file")
                 }
                 .clicked();
                 if clicked {
@@ -794,7 +812,7 @@ impl Gui {
             });
         });
         if ui.button("Back").clicked() {
-            self.own_key = false
+            (self.own_key, self.key_wanted) = (false, None)
         }
         match self.chooser.as_mut().map(|c| c.show(ui.ctx())) {
             Some(Choice::Closed) => self.chooser = None,
@@ -813,7 +831,8 @@ impl Gui {
                 Ok(k) => {
                     self.key_text.clear();
                     self.chooser = None;
-                    self.own_key = false;
+                    (self.own_key, self.key_wanted) = (false, None);
+                    // the browser is in front: the story goes on there
                     self.begin_sign_in(k);
                 }
                 Err(e) => self.problem = e,

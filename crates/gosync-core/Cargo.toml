@@ -5,6 +5,10 @@ edition = "2021"
 license = "GPL-2.0-or-later"
 description = "The sync engine of GoSync. Knows nothing about Google or any GUI."
 
+[features]
+# A Drive that is only pretended, for tests and the demo.
+pretend = []
+
 [dependencies]
 fs4 = "1.1.1"
 md-5 = "0.10"
@@ -12,4 +16,5 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 
 [dev-dependencies]
+gosync-core = { path = ".", features = ["pretend"] }
 tempfile = "3"

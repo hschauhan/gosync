@@ -1702,6 +1702,7 @@ name = "gosync-core"
 version = "1.0.0-alpha.1"
 dependencies = [
  "fs4",
+ "gosync-core",
  "md-5",
  "rusqlite",
  "serde",

@@ -117,6 +117,7 @@ pub fn command(args: &[String]) -> Option<i32> {
 fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
     let result = match words {
         ["--headless"] => sync(env, io, false),
+        #[cfg(any(test, debug_assertions))]
         ["--headless", "--demo"] | ["--demo", "--headless"] => {
             sync(env, io, true)
         }
@@ -571,13 +572,18 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
 /// of a service.
 fn sync(env: &Env, io: &Io, demo: bool) -> Result<(), String> {
     let _lock = alone(env)?;
+    #[cfg(any(test, debug_assertions))]
     let home = std::env::temp_dir()
         .join(format!("gosync-demo-{}", std::process::id()));
     let start = || -> Result<Worker, String> {
         let wake: crate::worker::Wake = Arc::new(|| {});
-        let w = if demo {
-            Worker::demo(crate::demo::drive(), home.clone(), wake)
-        } else {
+        #[cfg(any(test, debug_assertions))]
+        if demo {
+            let w = Worker::demo(crate::demo::drive(), home.clone(), wake);
+            w.view().headless = true;
+            return Ok(w);
+        }
+        let w = {
             let who = env
                 .load_account()
                 .ok_or("please sign in first: gosync login")?;
@@ -653,9 +659,11 @@ fn sync(env: &Env, io: &Io, demo: bool) -> Result<(), String> {
     }
     control.close();
     drop(w);
+    // only the demo's own made-up files
+    #[cfg(any(test, debug_assertions))]
     if demo {
         let _ = std::fs::remove_dir_all(home);
-    } // only the demo's own made-up files
+    }
     io.say("GoSync has stopped.");
     Ok(())
 }

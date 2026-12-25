@@ -1,9 +1,11 @@
 //! Runs the sync engine on its own thread and tells the window about it.
 
+#[cfg(any(test, debug_assertions))]
 use crate::demo::{self, DemoOp};
 use crate::drives::Drive;
 use crate::icons::Icon;
 use crate::settings::{Env, Settings, SignedIn};
+#[cfg(any(test, debug_assertions))]
 use gosync_core::pretend::Fake;
 use gosync_core::{
     Action, Deletes, Engine, Lanes, Mode, Options, Picks, RemoteError, Rules,
@@ -38,6 +40,7 @@ pub enum Cmd {
     /// Download only, or both ways.
     Mode(Mode),
     /// A button of the demo.
+    #[cfg(any(test, debug_assertions))]
     Demo(DemoOp),
     Quit,
 }
@@ -130,7 +133,7 @@ impl Row {
         }
     }
 
-    #[cfg(feature = "pictures")]
+    #[cfg(debug_assertions)]
     pub fn advance(&self, bytes: u64) {
         self.moved.fetch_add(bytes, Relaxed);
     }
@@ -230,8 +233,20 @@ pub struct View {
     pub about: About,
     pub usage: crate::usage::Usage,
     /// A pretend Drive, not a real one.
+    #[cfg(any(test, debug_assertions))]
     pub demo: bool,
+    #[cfg(any(test, debug_assertions))]
     pub offline_demo: bool,
+}
+
+impl View {
+    /// True for the pretend Drive, which only test builds have.
+    pub fn is_demo(&self) -> bool {
+        #[cfg(any(test, debug_assertions))]
+        return self.demo;
+        #[cfg(not(any(test, debug_assertions)))]
+        false
+    }
 }
 
 /// Tells the window to draw itself again.
@@ -331,7 +346,7 @@ pub fn describe(a: &Action) -> Option<(Icon, &'static str, &str)> {
 
 impl Worker {
     /// Shows a picture and syncs nothing at all.
-    #[cfg(feature = "pictures")]
+    #[cfg(debug_assertions)]
     pub fn scene(scene: crate::scene::Scene) -> Worker {
         let view = scene.view();
         let rows = view.progress.iter().flat_map(|s| s.rows.clone()).collect();
@@ -351,6 +366,7 @@ impl Worker {
     }
 
     /// Syncs with the pretend Drive.
+    #[cfg(any(test, debug_assertions))]
     pub fn demo(drive: Fake, home: PathBuf, wake: Wake) -> Worker {
         let view = View {
             two_way: true,
@@ -409,6 +425,7 @@ impl Worker {
             Drive::Google(Box::new(g)),
             env.record(&who.email),
             view,
+            #[cfg(any(test, debug_assertions))]
             None,
             halt,
             wake,
@@ -421,7 +438,7 @@ impl Worker {
         drive: Drive,
         record: PathBuf,
         view: View,
-        play: Option<Fake>,
+        #[cfg(any(test, debug_assertions))] play: Option<Fake>,
         halt: Arc<AtomicBool>,
         wake: Wake,
     ) -> Worker {
@@ -440,6 +457,7 @@ impl Worker {
             Loop {
                 record,
                 view,
+                #[cfg(any(test, debug_assertions))]
                 play,
                 paused,
                 halt,
@@ -524,6 +542,7 @@ impl Drop for Worker {
 struct Loop {
     record: PathBuf,
     view: Arc<Mutex<View>>,
+    #[cfg(any(test, debug_assertions))]
     play: Option<Fake>,
     paused: Arc<AtomicBool>,
     halt: Arc<AtomicBool>,
@@ -553,6 +572,7 @@ impl Loop {
             calm: CALM,
             ..Default::default()
         };
+        #[cfg(any(test, debug_assertions))]
         if self.play.is_some() {
             std::fs::create_dir_all(&v.folder)?
         }
@@ -675,6 +695,7 @@ impl Loop {
                                 (picks, folder, true, Phase::Idle);
                         });
                     }
+                    #[cfg(any(test, debug_assertions))]
                     Cmd::Demo(op) => {
                         if let Some(fake) = &self.play {
                             demo::play(

@@ -7,6 +7,7 @@
 pub mod engine;
 pub mod local;
 pub mod plan;
+#[cfg(any(feature = "pretend", debug_assertions))]
 pub mod pretend;
 pub mod remote;
 pub mod store;

@@ -30,9 +30,7 @@ and no longer here; [this is where to find it](#the-old-python-version).
 tens of thousands of files, but hardly anybody has tried it yet. So please start with "Download only", and [report](https://github.com/hschauhan/gosync/issues)
 what goes wrong.
 
-## Try it, without a Google account
-
-The demo has a pretend Drive with made-up files.
+## Install it
 
 ### 1. Install Rust and a C compiler
 
@@ -64,34 +62,28 @@ The Rust in Debian, Ubuntu and Fedora is often too old. Get it from
 The first build downloads the libraries and takes a while: about 5 minutes on a
 fast laptop, longer on an older one. It needs about 1 GB of disk space.
 
-### 3. Start the demo
+### 3. Start it
 
-    ./target/release/gosync --demo
-
-Press the buttons under "Try it out" to add files, edit one on both sides, delete
-a lot, or lose the connection, and watch what GoSync does.
+    ./target/release/gosync
 
 ## Use it with your Google Drive
 
-Google wants every app to have a key. GoSync does not come with one yet, so you
-make your own. It is free, and you do it once.
+Google wants a key for every app. You make your own: it is free, takes a minute,
+and you do it once.
 
-1. Start `./target/release/gosync` and press **Use my own Google key**.
-2. Press **Open Google's page**, and sign in there with the account whose Drive
-   you want to sync. Create a key; if Google asks for a type, choose **Desktop
-   app**. Download the key file (`client_secret_….json`).
-3. Load that file in GoSync. Your browser opens for the sign-in. If it is not the
-   browser you use for Google, click the right one in GoSync. Google warns
-   that it has not verified the app: that is your own key. Continue, and tick the
-   box for Google Drive.
+1. Press **Sign in with Google**, then **Open Google's page**. If that opens in the
+   wrong browser, click the right one in GoSync. Be signed in there with the
+   account whose Drive you want to sync: the key works only with that one.
+2. On Google's page, choose **Desktop app**, accept the terms, and press
+   **Continue**, then **Download JSON**.
+3. GoSync finds the file in your downloads and opens the sign-in. Allow access to
+   Google Drive.
 4. If the Drive API is not switched on for your key, GoSync says so and opens the
    page where you press **Enable**.
-   Wrong key? **Use another key** is on every page of the sign-in.
 5. Answer the questions about what to sync, and press **Start**.
 
-If Google signs you out after seven days, your key is still in testing. Open
-[Audience](https://console.cloud.google.com/auth/audience) at Google and press
-**Publish app**.
+Something wrong? **Use another key** is on every page of the sign-in, and
+**Sign out** lets you start over with another account.
 
 Closing the window leaves GoSync in the tray. To have the command `gosync`
 everywhere, install it to `~/.cargo/bin`:
@@ -188,7 +180,8 @@ anything from `~/.config/gosync`.
 | `crates/gosync-google` | sign-in and Drive API v3 |
 | `crates/gosync-app` | window, tray icon and commands |
 
-The code is formatted with `cargo fmt`. `docs/pictures.sh` makes the pictures
+The code is formatted with `cargo fmt`. A debug build can play with a pretend
+Drive: `cargo run -- --demo`. A release build does not have that. `docs/pictures.sh` makes the pictures
 above.
 
 To build GoSync with a key inside, so that users only have to sign in:

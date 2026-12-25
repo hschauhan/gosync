@@ -1,5 +1,5 @@
 //! Scenes for the pictures on the website: the real window with an account that
-//! does not exist. Only built with `--features pictures`, see
+//! does not exist. Only in debug builds, see
 //! docs/pictures.sh.
 
 use crate::usage::Usage;

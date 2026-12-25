@@ -1,6 +1,7 @@
 //! The window: a sidebar and four pages.
 
 use crate::art::Cloud;
+#[cfg(any(test, debug_assertions))]
 use crate::demo::{DemoOp, OPS};
 use crate::icons::{self, Icon};
 use crate::settings::{Env, Settings, SignedIn, MOST_LANES, THEMES};
@@ -16,6 +17,7 @@ use crate::worker::{describe, Cmd, Phase, View, Wake, Worker};
 use eframe::egui::{self, *};
 use gosync_core::{Action, Deletes, Mode};
 use std::collections::HashSet;
+#[cfg(any(test, debug_assertions))]
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::Receiver;
@@ -62,6 +64,9 @@ pub struct Gui {
     pub own_key: bool,
     /// What has been typed there.
     pub key_text: String,
+    /// When Google's page for making a key was opened. A key file that is newer
+    /// is taken without asking.
+    pub key_wanted: Option<std::time::SystemTime>,
     /// The key files in the downloads, and when they were last looked for.
     pub key_files: Option<(Instant, Vec<crate::welcome::KeyFile>)>,
     /// The folder typed in before the first sync.
@@ -72,6 +77,7 @@ pub struct Gui {
     /// A worker that is ending after signing out.
     pub closing: Option<JoinHandle<()>>,
     /// The folder of the demo, while that is running.
+    #[cfg(any(test, debug_assertions))]
     pub demo_home: Option<PathBuf>,
     /// Asking whether the user really wants to sign out.
     confirm_out: bool,
@@ -242,10 +248,12 @@ impl Gui {
             own_key: false,
             key_text: String::new(),
             key_files: None,
+            key_wanted: None,
             where_to: String::new(),
             open: HashSet::new(),
             big_logo: None,
             closing: None,
+            #[cfg(any(test, debug_assertions))]
             demo_home: None,
             confirm_out: false,
             saved: None,
@@ -278,6 +286,7 @@ impl Gui {
     }
 
     /// Starts the pretend Drive, in a temporary folder.
+    #[cfg(any(test, debug_assertions))]
     pub fn start_demo(&mut self, quick: bool) {
         let home = std::env::temp_dir()
             .join(format!("gosync-demo-{}", std::process::id()));
@@ -292,6 +301,7 @@ impl Gui {
     }
 
     /// Ends the demo and removes its files.
+    #[cfg(any(test, debug_assertions))]
     pub fn leave_demo(&mut self) {
         if let Some(home) = self.demo_home.take() {
             self.worker = None;
@@ -524,36 +534,41 @@ impl Gui {
             }
         }
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-            if self.demo_home.is_none() {
-                let email = self.w().view().about.email.clone();
-                ui.add(
-                    Label::new(
-                        RichText::new(&email).font(bold(13.0)).color(p.text),
-                    )
-                    .truncate(),
+            #[cfg(any(test, debug_assertions))]
+            if self.demo_home.is_some() {
+                return self.demo_corner(ui);
+            }
+            let email = self.w().view().about.email.clone();
+            ui.add(
+                Label::new(
+                    RichText::new(&email).font(bold(13.0)).color(p.text),
                 )
-                .on_hover_text(&email);
-                ui.label(RichText::new("Signed in as").size(12.0).color(p.dim));
-                return;
-            }
-            if ui.button("Leave the demo").clicked() {
-                return self.leave_demo();
-            }
-            ui.label(
-                RichText::new("Pretend Drive, made-up files")
-                    .size(12.0)
-                    .color(p.dim),
-            );
-            Frame::new()
-                .fill(p.accent.gamma_multiply(0.16))
-                .corner_radius(6)
-                .inner_margin(Margin::symmetric(8, 2))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("DEMO").font(bold(11.0)).color(p.accent),
-                    )
-                });
+                .truncate(),
+            )
+            .on_hover_text(&email);
+            ui.label(RichText::new("Signed in as").size(12.0).color(p.dim));
         });
+    }
+
+    /// Says in the sidebar that this is only the demo.
+    #[cfg(any(test, debug_assertions))]
+    fn demo_corner(&mut self, ui: &mut Ui) {
+        let p = pal(ui);
+        if ui.button("Leave the demo").clicked() {
+            return self.leave_demo();
+        }
+        ui.label(
+            RichText::new("Pretend Drive, made-up files")
+                .size(12.0)
+                .color(p.dim),
+        );
+        Frame::new()
+            .fill(p.accent.gamma_multiply(0.16))
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(8, 2))
+            .show(ui, |ui| {
+                ui.label(RichText::new("DEMO").font(bold(11.0)).color(p.accent))
+            });
     }
 
     /// The large coloured card: the state, how far it is, and the main buttons.
@@ -777,6 +792,7 @@ impl Gui {
             });
         }
         // Buttons that play the other side, only in the demo.
+        #[cfg(any(test, debug_assertions))]
         if self.demo_home.is_some() {
             card(ui, |ui| {
                 heading(ui, "Try it out");
@@ -953,7 +969,7 @@ impl Gui {
         self.problem_card(ui);
         let (about, usage, demo) = {
             let v = self.w().view();
-            (v.about.clone(), v.usage_now(), v.demo)
+            (v.about.clone(), v.usage_now(), v.is_demo())
         };
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1044,11 +1060,11 @@ impl Gui {
             }
         });
         if leave {
+            #[cfg(any(test, debug_assertions))]
             if demo {
-                self.leave_demo()
-            } else {
-                self.sign_out()
+                return self.leave_demo();
             }
+            self.sign_out()
         }
     }
 
@@ -1388,6 +1404,7 @@ impl eframe::App for Gui {
 impl Drop for Gui {
     /// Waits until a transfer has been broken off properly.
     fn drop(&mut self) {
+        #[cfg(any(test, debug_assertions))]
         self.leave_demo();
         self.worker = None;
         if let Some(c) = self.closing.take() {
@@ -1863,6 +1880,53 @@ mod tests {
         );
         assert_eq!(names(&e.folder).len(), 5, "the files stay");
         assert!(!e.load_settings().ready && !e.load_settings().two_way);
+    }
+
+    /// No key yet: after Google's page was opened, a new file in the downloads
+    /// is enough.
+    #[test]
+    fn a_new_key_is_picked_up_by_itself() {
+        let (s, open) = google();
+        s.drive.d().add("root", "c.txt", "ccc");
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = env(dir.path(), s.endpoints());
+        e.open = open;
+        let downloads = dir.path().join("Downloads");
+        std::fs::create_dir(&downloads).unwrap();
+        let key = |name: &str| {
+            let text = format!(
+                r#"{{"installed": {{
+                    "client_id": "{name}.apps.googleusercontent.com",
+                    "client_secret": "y"
+                }}}}"#
+            );
+            (downloads.join(format!("client_secret_{name}.json")), text)
+        };
+        let (file, text) = key("old");
+        std::fs::write(&file, text).unwrap();
+        let before = std::time::SystemTime::now() - Duration::from_secs(60);
+        let f = std::fs::File::options().write(true).open(&file).unwrap();
+        f.set_modified(before).unwrap();
+        let mut a = show(
+            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1),
+            dir,
+        );
+        a.click("Sign in with Google");
+        assert!(!a.sees("Waiting for the key file"));
+        a.click("Open Google's page");
+        a.h.run_steps(5);
+        assert!(a.sees("Waiting for the key file"), "took an old key");
+        // half of the file is not taken
+        let (file, text) = key("new");
+        std::fs::write(&file, &text[..30]).unwrap();
+        a.h.run_steps(5);
+        assert!(a.sees("Waiting for the key file"));
+        assert_eq!(a.h.state().problem, "");
+        std::fs::write(&file, text).unwrap();
+        a.until("folders", |g| {
+            g.worker.is_some() && !g.w().view().folders.is_empty()
+        });
+        assert!(e.load_key().unwrap().id.starts_with("new."));
     }
 
     /// Two keys, and a browser that is signed in to Google as somebody else:

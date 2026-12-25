@@ -15,4 +15,5 @@ sha2 = "0.11.3"
 ureq = { version = "3.6.0", features = ["json"] }
 
 [dev-dependencies]
+gosync-core = { path = "../gosync-core", features = ["pretend"] }
 tempfile = "3.27.0"

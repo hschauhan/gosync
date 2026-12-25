@@ -11,12 +11,13 @@ mod browser;
 mod chooser;
 #[cfg(unix)]
 mod control;
+#[cfg(any(test, debug_assertions))]
 mod demo;
 mod drives;
 #[cfg(unix)]
 mod headless;
 mod icons;
-#[cfg(feature = "pictures")]
+#[cfg(debug_assertions)]
 mod scene;
 #[cfg(test)]
 #[path = "../../gosync-google/tests/server/mod.rs"]
@@ -35,9 +36,8 @@ use eframe::egui;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, OnceLock};
 
-pub const USAGE: &str = "usage: gosync [--hidden] [--demo]   the window
+pub const USAGE: &str = "usage: gosync [--hidden]              the window
   --hidden    start in the tray
-  --demo      a pretend Drive with made-up files
 
 without a window:
   gosync login [--key FILE]             sign in, with a browser on any computer
@@ -52,6 +52,9 @@ without a window:
   gosync log                            the latest changes
   gosync logout                         sign out; synced files stay";
 
+/// The demo is for testing GoSync, so only debug builds have it.
+const DEMO: bool = cfg!(debug_assertions);
+
 /// Opens the window, or does what the command line says.
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -61,13 +64,13 @@ fn main() -> eframe::Result {
     }
     if let Some(bad) = args
         .iter()
-        .find(|a| !["--hidden", "--demo"].contains(&a.as_str()))
+        .find(|a| *a != "--hidden" && !(DEMO && *a == "--demo"))
     {
         eprintln!("gosync: unknown option {bad}\n{USAGE}");
         std::process::exit(2);
     }
     let on = |name: &str| args.iter().any(|a| a == name);
-    let (hidden, demo) = (on("--hidden"), on("--demo"));
+    let (hidden, demo) = (on("--hidden"), DEMO && on("--demo"));
     let env = settings::Env::real();
     // The demo touches nothing real, so it may run next to the real thing.
     let _lock = match if demo { Ok(None) } else { env.lock() } {
@@ -162,9 +165,11 @@ fn main() -> eframe::Result {
             {
                 gui.control = control;
             }
+            #[cfg(any(test, debug_assertions))]
             if demo {
                 gui.start_demo(false)
-            } else {
+            }
+            if !demo {
                 gui.resume()
             }
             gui.hide_frames = if hide { 3 } else { 0 };
@@ -172,12 +177,13 @@ fn main() -> eframe::Result {
                 cc.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Visible(true))
             }
-            // For screenshots, for example GOSYNC_SHOW="settings dark"
+            // For pictures, for example GOSYNC_SHOW="settings dark"
+            #[cfg(debug_assertions)]
             for word in std::env::var("GOSYNC_SHOW")
                 .unwrap_or_default()
                 .split_whitespace()
             {
-                #[cfg(feature = "pictures")]
+                #[cfg(debug_assertions)]
                 if let Some(s) = scene::Scene::parse(word) {
                     gui.leave_demo();
                     gui.worker = Some(worker::Worker::scene(s));
