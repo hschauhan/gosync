@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The Google part against a server on this computer that acts like Google,
 //! including its faults.
 

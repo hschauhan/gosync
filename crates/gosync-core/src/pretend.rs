@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A pretend Google Drive in memory, with faults on request.
 //! Used by the tests, and by the app's demo mode.
 

@@ -2,7 +2,7 @@
 name = "gosync-core"
 version = "1.0.0-alpha.1"
 edition = "2021"
-license = "GPL-2.0-or-later"
+license = "MIT OR Apache-2.0"
 description = "The sync engine of GoSync. Knows nothing about Google or any GUI."
 
 [features]

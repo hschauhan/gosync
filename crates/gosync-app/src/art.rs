@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The GoSync cloud in any size, with a dot for the status. The original is
 //! assets/gosync.svg; the pictures beside it are made from that.
 

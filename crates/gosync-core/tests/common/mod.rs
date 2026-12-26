@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A synced folder and a pretend Drive for the tests.
 #![allow(dead_code)]
 

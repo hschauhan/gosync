@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Signing in with Google in the user's own browser (OAuth for desktop apps,
 //! with PKCE). GoSync never sees the password.
 

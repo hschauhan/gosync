@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Demo mode: a pretend Drive with some files, and buttons that make things
 //! happen.
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Random edits on both sides, with crashes, lost connections and edits in
 //! the middle of a pass. Afterwards both sides must match, and nothing the
 //! user wrote and did not delete or replace may be missing.

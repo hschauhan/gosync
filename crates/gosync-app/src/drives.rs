@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The drive in use: Google, or the pretend one of the demo and the tests.
 
 #[cfg(any(test, debug_assertions))]

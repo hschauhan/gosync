@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `Remote` for Google Drive.
 
 use crate::auth::{ask_token, Account, TokenError};

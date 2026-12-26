@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Google sign-in and the parts of the Google Drive API (v3) that GoSync needs.
 
 pub mod auth;

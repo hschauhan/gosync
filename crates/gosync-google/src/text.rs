@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Small text helpers: URL encoding and dates.
 
 /// Makes a text safe for use in a URL.

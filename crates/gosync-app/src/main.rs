@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GoSync keeps a folder on this computer and a Google Drive in step.
 //!
 //! This is the program itself: it reads the command line and opens the window.

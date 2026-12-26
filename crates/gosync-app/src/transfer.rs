@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What is being copied right now, how fast, and how long it will take.
 
 use crate::icons::Icon;

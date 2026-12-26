@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Runs the sync engine on its own thread and tells the window about it.
 
 #[cfg(any(test, debug_assertions))]

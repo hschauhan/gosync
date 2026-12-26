@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Scenes for the pictures on the website: the real window with an account that
 //! does not exist. Only in debug builds, see
 //! docs/pictures.sh.

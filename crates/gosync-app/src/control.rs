@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A private socket through which `gosync status` and the like talk to the
 //! running GoSync, whether that has a window or not. One line with the words of
 //! the command goes in, and one JSON value comes back.

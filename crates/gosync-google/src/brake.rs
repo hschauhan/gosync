@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Keeps the transfers from using up the whole connection.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

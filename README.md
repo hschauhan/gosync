@@ -16,9 +16,6 @@ window, a tray icon, and a mode for servers without a screen.
   deleted files go to the trash.
 - **Works without a window,** for example over ssh on a server.
 
-This is a complete rewrite in Rust. The Python version (2015-2022) is deprecated
-and no longer here; [this is where to find it](#the-old-python-version).
-
 **This is an early version (1.0 alpha).** It has synced a large real Drive with
 tens of thousands of files, but hardly anybody has tried it yet. So please start
 with "Download only", and [report](https://github.com/hschauhan/gosync/issues)
@@ -183,38 +180,30 @@ To build GoSync with a key inside, so that users only have to sign in:
 
     GOSYNC_CLIENT_ID=... GOSYNC_CLIENT_SECRET=... cargo build --release
 
-## The old Python version
+## Thanks
 
-GoSync was a Python program from 2015 to 2022. That version is **deprecated**: it
-is no longer developed, and it has been removed from the main branch. This one is
-a new program, written from scratch in Rust.
+Many thanks to the two developers who helped GoSync in its earlier years:
 
-The old code is still in the branch
-[`python-0.x`](https://github.com/hschauhan/gosync/tree/python-0.x):
-
-    git clone -b python-0.x https://github.com/hschauhan/gosync.git gosync-python
-
-or, if you have cloned GoSync already:
-
-    git switch python-0.x      # and back: git switch master
-
-Many thanks to the two developers who helped with the Python version:
-
-- [Alain Robillard](https://github.com/arentoine), who wrote a large part of it
-- [Elichai Turkel](https://github.com/elichai), who corrected the instructions
+- [Alain Robillard](https://github.com/arentoine)
+- [Elichai Turkel](https://github.com/elichai)
 
 ## No warranty and license
 
 **NO WARRANTY.** This is alpha software, provided "as is", without warranty of any
 kind. To the extent permitted by law, the developers are not liable for any
-damages, including loss of data. See sections 11 and 12 of the
-[GNU GPL, version 2](LICENSE).
+damages, including loss of data. The two licenses below say the same in more
+detail.
 
-Some libraries GoSync uses (winit, glutin) are under the Apache License 2.0, which
-fits GPL version 3 but not version 2. So the source code is "version 2 or later",
-and built programs that are passed on are under version 3 or later.
+**License.** GoSync is free software. You can use it under either of these two
+licenses, whichever you prefer:
 
-The Noto Sans fonts in `assets/fonts` are under the SIL Open Font License, see `OFL.txt` there.
+- [MIT license](LICENSE-MIT)
+- [Apache License, version 2.0](LICENSE-APACHE)
 
-GPL version 2 or later, see `LICENSE`.
-Copyright (c) 2015 - 2026 Himanshu Chauhan
+The Noto Sans fonts in `assets/fonts` are under the SIL Open Font License, see
+`OFL.txt` there.
+
+**Contributions.** Unless you say otherwise, whatever you send for GoSync is
+under both licenses as well, without any further conditions.
+
+Copyright (c) 2026 Himanshu Chauhan

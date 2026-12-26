@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The window: a sidebar and four pages.
 
 use crate::art::Cloud;
@@ -1329,10 +1332,7 @@ impl Gui {
         });
         card(ui, |ui| {
             heading(ui, &format!("GoSync {}", env!("CARGO_PKG_VERSION")));
-            dim(
-                ui,
-                "By Himanshu Chauhan. Free software, GPL version 2 or later.",
-            );
+            dim(ui, "By Himanshu Chauhan. Free software: MIT or Apache 2.0.");
             ui.hyperlink_to(
                 RichText::new("GoSync on GitHub").color(p.accent),
                 "https://github.com/hschauhan/GoSync",
@@ -1905,11 +1905,11 @@ mod tests {
             dir,
         );
         assert!(a.sees("NO WARRANTY"));
-        a.click("License: GNU GPL, version 2 or later");
+        a.click("License: MIT or Apache 2.0");
         let opened = opened.lock().unwrap();
         assert_eq!(
             *opened,
-            ["https://www.gnu.org/licenses/old-licenses/gpl-2.0.html"]
+            ["https://github.com/hschauhan/gosync#no-warranty-and-license"]
         );
     }
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Colours, fonts and the small widgets that give GoSync its look.
 
 use crate::icons::{self, Icon};

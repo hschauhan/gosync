@@ -2,7 +2,7 @@
 name = "gosync-google"
 version = "1.0.0-alpha.1"
 edition = "2021"
-license = "GPL-2.0-or-later"
+license = "MIT OR Apache-2.0"
 description = "Google sign-in and the Google Drive API v3 for GoSync"
 
 [dependencies]

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GoSync without a window: the commands for a terminal.
 
 use crate::control::{call, Control, Status};

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Picks a key file. Drawn by GoSync, because many small Linux and FreeBSD
 //! desktops have no file dialog that a program could ask for.
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deciding what to do. Pure functions: nothing here touches a disk or a
 //! network.
 //!

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A stand-in for Google on this computer: sign-in and Drive v3, on top of the
 //! pretend Drive, with trouble on request.
 

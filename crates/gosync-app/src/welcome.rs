@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Before the first sync: signing in, the user's own key, and choosing folders.
 
 use crate::art::Cloud;
@@ -180,10 +183,10 @@ pub fn free_space(folder: &Path) -> Option<u64> {
         .and_then(|p| fs4::available_space(p).ok())
 }
 
-/// What sections 11 and 12 of the licence say, in a small box at the bottom of
+/// That there is no warranty, and the licence, in a small box at the bottom of
 /// the page, or after its end if the page is longer than the window.
 pub fn disclaimer(ui: &mut Ui) {
-    let link = "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html";
+    let link = "https://github.com/hschauhan/gosync#no-warranty-and-license";
     let p = pal(ui);
     // The height is known from the last frame.
     let id = Id::unique("disclaimer");
@@ -213,7 +216,7 @@ pub fn disclaimer(ui: &mut Ui) {
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.label(text);
         ui.hyperlink_to(
-            RichText::new("License: GNU GPL, version 2 or later")
+            RichText::new("License: MIT or Apache 2.0")
                 .size(12.0)
                 .color(p.dim)
                 .underline(),

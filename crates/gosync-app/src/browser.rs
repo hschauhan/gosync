@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The browsers on this computer. The default one is not always the one where
 //! the user is signed in to Google.
 

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GoSync's sync engine.
 //!
 //! Every pass compares three things: the local folder, Google Drive, and a

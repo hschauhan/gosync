@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The address on this computer that Google sends the browser back to.
 //!
 //! It keeps answering for as long as GoSync runs. A page that is loaded again,

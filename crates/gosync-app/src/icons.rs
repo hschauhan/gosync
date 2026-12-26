@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Icons drawn as lines, so that they look the same on every system.
 
 use eframe::egui::*;
