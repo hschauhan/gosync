@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GoSync
+GenericName=Google Drive Sync
+Comment=Keep Google Drive in sync with this computer
+Exec=gosync
+Icon=gosync
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=google;drive;cloud;sync;
+StartupWMClass=gosync

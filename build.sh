@@ -124,19 +124,9 @@ install_files() {
     done
     mkdir -p "$icons/scalable/apps"
     cp assets/gosync.svg "$icons/scalable/apps/gosync.svg"
-    cat > "$menu/gosync.desktop" <<END
-[Desktop Entry]
-Type=Application
-Name=GoSync
-GenericName=Google Drive Sync
-Comment=Keep Google Drive in sync with this computer
-Exec="$program"
-Icon=gosync
-Terminal=false
-Categories=Network;FileTransfer;
-Keywords=google;drive;cloud;sync;
-StartupWMClass=gosync
-END
+    # The whole path, because ~/.local/bin is not in every PATH.
+    sed "s,^Exec=.*,Exec=\"$program\"," assets/gosync.desktop \
+        > "$menu/gosync.desktop"
     refresh
 }
 
