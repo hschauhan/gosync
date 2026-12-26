@@ -23,6 +23,22 @@ what goes wrong. There is [no warranty](#no-warranty-and-license).
 
 ## Install it
 
+**The easy way:** download the package for your system from the
+[release page](https://github.com/hschauhan/gosync/releases), then run this in
+the folder where it is. The package installs everything GoSync needs, and puts
+it into your menu, under **Internet**.
+
+| System | Command |
+|---|---|
+| FreeBSD 15 | `pkg install ./gosync-*.pkg` (as root) |
+| Debian, Ubuntu, Linux Mint | `sudo apt install ./gosync_*_amd64.deb` |
+| Fedora | `sudo dnf install ./gosync-*.x86_64.rpm` |
+
+The packages are for 64-bit Intel and AMD computers. Everywhere else, and for the
+newest code, build it yourself:
+
+## Build it yourself
+
 ### 1. Install Rust and a C compiler
 
 GoSync needs **Rust 1.95 or later**.
@@ -44,14 +60,14 @@ The Rust in Debian, Ubuntu and Fedora is often too old. Get it from
 
 `rustc --version` shows which one you have.
 
-### 2. Install GoSync
+### 2. Build and install GoSync
 
     git clone https://github.com/hschauhan/gosync.git
     cd gosync
     ./build.sh --install
 
-This builds GoSync and puts it into your menu, under **Internet**. The first time
-takes a while: about 5 minutes on a fast laptop, longer on an older one. It needs
+If you have installed the package, remove that first. This builds GoSync and puts
+it into your menu, under **Internet**. The first time takes a while: about 5 minutes on a fast laptop, longer on an older one. It needs
 about 1 GB of disk space.
 
 | | |
