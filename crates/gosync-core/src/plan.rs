@@ -845,20 +845,23 @@ pub fn plan(
             }
             State::At(at) if *at == path && !here => {
                 out.deletions += 1;
-                match view.children.get(&b.id) {
-                    None => folders.push(TrashRemote { id, path }),
+                // System files are only on Drive and go with the folder.
+                let kids: Vec<&String> = view
+                    .children
+                    .get(&b.id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|k| !mirror[*k].is_system_file())
+                    .collect();
+                let new = |k: &&String| {
+                    base.path_of.get(*k).is_none_or(|was| parent(was) != path)
+                };
+                if kids.is_empty() {
+                    folders.push(TrashRemote { id, path })
+                } else if kids.iter().any(new) {
                     // Something new, or moved in from elsewhere: the folder is
                     // still in use.
-                    Some(kids)
-                        if kids.iter().any(|k| {
-                            base.path_of
-                                .get(k)
-                                .is_none_or(|was| parent(was) != path)
-                        }) =>
-                    {
-                        folders.push(Forget { id, path })
-                    }
-                    Some(_) => {}
+                    folders.push(Forget { id, path })
                 }
             }
             _ => {}

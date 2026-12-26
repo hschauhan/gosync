@@ -35,6 +35,14 @@ pub struct RemoteFile {
     pub trashed: bool,
 }
 
+impl RemoteFile {
+    /// A file such as Thumbs.db, which is never synced. Nobody misses it when
+    /// its folder is deleted.
+    pub fn is_system_file(&self) -> bool {
+        self.kind == Kind::File && crate::local::ignored(&self.name)
+    }
+}
+
 /// What can go wrong with a request, sorted by what to do about it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteError {
@@ -113,7 +121,8 @@ pub trait Remote {
     fn changes(&mut self, token: &str) -> Result<Changes>;
     /// One item, as it is at this moment.
     fn get(&mut self, id: &str) -> Result<RemoteFile>;
-    /// True if the folder holds anything that is not in the trash.
+    /// True if the folder holds anything that is not in the trash. System files
+    /// do not count, see `RemoteFile::is_system_file`.
     fn has_children(&mut self, id: &str) -> Result<bool>;
     /// Goes on after what is in the file already. What arrived stays there if
     /// this fails.

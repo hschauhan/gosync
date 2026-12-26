@@ -308,7 +308,9 @@ impl Remote for Fake {
 
     fn has_children(&mut self, id: &str) -> Result<bool> {
         self.call(false, |d| {
-            Ok(d.live().iter().any(|f| f.parent.as_deref() == Some(id)))
+            Ok(d.live().iter().any(|f| {
+                f.parent.as_deref() == Some(id) && !f.is_system_file()
+            }))
         })
     }
 

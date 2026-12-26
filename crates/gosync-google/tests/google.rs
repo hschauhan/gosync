@@ -209,6 +209,25 @@ fn key_files() {
 }
 
 /// Everything GoSync does with a Drive, over a connection that keeps failing.
+/// Before a folder goes to the trash, only real files in it count.
+#[test]
+fn system_files_do_not_count_as_children() {
+    let s = Server::start();
+    let folder = {
+        let mut d = s.drive.d();
+        let f = d.mkdir("root", "photos");
+        // More than one page of the server's answer.
+        for _ in 0..9 {
+            d.add(&f, "Thumbs.db", "small pictures");
+        }
+        f
+    };
+    let mut g = drive(&s);
+    assert!(!g.has_children(&folder).unwrap());
+    s.drive.d().add(&folder, "real.txt", "real");
+    assert!(g.has_children(&folder).unwrap());
+}
+
 fn whole_sync(trouble: u64) {
     let s = Server::start();
 

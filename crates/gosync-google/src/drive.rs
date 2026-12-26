@@ -433,9 +433,8 @@ impl Google {
         self.json::<Item>(method, url, body).map(Into::into)
     }
 
-    /// All files that match a search, page by page. With a size of 1 only the
-    /// first page, to find out whether there is any.
-    fn list(&mut self, what: &str, size: u32) -> Result<Vec<RemoteFile>> {
+    /// All files that match a search, page by page.
+    fn list(&mut self, what: &str) -> Result<Vec<RemoteFile>> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Page {
@@ -449,10 +448,9 @@ impl Google {
         loop {
             let fields =
                 format!("nextPageToken,incompleteSearch,files({FIELDS})");
-            let size_s = size.to_string();
             let mut q = vec![
                 ("q", what),
-                ("pageSize", &size_s),
+                ("pageSize", "1000"),
                 ("spaces", "drive"),
                 ("fields", &fields),
             ];
@@ -469,7 +467,7 @@ impl Google {
             }
             out.extend(p.files.into_iter().map(RemoteFile::from));
             next = p.next_page_token;
-            if next.is_none() || size == 1 {
+            if next.is_none() {
                 return Ok(out);
             }
         }
@@ -698,7 +696,7 @@ impl Remote for Google {
     }
 
     fn list_all(&mut self) -> Result<Vec<RemoteFile>> {
-        self.list("trashed = false", 1000)
+        self.list("trashed = false")
     }
 
     fn changes(&mut self, token: &str) -> Result<Changes> {
@@ -779,8 +777,9 @@ impl Remote for Google {
     }
 
     fn has_children(&mut self, id: &str) -> Result<bool> {
-        self.list(&format!("'{id}' in parents and trashed = false"), 1)
-            .map(|l| !l.is_empty())
+        // The whole list: the first item may be a system file.
+        self.list(&format!("'{id}' in parents and trashed = false"))
+            .map(|l| l.iter().any(|f| !f.is_system_file()))
     }
 
     fn download(&mut self, id: &str, to: &mut File) -> Result<()> {

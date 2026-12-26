@@ -248,6 +248,46 @@ fn link_in_place_of_a_folder_deletes_nothing() {
     assert!(r.done.is_empty() && r.issues.len() == 1, "{r:?}");
 }
 
+/// Such files are never synced, so they are only on Drive. They must not bring
+/// a deleted folder back.
+#[test]
+fn system_files_do_not_keep_a_deleted_folder() {
+    let w = synced();
+    w.write("photos/inner/x.txt", "x");
+    w.write("photos/y.txt", "y");
+    sync(&w);
+    let (top, inner) = (w.id("photos"), w.id("photos/inner"));
+    let thumbs = w.drive.d().add(&inner, "Thumbs.db", "small pictures");
+    w.drive.d().add(&top, ".DS_Store", "window");
+    sync(&w);
+    assert!(!w.at("photos/.DS_Store").exists());
+
+    fs::remove_dir_all(w.at("photos")).unwrap();
+    let r = sync(&w);
+    assert!(
+        !r.done.iter().any(|a| matches!(a, Action::Download { .. })),
+        "{r:?}"
+    );
+    assert!(!w.at("photos").exists());
+    let d = w.drive.d();
+    assert!(d.in_trash(&top) && d.in_trash(&inner) && d.in_trash(&thumbs));
+}
+
+/// A real file that is new on Drive still keeps the folder.
+#[test]
+fn a_new_file_beside_system_files_keeps_the_folder() {
+    let w = synced();
+    w.write("photos/y.txt", "y");
+    sync(&w);
+    let top = w.id("photos");
+    w.drive.d().add(&top, "Thumbs.db", "small pictures");
+    let new = w.drive.d().add(&top, "new.txt", "from the phone");
+    fs::remove_dir_all(w.at("photos")).unwrap();
+    sync(&w);
+    assert!(!w.drive.d().in_trash(&new));
+    assert_eq!(w.read("photos/new.txt"), "from the phone");
+}
+
 #[test]
 fn moved_out_of_my_drive_is_left_alone() {
     let w = synced();
