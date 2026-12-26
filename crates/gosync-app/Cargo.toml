@@ -22,6 +22,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+libc = "0.2"
 ksni = { version = "0.3.9", features = ["blocking"] }
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

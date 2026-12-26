@@ -1688,6 +1688,7 @@ dependencies = [
  "gosync-google",
  "image",
  "ksni",
+ "libc",
  "notify-rust",
  "open",
  "serde",

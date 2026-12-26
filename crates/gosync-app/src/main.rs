@@ -20,6 +20,8 @@ mod drives;
 #[cfg(unix)]
 mod headless;
 mod icons;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod needs;
 #[cfg(debug_assertions)]
 mod scene;
 #[cfg(test)]
@@ -102,6 +104,11 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
     };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(text) = needs::missing() {
+        needs::say(&text);
+        std::process::exit(1);
+    }
     #[cfg(unix)]
     let control = if demo {
         None
@@ -125,7 +132,7 @@ fn main() -> eframe::Result {
             }),
         ..Default::default()
     };
-    eframe::run_native(
+    let end = eframe::run_native(
         "GoSync",
         options,
         Box::new(move |cc| {
@@ -221,5 +228,11 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(gui))
         }),
-    )
+    );
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Err(e) = &end {
+        needs::say(&needs::failed(&e.to_string()));
+        std::process::exit(1);
+    }
+    end
 }
