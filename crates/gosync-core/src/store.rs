@@ -115,7 +115,20 @@ impl Store {
         // FULL: what was recorded must still be there after a power cut.
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         db.execute_batch(SCHEMA)?;
-        Ok(Store { db })
+        let s = Store { db };
+        // Older versions noted a file just before it got its name, and naming
+        // it counts as a change now. Without this, all files would be read
+        // once more after the update.
+        if s.meta("change_times")?.is_none() {
+            let tx = s.db.unchecked_transaction()?;
+            tx.execute(
+                "UPDATE base SET checked_ns = checked_ns + 1000000000",
+                [],
+            )?;
+            put_meta(&tx, "change_times", "1")?;
+            tx.commit()?;
+        }
+        Ok(s)
     }
 
     /// A single value, if it was ever set.

@@ -1096,3 +1096,116 @@ fn new_folders_do_not_hold_up_the_files() {
         "{done:?}"
     );
 }
+
+/// Gives a file this content, but the size and time of before.
+#[cfg(unix)]
+fn sneak(w: &World, path: &str, data: &str) {
+    let time = fs::metadata(w.at(path)).unwrap().modified().unwrap();
+    assert_eq!(w.read(path).len(), data.len());
+    let new = w.dir.path().join("elsewhere");
+    fs::write(&new, data).unwrap();
+    let f = fs::File::options().write(true).open(&new).unwrap();
+    f.set_modified(time).unwrap();
+    fs::rename(new, w.at(path)).unwrap();
+}
+
+/// Lets all files be old enough to be trusted without reading them again.
+#[cfg(unix)]
+fn aged() -> World {
+    let w = synced();
+    for p in ["a.txt", "z.txt", "docs/b.txt", "docs/c.txt"] {
+        let f = fs::File::options().write(true).open(w.at(p)).unwrap();
+        f.set_modified(
+            std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_700_000_000),
+        )
+        .unwrap();
+    }
+    sync(&w);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    w
+}
+
+#[cfg(unix)]
+#[test] // two files of the same size and time that swap their names
+fn a_change_with_the_old_time_is_noticed() {
+    let w = aged();
+    fs::rename(w.at("a.txt"), w.at("t")).unwrap();
+    fs::rename(w.at("z.txt"), w.at("a.txt")).unwrap();
+    fs::rename(w.at("t"), w.at("z.txt")).unwrap();
+    let print = gosync_core::local::fingerprint(&w.folder());
+    sneak(&w, "docs/b.txt", "new");
+    assert_ne!(print, gosync_core::local::fingerprint(&w.folder()));
+    sync(&w);
+    assert_eq!(w.read("docs/b.txt"), "new");
+    assert_eq!(
+        (w.read("a.txt"), w.read("z.txt")),
+        ("zzz".into(), "aaa".into())
+    );
+    same(&w);
+}
+
+#[cfg(unix)]
+#[test] // the same, just before the version from Drive would replace it
+fn a_change_with_the_old_time_is_not_replaced() {
+    let w = aged();
+    let id = w.id("a.txt");
+    w.drive.d().edit(&id, b"theirs");
+    let mut e = w.engine();
+    let (root, mut done) = (w.folder(), false);
+    let other = w.dir.path().join("elsewhere");
+    let time = fs::metadata(w.at("a.txt")).unwrap().modified().unwrap();
+    // As soon as the download has begun.
+    e.crash = Some(Box::new(move || {
+        let loading = fs::read_dir(root.join(".gosync/tmp"))
+            .is_ok_and(|mut d| d.next().is_some());
+        if loading && !done {
+            done = true;
+            fs::write(&other, "new").unwrap();
+            let f = fs::File::options().write(true).open(&other).unwrap();
+            f.set_modified(time).unwrap();
+            fs::rename(&other, root.join("a.txt")).unwrap();
+        }
+        false
+    }));
+    e.sync().unwrap();
+    drop(e);
+    sync(&w);
+    sync(&w);
+    let all: Vec<_> = w.tree().into_values().flatten().collect();
+    assert!(
+        all.contains(&"new".into()) && all.contains(&"theirs".into()),
+        "{all:?}"
+    );
+    same(&w);
+}
+
+#[cfg(unix)]
+#[test] // the caution must not cost a second reading of a large Drive
+fn downloads_are_not_read_again() {
+    let w = World::new();
+    for i in 0..20 {
+        w.drive.d().add("root", &format!("{i}.txt"), "text");
+    }
+    for _ in 0..2 {
+        let mut e = w.engine();
+        e.sync().unwrap();
+        assert_eq!(e.looking.get().files, 0, "read again");
+    }
+    // A record from an older version was made just before the last rename.
+    let db =
+        rusqlite::Connection::open(w.dir.path().join("record.db")).unwrap();
+    db.execute_batch(
+        "DELETE FROM meta WHERE key='change_times';
+        UPDATE base SET checked_ns = checked_ns - 300000000;",
+    )
+    .unwrap();
+    drop(db);
+    let mut e = w.engine();
+    e.sync().unwrap();
+    assert_eq!(
+        e.looking.get().files,
+        0,
+        "everything is read after an update"
+    );
+}

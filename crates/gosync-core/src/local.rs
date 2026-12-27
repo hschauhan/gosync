@@ -63,6 +63,24 @@ pub fn mtime_ns(m: &Metadata) -> i64 {
     }
 }
 
+/// When anything about a file was last changed, also its name, its time or
+/// the file behind the name. No program can set this back. 0 if the system
+/// does not tell.
+pub fn touched_ns(m: &Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        m.ctime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(m.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        0
+    }
+}
+
 /// Whether files with this name are never synced.
 pub fn ignored(name: &str) -> bool {
     IGNORED.contains(&name)
@@ -163,7 +181,7 @@ pub fn fingerprint(root: &Path) -> u64 {
             if m.is_dir() {
                 walk(&e.path(), false, h)
             } else {
-                (m.len(), mtime_ns(&m)).hash(h)
+                (m.len(), mtime_ns(&m), touched_ns(&m)).hash(h)
             }
             0u8.hash(h);
         }
@@ -235,9 +253,11 @@ fn walk(
             let (size, mtime) = (meta.len(), mtime_ns(&meta));
             // Same size and time as before, and the file was already at rest
             // when that was noted. If it had just been written, it could have
-            // changed again within the same tick of the clock.
+            // changed again within the same tick of the clock. Size and time
+            // alone are not enough: another file can have the same.
+            let touched = touched_ns(&meta);
             let settled = |s: u64, m: i64, c: i64| {
-                s == size && m == mtime && mtime < c - FRESH_NS
+                s == size && m == mtime && mtime < c - FRESH_NS && touched <= c
             };
             // The checksum, if there is no need to read the file.
             let known = match base.by_path.get(&path) {

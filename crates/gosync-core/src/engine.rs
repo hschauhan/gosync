@@ -1241,6 +1241,7 @@ impl<R: Remote> Engine<R> {
             m.is_file()
                 && m.len() == seen.size
                 && local::mtime_ns(&m) == seen.mtime_ns
+                && local::touched_ns(&m) <= seen.checked_ns
         })
     }
 
@@ -1608,7 +1609,7 @@ impl<R: Remote> Engine<R> {
             );
         }
         let m = fs::metadata(tmp)?;
-        let entry = LocalEntry {
+        let mut entry = LocalEntry {
             is_dir: false,
             md5: md5.clone(),
             size: m.len(),
@@ -1628,6 +1629,8 @@ impl<R: Remote> Engine<R> {
             None if !rename_new(tmp, &self.full(path))? => return Ok(Changed),
             None => {}
         }
+        // The new name counts as a change, but it was ours.
+        entry.checked_ns = local::now_ns();
         self.step()?;
         self.agree(&known.id, path, md5, &entry)?;
         Ok(Done)
