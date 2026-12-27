@@ -656,7 +656,15 @@ fn many() {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(700 * (round as u64 + 1)));
+        // Once while it still looks around, and then in the middle of the
+        // work, however long a busy computer takes to get there.
+        let begin = Instant::now();
+        while round > 0 && done(&w) == before {
+            assert!(begin.elapsed().as_secs() < w.patience, "it never began");
+            std::thread::sleep(Duration::from_millis(5))
+        }
+        let more = if round == 0 { 700 } else { 60 * round as u64 };
+        std::thread::sleep(Duration::from_millis(more));
         w.kill();
         // It had begun, and there was more to do.
         let begun = done(&w) != before;
