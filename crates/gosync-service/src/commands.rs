@@ -317,15 +317,6 @@ fn show(s: &Status, io: &Io) -> i32 {
             s.waiting_deletions
         ))
     }
-    match s.state.as_str() {
-        "signed-out" if s.window => {
-            io.say("\nNeeds you: please sign in, in the GoSync window")
-        }
-        "setup" if s.window => io.say(
-            "\nNeeds you: please choose what to sync, in the GoSync window",
-        ),
-        _ => {}
-    }
     if !s.account.is_empty() {
         io.say(&format!(
             "\n{}   {}   {}",
@@ -343,7 +334,7 @@ fn show(s: &Status, io: &Io) -> i32 {
 
 /// Starts gosyncd, unless GoSync is running. It lives on when the terminal is
 /// closed.
-fn wake(env: &Env) -> Result<(), String> {
+pub fn wake(env: &Env) -> Result<(), String> {
     let gone = |e: &io::Error| {
         use io::ErrorKind::{ConnectionRefused, NotFound};
         [NotFound, ConnectionRefused].contains(&e.kind())
@@ -391,10 +382,16 @@ fn wake(env: &Env) -> Result<(), String> {
     Err(format!("gosyncd did not start. See {}", log.display()))
 }
 
-/// `gosync quit`: waits until it has ended, so that it can be started again at
-/// once.
+/// `gosync quit`
 fn quit(env: &Env, io: &Io) -> Result<(), String> {
-    ask(env, io, &["quit"])?;
+    end(env)?;
+    io.say("GoSync has ended.");
+    Ok(())
+}
+
+/// Ends gosyncd, and waits until it has, so that another can start at once.
+pub fn end(env: &Env) -> Result<(), String> {
+    call(env, &["quit"]).map_err(|e| unreachable(&e))?;
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_secs(60) {
         // The socket goes first, and the lock when everything is closed.
@@ -501,11 +498,6 @@ fn choices(env: &Env) -> Result<Choices, String> {
 fn setup(env: &Env, io: &Io) -> Result<(), String> {
     let status = call(env, &["status"]).map_err(|e| unreachable(&e))?;
     let email = status["account"].as_str().unwrap_or_default();
-    if status["window"] == true {
-        return Err(
-            "GoSync is running with a window. Please choose there.".into()
-        );
-    }
     if email.is_empty() {
         return Err("please sign in first: gosync login".into());
     }

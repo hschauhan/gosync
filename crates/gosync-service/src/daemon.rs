@@ -8,6 +8,7 @@
 use crate::account::{look, Answer};
 use crate::control::Control;
 use crate::link::read;
+use crate::mirror::{Bell, Beside};
 use crate::settings::{Env, Settings, SignedIn};
 use crate::switch::Switch;
 use crate::worker::{describe, Handle, Phase, Worker};
@@ -17,8 +18,8 @@ use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 /// Sends a line to the front end.
 type Tell<'a> = &'a dyn Fn(Value) -> io::Result<()>;
@@ -29,10 +30,13 @@ pub struct Daemon {
     state: Mutex<State>,
     /// Somebody is signing in. The next one has to wait.
     signing: Mutex<()>,
-    /// Locked after `state`, if both are needed.
+    /// Whoever needs more than one lock takes them in this order: `state`,
+    /// `switch`, and then the view of the worker.
     switch: Mutex<Switch>,
     /// The demo leaves nothing behind.
     demo: bool,
+    /// Rings at every change.
+    pub bell: Arc<Bell>,
 }
 
 #[derive(Default)]
@@ -41,6 +45,10 @@ struct State {
     worker: Option<Worker>,
     /// Goes up with every new worker.
     turn: usize,
+    /// As on the disk.
+    saved: Settings,
+    /// The name of the user's own key.
+    key: Option<String>,
 }
 
 impl Daemon {
@@ -54,17 +62,44 @@ impl Daemon {
         set(None);
         st.worker = None; // ends before the new one opens the same record
         st.turn += 1;
+        st.saved = self.env.load_settings();
+        st.key = self.env.load_key().map(|k| k.id);
         if let Some(who) = self.env.load_account() {
-            let s = self.env.load_settings();
+            let s = st.saved.clone();
             // Without choices nothing is synced anyway, and the list of folders
             // is needed for them.
             let stopped = s.ready && self.switch().stopped;
-            let w =
-                Worker::google(&self.env, &who, &s, stopped, Arc::new(|| {}));
-            w.view().headless = true;
+            let bell = self.bell.clone();
+            let ring = Arc::new(move || bell.ring());
+            let w = Worker::google(&self.env, &who, &s, stopped, ring);
             set(Some(w.handle()));
             st.worker = Some(w);
         }
+        drop(st);
+        self.bell.ring()
+    }
+
+    /// What a window shows beside the view of the worker, and that.
+    pub fn picture(&self) -> (Beside, Option<Handle>) {
+        let st = self.state();
+        let b = Beside {
+            turn: st.turn,
+            can_sign_in: st.key.is_some() || ClientKey::builtin().is_some(),
+            key: st.key.clone(),
+            theme: st.saved.theme.clone(),
+            browser: st.saved.browser.clone(),
+            shows: 0,
+        };
+        (b, st.worker.as_ref().map(|w| w.handle()))
+    }
+
+    /// Keeps how the window looks.
+    pub fn looks(&self, theme: String, browser: String) -> Result<(), String> {
+        let mut st = self.state();
+        (st.saved.theme, st.saved.browser) = (theme, browser);
+        self.env
+            .save_settings(&st.saved)
+            .map_err(|e| format!("the settings could not be saved: {e}"))
     }
 
     /// Whether it syncs or waits.
@@ -103,15 +138,25 @@ impl Daemon {
         tell: Tell,
         set: impl Fn(Option<Handle>),
     ) -> Result<Value, String> {
-        let _one = self
-            .signing
-            .try_lock()
-            .map_err(|_| "Somebody is signing in already.")?;
+        // One that was just given up needs a moment to end.
+        let begin = Instant::now();
+        let _one = loop {
+            match self.signing.try_lock() {
+                Ok(l) => break l,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(_) if begin.elapsed() > Duration::from_secs(3) => {
+                    return Err("Somebody is signing in already.".into())
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
         let env = &self.env;
         if !key.is_null() {
             let key: ClientKey = serde_json::from_value(key.clone())
                 .map_err(|_| "This is not a key from Google")?;
-            env.save_key(&key).map_err(|e| e.to_string())?
+            env.save_key(&key).map_err(|e| e.to_string())?;
+            self.state().key = Some(key.id);
+            self.bell.ring()
         }
         let key = env.load_key().or_else(ClientKey::builtin).ok_or(NO_KEY)?;
 
@@ -147,14 +192,19 @@ impl Daemon {
         {
             return Err(format!(
                 "you signed in as {}, but the synced folder belongs to {}. To \
-                    change accounts, run first: gosync logout",
+                    change accounts, sign out first",
                 who.email, before.email
             ));
         }
         env.save_account(&who)
             .map_err(|e| format!("the sign-in could not be saved: {e}"))?;
         self.renew(&set);
-        Ok(json!({"email": who.email, "ready": env.load_settings().ready}))
+        let st = self.state();
+        Ok(json!({
+            "email": who.email,
+            "ready": st.saved.ready,
+            "turn": st.turn,
+        }))
     }
 
     /// Signed in. Now waits until the key may use Drive.
@@ -168,6 +218,8 @@ impl Daemon {
         loop {
             match look(account.clone(), self.env.google.clone()) {
                 Answer::Yes(who) => return Ok(who),
+                // A lost connection is no reason to start over.
+                Answer::No(_) if told => {}
                 Answer::No(e) => return Err(e),
                 Answer::DriveOff(a) => {
                     if !told {
@@ -201,10 +253,11 @@ impl Daemon {
             set(None);
             st.worker = None;
             st.turn += 1;
-            env.save_settings(&env.load_settings().without_account())
-                .map_err(|e| e.to_string())?;
+            st.saved = st.saved.clone().without_account();
+            env.save_settings(&st.saved).map_err(|e| e.to_string())?;
             env.forget(&who.email);
         }
+        self.bell.ring();
         gosync_google::auth::sign_out(&who.account, &env.google);
         Ok(json!("Signed out. The synced files stay on this computer."))
     }
@@ -216,12 +269,19 @@ const NO_KEY: &str =
 https://console.cloud.google.com/auth/clients, download its file, and run:
   gosync login --key FILE";
 
+/// Between two looks at the state.
+pub const CALM: Duration =
+    Duration::from_millis(if cfg!(any(test, feature = "pretend")) {
+        5
+    } else {
+        100
+    });
+
 /// What has been said in the log about a worker.
 struct Heard {
     turn: usize,
     logged: usize,
     state: String,
-    saved: Settings,
 }
 
 /// Runs until it is told to stop. What happens goes to `say`, for the log of a
@@ -247,8 +307,9 @@ pub fn run(
             Switch::load(env)
         }),
         demo,
+        bell: Default::default(),
     });
-    let control = Control::open(env, Some(daemon.clone()))
+    let control = Control::open(env, daemon.clone())
         .map_err(|e| format!("{}: {e}", env.data.display()))?;
     #[cfg(any(test, feature = "pretend", debug_assertions))]
     let home = std::env::temp_dir()
@@ -261,7 +322,6 @@ pub fn run(
                 home.clone(),
                 Arc::new(|| {}),
             );
-            w.view().headless = true;
             control.set(Some(w.handle()));
             daemon.state().worker = Some(w);
         }
@@ -273,19 +333,15 @@ pub fn run(
         turn: usize::MAX,
         logged: 0,
         state: String::new(),
-        saved: env.load_settings(),
     };
+    let mut rung = 0;
     while !control.stop.load(Relaxed) && !stop.load(Relaxed) {
         for l in daemon.news(&mut heard, demo) {
             say(&l)
         }
-        std::thread::sleep(Duration::from_millis(
-            if cfg!(any(test, feature = "pretend")) {
-                5
-            } else {
-                500
-            },
-        ));
+        // Many changes at once are one. And a signal does not ring.
+        std::thread::sleep(CALM);
+        daemon.bell.wait(&mut rung, Duration::from_secs(1));
     }
     // What was changed in the last moment.
     for l in daemon.news(&mut heard, demo) {
@@ -307,18 +363,17 @@ impl Daemon {
     /// changed settings.
     fn news(&self, h: &mut Heard, demo: bool) -> Vec<String> {
         // Held all the time: nobody may sign out between looking and saving.
-        let st = self.state();
+        let mut st = self.state();
         let mut lines = vec![];
         if h.turn != st.turn {
             (h.turn, h.logged) = (st.turn, 0);
-            h.saved = self.env.load_settings();
             h.state.clear();
             if st.worker.is_none() {
                 lines.push("Waiting for a sign-in: gosync login".into())
             }
         }
         let Some(w) = &st.worker else { return lines };
-        let mut now = h.saved.clone();
+        let mut now = st.saved.clone();
         {
             let v = w.view();
             let new = (v.logged - h.logged).min(v.events.len());
@@ -345,11 +400,11 @@ impl Daemon {
                 v.keep(&mut now)
             }
         }
-        if now != h.saved {
+        if now != st.saved {
             if let Err(e) = self.env.save_settings(&now) {
                 lines.push(format!("The settings could not be saved: {e}"))
             }
-            h.saved = now;
+            st.saved = now;
         }
         lines
     }

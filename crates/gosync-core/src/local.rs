@@ -192,6 +192,11 @@ impl Looking {
         *self.0.lock().unwrap() = Look::default()
     }
 
+    /// For a copy of one that is somewhere else.
+    pub fn set(&self, l: Look) {
+        *self.0.lock().unwrap() = l
+    }
+
     fn add(&self, files: usize, bytes: u64) {
         let mut l = self.0.lock().unwrap();
         l.files += files;

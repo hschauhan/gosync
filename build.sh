@@ -143,6 +143,14 @@ install_files() {
 end_old() {
     was=
     [ -x "$program" ] || return 0
+    # A window that is a front end of gosyncd notices by itself.
+    r=0
+    "$program" quit >/dev/null 2>&1 || r=$?
+    if [ $r = 0 ]; then
+        was=background
+        return
+    fi
+    [ $r = 2 ] || return 0
     state=$("$program" status --json 2>/dev/null) || [ $? != 3 ] || return 0
     case $state in
     *'"window": true'*) was=window ;;
@@ -158,7 +166,7 @@ start_new() {
         nohup "$program" --hidden >/dev/null 2>&1 &
         echo "The running GoSync was restarted. Look for it in the tray."
         ;;
-    background) "$program" start ;;
+    background) "$program" status >/dev/null || true ;;
     esac
 }
 

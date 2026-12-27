@@ -5,7 +5,9 @@
 
 /// Bytes in each of `GROUPS`: on Drive, and the part of it that is on this
 /// computer too.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub struct Usage {
     pub all: [u64; 5],
     pub here: [u64; 5],

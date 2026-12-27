@@ -19,7 +19,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use std::{fmt, io};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub enum Mode {
     /// Drive to computer only. Nothing on Drive is ever changed.
     DownloadOnly,
@@ -76,7 +78,9 @@ impl From<usize> for Lanes {
 }
 
 /// What to do with deletions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub enum Deletes {
     /// Hold back large deletions and report them.
     Ask,
@@ -96,7 +100,9 @@ pub struct FolderInfo {
 
 /// How far the first full sync of the chosen folders is, over all passes and
 /// restarts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub struct Whole {
     pub files_done: usize,
     pub files: usize,

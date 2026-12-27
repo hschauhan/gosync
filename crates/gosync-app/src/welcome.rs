@@ -9,10 +9,13 @@ use crate::icons::Icon;
 use crate::theme::*;
 use crate::ui::{ago, Gui};
 use eframe::egui::*;
-use gosync_google::{sign_in, Account, ClientKey, SignInError};
+use gosync_google::ClientKey;
 pub use gosync_service::account::*;
-use gosync_service::settings::SignedIn;
-use gosync_service::worker::Worker;
+use gosync_service::link::Link;
+use gosync_service::worker::Cmd;
+use serde_json::json;
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver};
@@ -22,34 +25,54 @@ use std::time::{Duration, Instant, SystemTime};
 /// Where Google lets people make a key of their own.
 const PERSONAL: &str =
     "https://console.cloud.google.com/auth/overview/personal";
-/// How often to look whether Drive has been switched on for the key.
-const LOOK_AGAIN: Duration =
-    Duration::from_secs(if cfg!(test) { 0 } else { 10 });
 
-/// A sign-in going on in the browser.
-pub struct Signing {
-    /// Set to give up waiting.
-    cancel: Arc<AtomicBool>,
-    /// The link, in case no browser opened.
-    url: Arc<Mutex<String>>,
-    answer: Receiver<Answer>,
+/// What gosyncd tells during a sign-in.
+enum News {
+    /// Signed in, but Drive has to be switched on, on this page.
+    Enable(String),
+    /// Finished. The view with this number is the one after it.
+    Done(usize),
+    No(String),
 }
 
-/// Signed in, and waiting for the user to switch on Drive.
-pub struct DriveOff {
-    account: Account,
-    /// The user has opened the page with the "Enable" button.
-    opened: bool,
-    /// When Google was last asked whether Drive is on.
-    looked: Instant,
-    answer: Option<Receiver<Answer>>,
+/// A sign-in going on in the browser. gosyncd waits for its answer.
+pub struct Signing {
+    line: Arc<Line>,
+    /// The link, in case no browser opened.
+    url: Arc<Mutex<String>>,
+    news: Receiver<News>,
+    /// It worked, and the view is on its way.
+    done: Option<usize>,
+}
+
+/// The connection for a sign-in. When it closes, gosyncd gives up waiting.
+#[derive(Default)]
+struct Line {
+    over: AtomicBool,
+    stream: Mutex<Option<UnixStream>>,
+}
+
+impl Line {
+    fn close(&self) {
+        self.over.store(true, Relaxed);
+        if let Some(s) = &*self.stream.lock().unwrap() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
 }
 
 impl Drop for Signing {
     /// Forgetting about a sign-in also ends it.
     fn drop(&mut self) {
-        self.cancel.store(true, Relaxed)
+        self.line.close()
     }
+}
+
+/// Signed in, and waiting for the user to switch on Drive.
+pub struct DriveOff {
+    page: String,
+    /// The user has opened the page with the "Enable" button.
+    opened: bool,
 }
 
 /// A key file from Google. They all have similar names, so the user must see
@@ -175,59 +198,85 @@ fn waiting(ui: &mut Ui, text: &str) {
     });
 }
 
+/// gosyncd writes for the end of a line in a terminal.
+fn first_large(text: &str) -> String {
+    let mut c = text.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
 impl Gui {
-    /// The user's own key goes before the one built into the program.
-    fn app_key(&self) -> Option<ClientKey> {
-        self.env.load_key().or_else(ClientKey::builtin)
+    /// The name of the user's own key, if there is one.
+    pub fn key(&self) -> Option<String> {
+        self.far.as_ref()?.out().beside.key.clone()
     }
 
-    /// Opens the browser. The answer is picked up by `poll_sign_in`.
-    pub fn begin_sign_in(&mut self, key: ClientKey) {
-        let (send, answer) = channel();
-        let (cancel, url) = (
-            Arc::new(AtomicBool::new(false)),
+    fn can_sign_in(&self) -> bool {
+        self.far
+            .as_ref()
+            .is_some_and(|f| f.out().beside.can_sign_in)
+    }
+
+    /// Asks gosyncd to sign in, and opens the browser. The answer is picked up
+    /// by `poll_sign_in`. Without a key, gosyncd takes the one it has.
+    pub fn begin_sign_in(&mut self, key: Option<ClientKey>) {
+        self.signing = None; // an old one is given up first
+        let (send, news) = channel();
+        let (line, url) = (
+            Arc::new(Line::default()),
             Arc::new(Mutex::new(String::new())),
         );
-        let (env, wake, c, u, browser) = (
+        let (env, wake, l, u, browser) = (
             self.env.clone(),
             self.wake.clone(),
-            cancel.clone(),
+            line.clone(),
             url.clone(),
             self.browser(),
         );
         std::thread::spawn(move || {
-            let result = sign_in(
-                &key,
-                &env.google,
-                |to| {
-                    *u.lock().unwrap() = to.into();
-                    env.browse(&browser, to);
-                },
-                &c,
-            );
-            let result = match result {
-                Ok(account) => look(account, env.google.clone()),
-                Err(SignInError::Cancelled) => Answer::No(String::new()),
-                Err(e) => Answer::No(e.to_string()),
+            let talk = || -> std::io::Result<News> {
+                let mut to = Link::open(&env)?;
+                *l.stream.lock().unwrap() = Some(to.patient()?);
+                if l.over.load(Relaxed) {
+                    return Ok(News::No(String::new()));
+                }
+                to.ask(&["login"], json!(key))?;
+                loop {
+                    let v = to.next()?;
+                    if let Some(link) = v["link"].as_str() {
+                        *u.lock().unwrap() = link.into();
+                        env.browse(&browser, link)
+                    } else if let Some(page) = v["enable"].as_str() {
+                        let _ = send.send(News::Enable(page.into()));
+                    } else if let Some(e) = v["error"].as_str() {
+                        return Ok(News::No(e.into()));
+                    } else if let Some(n) = v["done"]["turn"].as_u64() {
+                        return Ok(News::Done(n as usize));
+                    }
+                    wake()
+                }
             };
-            let _ = send.send(result);
+            let end = talk().unwrap_or_else(|e| {
+                News::No(format!("GoSync in the background is gone: {e}"))
+            });
+            let _ = send.send(end);
             wake();
         });
         self.problem.clear();
         self.drive_off = None;
         self.signing = Some(Signing {
-            cancel,
+            line,
             url,
-            answer,
+            news,
+            done: None,
         });
     }
 
     /// The name of the browser the user has chosen, or nothing.
     fn browser(&self) -> String {
-        match &self.saved {
-            Some(s) => s.browser.clone(),
-            None => self.env.load_settings().browser,
-        }
+        self.far
+            .as_ref()
+            .map_or(String::new(), |f| f.out().beside.browser.clone())
     }
 
     /// Opens a link in the browser the user has chosen.
@@ -251,15 +300,15 @@ impl Gui {
             }
         });
         let Some(name) = chosen else { return false };
-        let mut s = self
-            .saved
-            .clone()
-            .unwrap_or_else(|| self.env.load_settings());
-        s.browser = name;
-        if let Err(e) = self.env.save_settings(&s) {
-            self.problem = format!("The settings could not be saved: {e}")
+        if let Some(f) = &self.far {
+            let mut o = f.out();
+            o.beside.browser = name.clone();
+            let theme = o.beside.theme.clone();
+            f.handle().send(Cmd::Looks {
+                theme,
+                browser: name,
+            })
         }
-        self.saved = Some(s);
         self.browse(url);
         true
     }
@@ -275,96 +324,51 @@ impl Gui {
 
     /// Sign in with whatever key there is, or ask for one.
     pub fn sign_in_button(&mut self) {
-        match self.app_key() {
-            Some(k) => self.begin_sign_in(k),
-            None => self.own_key = true,
+        if self.can_sign_in() {
+            self.begin_sign_in(None)
+        } else {
+            self.own_key = true
         }
     }
 
-    /// Remembers the sign-in and starts to work with it.
-    fn signed_in(&mut self, who: SignedIn) {
-        if let Some(before) = self.who.as_ref().filter(|b| b.email != who.email)
-        {
-            self.problem = format!(
-                "You signed in as {}, but this folder belongs to {}. To change \
-                    accounts, sign out first.",
-                who.email, before.email
-            );
-            return;
-        }
-        if let Err(e) = self.env.save_account(&who) {
-            self.problem = format!("The sign-in could not be saved: {e}");
-            return;
-        }
-        // ends an old one before the new one opens the same record
-        self.worker = None;
-        self.worker = Some(Worker::google(
-            &self.env,
-            &who,
-            &self.env.load_settings(),
-            false,
-            self.wake.clone(),
-        ));
-        self.who = Some(who);
-    }
-
-    /// Looks for news from the browser. Called on every frame.
+    /// Looks for news from the sign-in. Called on every frame.
     pub fn poll_sign_in(&mut self, ctx: &Context) {
         if self.closing.as_ref().is_some_and(|c| c.is_finished()) {
             self.closing = None
         }
-        let mut news = None;
-        if let Some(a) =
-            self.signing.as_ref().and_then(|s| s.answer.try_recv().ok())
-        {
-            self.signing = None;
-            // The browser is in front now, but the story goes on here.
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
-            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                UserAttentionType::Informational,
-            ));
-            news = Some(a);
-        } else if let Some(d) = &mut self.drive_off {
-            if let Some(a) = d.answer.as_ref().and_then(|a| a.try_recv().ok()) {
-                // A lost connection is no reason to start over.
-                news = Some(if let Answer::No(_) = a {
-                    Answer::DriveOff(d.account.clone())
-                } else {
-                    a
-                });
-            } else if d.answer.is_none() && d.looked.elapsed() >= LOOK_AGAIN {
-                let (send, answer) = channel();
-                let (account, ep, wake) = (
-                    d.account.clone(),
-                    self.env.google.clone(),
-                    self.wake.clone(),
-                );
-                std::thread::spawn(move || {
-                    let _ = send.send(look(account, ep));
-                    wake();
-                });
-                d.answer = Some(answer);
+        let Some(s) = &mut self.signing else { return };
+        if let Some(turn) = s.done {
+            let there = self
+                .far
+                .as_ref()
+                .is_none_or(|f| f.out().beside.turn >= turn);
+            if there {
+                (self.signing, self.drive_off) = (None, None)
             }
-            ctx.request_repaint_after(Duration::from_secs(1));
+            return;
         }
+        let Ok(news) = s.news.try_recv() else { return };
+        // The browser is in front now, but the story goes on here.
+        self.visible = true;
+        crate::ui::to_front(ctx);
+        ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+            UserAttentionType::Informational,
+        ));
         match news {
-            Some(Answer::Yes(who)) => {
-                self.drive_off = None;
-                self.signed_in(who)
-            }
-            Some(Answer::DriveOff(account)) => {
-                let opened = self.drive_off.as_ref().is_some_and(|d| d.opened);
+            News::Enable(page) => {
                 self.drive_off = Some(DriveOff {
-                    account,
-                    opened,
-                    looked: Instant::now(),
-                    answer: None,
+                    page,
+                    opened: false,
                 })
             }
-            Some(Answer::No(e)) => self.problem = e,
-            None => {}
+            News::Done(turn) => {
+                s.done = Some(turn);
+                ctx.request_repaint()
+            }
+            News::No(e) => {
+                (self.signing, self.drive_off) = (None, None);
+                self.problem = first_large(&e)
+            }
         }
     }
 
@@ -373,20 +377,15 @@ impl Gui {
     pub fn show_step_three(&mut self, opened: bool) {
         let id = "1-a.apps.googleusercontent.com".to_string();
         self.drive_off = Some(DriveOff {
-            account: Account {
-                key: ClientKey { id, secret: None },
-                refresh_token: String::new(),
-            },
+            page: ClientKey { id, secret: None }.drive_page(),
             opened,
-            looked: Instant::now(),
-            answer: None,
         })
     }
 
     /// Asks the user to switch on Drive for the key.
     fn drive_off_card(&mut self, ui: &mut Ui) {
         let Some(d) = &self.drive_off else { return };
-        let (page, opened) = (d.account.key.drive_page(), d.opened);
+        let (page, opened) = (d.page.clone(), d.opened);
         let (mut stop, mut other, mut open) = (false, false, false);
         card(ui, |ui| {
             if opened {
@@ -414,7 +413,7 @@ impl Gui {
             }
         }
         if stop {
-            self.drive_off = None
+            (self.signing, self.drive_off) = (None, None)
         }
         if other {
             self.another_key()
@@ -540,7 +539,7 @@ impl Gui {
         if self.signing_card(ui) {
             return;
         }
-        let key = self.app_key();
+        let key = self.can_sign_in();
         let mut other = false;
         card(ui, |ui| {
             ui.vertical_centered(|ui| {
@@ -555,7 +554,7 @@ impl Gui {
                     self.start_demo(false)
                 }
                 // without a key, signing in asks for one anyway
-                if key.is_some() {
+                if key {
                     other = ui.button("Use another key").clicked()
                 }
             });
@@ -641,7 +640,7 @@ impl Gui {
         }
         card(ui, |ui| {
             heading(ui, "Do you have a key already?");
-            let used = self.env.load_key().map(|k| k.id);
+            let used = self.key();
             for k in files.iter().take(6) {
                 ui.horizontal(|ui| {
                     if ui.button(format!("Use {}", k.project)).clicked() {
@@ -677,14 +676,12 @@ impl Gui {
         // a download may arrive
         ui.ctx().request_repaint_after(Duration::from_secs(2));
         if let Some(text) = found {
-            match read_key(&text).and_then(|k| {
-                self.env.save_key(&k).map(|()| k).map_err(|e| e.to_string())
-            }) {
+            match read_key(&text) {
                 Ok(k) => {
                     self.chooser = None;
                     (self.own_key, self.key_wanted) = (false, None);
                     // the browser is in front: the story goes on there
-                    self.begin_sign_in(k);
+                    self.begin_sign_in(Some(k));
                 }
                 Err(e) => self.problem = e,
             }

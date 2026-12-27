@@ -4,8 +4,9 @@
 //! Answers the front ends that come through the socket, see `link`.
 
 use crate::autostart;
-use crate::daemon::Daemon;
+use crate::daemon::{Daemon, CALM};
 use crate::link::{read, socket, PROTOCOL};
+use crate::mirror::Teller;
 use crate::settings::{Env, Settings, MOST_LANES};
 use crate::transfer::{
     limit_words, overall, parse_limit, percent, summary, Speed,
@@ -17,12 +18,16 @@ use gosync_core::{Deletes, Picks};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// When nothing happens, nobody is woken up for longer than this.
+const IDLE: Duration = Duration::from_secs(3600);
 
 /// A transfer that is running.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -38,8 +43,7 @@ pub struct Transfer {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
-    /// idle, syncing, stopped, offline, setup, signed-out or stuck; paused
-    /// in the window
+    /// idle, syncing, stopped, offline, setup, signed-out or stuck
     pub state: String,
     pub headline: String,
     pub detail: String,
@@ -54,6 +58,7 @@ pub struct Status {
     pub account: String,
     pub folder: PathBuf,
     pub two_way: bool,
+    /// There is a window or a tray icon.
     pub window: bool,
 }
 
@@ -120,27 +125,23 @@ const STOPPED: &str =
 
 /// The side that answers.
 pub struct Control {
-    /// gosyncd. None: the window does the work itself.
-    daemon: Option<Arc<Daemon>>,
+    daemon: Arc<Daemon>,
     /// The path of the socket.
     at: PathBuf,
     worker: Mutex<Option<Handle>>,
     /// Measured all the time, because a question needs an answer at once.
     speed: Mutex<Speed>,
-    /// Somebody asked GoSync to stop.
+    /// Somebody asked GoSync to end.
     pub stop: AtomicBool,
-    /// Brings the window to the front.
-    pub show: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    /// Quits the window.
-    pub quit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Windows that are connected.
+    windows: AtomicUsize,
+    /// How often the window was called to the front.
+    shows: AtomicUsize,
 }
 
 impl Control {
     /// Only for the one process that holds the lock, so an old socket can go.
-    pub fn open(
-        env: &Env,
-        daemon: Option<Arc<Daemon>>,
-    ) -> io::Result<Arc<Control>> {
+    pub fn open(env: &Env, daemon: Arc<Daemon>) -> io::Result<Arc<Control>> {
         let at = socket(env);
         let _ = std::fs::remove_file(&at);
         // The folder is private already.
@@ -152,8 +153,8 @@ impl Control {
             worker: Default::default(),
             speed: Default::default(),
             stop: Default::default(),
-            show: Mutex::new(None),
-            quit: Mutex::new(None),
+            windows: Default::default(),
+            shows: Default::default(),
         });
         let me = c.clone();
         std::thread::spawn(move || {
@@ -163,17 +164,21 @@ impl Control {
                 std::thread::spawn(move || me.visitor(s));
             }
         });
-        let me = Arc::downgrade(&c);
+        let (me, bell) = (Arc::downgrade(&c), c.daemon.bell.clone());
         std::thread::spawn(move || {
+            let mut rung = 0;
             while let Some(c) = me.upgrade() {
-                if let Some(w) = c.handle() {
-                    c.speed
-                        .lock()
-                        .unwrap()
-                        .add(Instant::now(), w.view().traffic.load(Relaxed))
-                }
+                let busy = c.handle().is_some_and(|w| {
+                    let v = w.view();
+                    let through = v.traffic.load(Relaxed);
+                    c.speed.lock().unwrap().add(Instant::now(), through);
+                    v.progress.is_some()
+                });
                 drop(c);
                 std::thread::sleep(Duration::from_secs(1));
+                if !busy {
+                    bell.wait(&mut rung, IDLE)
+                }
             }
         });
         Ok(c)
@@ -182,6 +187,8 @@ impl Control {
     /// GoSync ends: remove the socket.
     pub fn close(&self) {
         let _ = std::fs::remove_file(&self.at);
+        self.stop.store(true, Relaxed);
+        self.daemon.bell.ring()
     }
 
     /// The worker to ask from now on. None if nobody is signed in.
@@ -193,15 +200,15 @@ impl Control {
         self.worker.lock().unwrap().clone()
     }
 
-    /// Whether the window does the work, and not gosyncd.
-    fn window(&self) -> bool {
-        self.daemon.is_none()
-    }
-
     /// Talks to one front end until it leaves.
     fn visitor(&self, s: UnixStream) -> io::Result<()> {
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let tell = |v: Value| writeln!(&s, "{v}");
+        // In one piece, and never into the line of another thread.
+        let one = Mutex::new(());
+        let tell = |v: Value| {
+            let _one = one.lock().unwrap_or_else(|e| e.into_inner());
+            (&s).write_all((v.to_string() + "\n").as_bytes())
+        };
         tell(json!({
             "gosync": env!("CARGO_PKG_VERSION"),
             "protocol": PROTOCOL,
@@ -220,23 +227,114 @@ impl Control {
                     Err(e) => json!({"error": e}),
                 })
             };
-            match (&words[..], &self.daemon) {
-                (["watch"], _) => return self.watch(tell),
+            let d = &self.daemon;
+            match &words[..] {
+                ["watch"] => return self.watch(tell),
+                ["view"] => return self.window(from, &s, &tell),
                 // From here on, the socket belongs to the sign-in.
-                (["login"], Some(d)) => {
+                ["login"] => {
                     return end(
                         d.login(from, &v["with"], &tell, |h| self.set(h))
                     )
                 }
-                (["logout"], Some(d)) => end(d.logout(|h| self.set(h)))?,
-                (["login" | "logout" | "choices" | "begin"], None)
-                | (["autostart", ..], None) => end(Err(
-                    "GoSync is running with a window. Please do that \
-                        there."
-                        .into(),
-                ))?,
+                ["logout"] => end(d.logout(|h| self.set(h)))?,
                 _ => end(self.answer(&words, &v["with"]))?,
             }
+            d.bell.ring()
+        }
+        Ok(())
+    }
+
+    /// Tells a window everything that changes, and does what it orders, until
+    /// it closes.
+    fn window(
+        &self,
+        mut from: BufReader<UnixStream>,
+        s: &UnixStream,
+        tell: &(dyn Fn(Value) -> io::Result<()> + Sync),
+    ) -> io::Result<()> {
+        let (gone, bell) = (AtomicBool::new(false), &self.daemon.bell);
+        self.windows.fetch_add(1, Relaxed);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                let (mut teller, mut rung) = (Teller::default(), u64::MAX);
+                while !gone.load(Relaxed) && !self.stop.load(Relaxed) {
+                    let (mut b, w) = self.daemon.picture();
+                    b.shows = self.shows.load(Relaxed);
+                    let news = teller.news(&b, w.as_ref());
+                    if news.is_some_and(|v| tell(v).is_err()) {
+                        break;
+                    }
+                    std::thread::sleep(CALM);
+                    // Bytes that are on their way do not ring.
+                    let busy = w.is_some_and(|w| w.view().progress.is_some());
+                    let most = if busy { CALM * 2 } else { IDLE };
+                    bell.wait(&mut rung, most)
+                }
+                let _ = s.shutdown(Shutdown::Both);
+            });
+            while let Ok(Some(v)) = read(&mut from) {
+                if let Err(e) = self.order(&v["with"]) {
+                    let _ = tell(json!({"error": e}));
+                }
+                bell.ring()
+            }
+            gone.store(true, Relaxed);
+            bell.ring()
+        });
+        self.windows.fetch_sub(1, Relaxed);
+        Ok(())
+    }
+
+    /// A click in the window.
+    fn order(&self, with: &Value) -> Result<(), String> {
+        let c: Cmd =
+            serde_json::from_value(with.clone()).map_err(|e| e.to_string())?;
+        if let Cmd::Looks { theme, browser } = c {
+            return self.daemon.looks(theme, browser);
+        }
+        let w = self.handle().ok_or("Nobody is signed in.")?;
+        match c {
+            Cmd::Pause(on) => self.hold(&w, on)?,
+            Cmd::Sync => {
+                if w.paused() {
+                    self.hold(&w, false)?
+                }
+                w.sync_now()
+            }
+            Cmd::Start { ref folder, .. } => {
+                {
+                    let mut v = w.view();
+                    if v.ready && v.folder != *folder {
+                        return Err(
+                            "The folder cannot be changed any more.".into()
+                        );
+                    }
+                    v.error.clear();
+                    if !folder.is_absolute() {
+                        // The window shows it beside the answers.
+                        v.error = "Please give a full path.".into();
+                        return Ok(());
+                    }
+                }
+                w.send(c);
+                let begin = Instant::now();
+                while begin.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let v = w.view();
+                    if v.ready || !v.error.is_empty() {
+                        break;
+                    }
+                }
+                let ready = w.view().ready;
+                if ready {
+                    self.hold(&w, false)?;
+                    if self.daemon.switch().autostart {
+                        autostart::arrange()
+                    }
+                }
+            }
+            c => w.send(c),
         }
         Ok(())
     }
@@ -259,23 +357,12 @@ impl Control {
     /// Carries out a command. An error is a text for the user.
     fn answer(&self, words: &[&str], with: &Value) -> Result<Value, String> {
         match words {
-            ["quit"] if self.window() => {
-                return match &*self.quit.lock().unwrap() {
-                    Some(f) => {
-                        f();
-                        Ok(json!("GoSync ends."))
-                    }
-                    None => Err("GoSync is still starting.".into()),
-                }
-            }
             ["quit"] => {
                 self.stop.store(true, Relaxed);
                 return Ok(json!("GoSync ends."));
             }
             ["autostart", how @ ..] => {
-                let Some(d) = &self.daemon else {
-                    return Err("GoSync is running with a window.".into());
-                };
+                let d = &self.daemon;
                 match how {
                     [] => {}
                     ["on"] => {
@@ -288,13 +375,11 @@ impl Control {
                 return Ok(json!(autostart::now(d.switch().autostart)));
             }
             ["show"] => {
-                return match &*self.show.lock().unwrap() {
-                    Some(f) => {
-                        f();
-                        Ok(json!("ok"))
-                    }
-                    None => Err("GoSync is running without a window.".into()),
+                if self.windows.load(Relaxed) == 0 {
+                    return Err("There is no window.".into());
                 }
+                self.shows.fetch_add(1, Relaxed);
+                return Ok(json!("ok"));
             }
             _ => {}
         }
@@ -307,7 +392,7 @@ impl Control {
                     headline: "Not signed in".into(),
                     detail: LOGIN.into(),
                     needs_you: true,
-                    window: self.window(),
+                    window: self.windows.load(Relaxed) > 0,
                     ..Default::default()
                 }))
             }
@@ -346,11 +431,10 @@ impl Control {
                     .map_err(|e| e.to_string())?;
                 begin(&w, s)?;
                 self.hold(&w, false)?;
-                let on = self.daemon.as_ref().map(|d| d.switch().autostart);
-                json!(on.filter(|on| *on).and_then(|_| {
-                    autostart::arrange();
-                    autostart::after_setup()
-                }))
+                let on = self.daemon.switch().autostart;
+                json!(on
+                    .then(autostart::arrange)
+                    .and_then(|_| { autostart::after_setup() }))
             }
             ["start" | "stop" | "pause" | "resume" | "sync"] if !ready => {
                 return Err(
@@ -520,40 +604,34 @@ impl Control {
 
     /// Stops the sync, or goes on with it. gosyncd remembers that.
     fn hold(&self, w: &Handle, on: bool) -> Result<(), String> {
-        match &self.daemon {
-            Some(d) => d.turn(|s| s.stopped = on),
-            None => {
-                if w.paused() != on {
-                    w.pause(on)
-                }
-                Ok(())
-            }
+        if w.paused() != on || self.daemon.switch().stopped != on {
+            self.daemon.turn(|s| s.stopped = on)?
         }
+        Ok(())
     }
 
     /// What the window would show, in one value.
     fn status(&self, w: &Handle) -> Status {
+        // Before the view is locked: `Daemon::turn` locks them in this order.
+        let autostart = self.daemon.switch().autostart;
         let v = w.view();
         let speed = self.speed.lock().unwrap();
         let (mut headline, mut detail) = headline(&v);
         // In the terminal it is said with the command that helps.
-        if let Some(d) = &self.daemon {
-            match v.phase {
-                Phase::Paused => {
-                    headline = "Stopped".into();
-                    detail = if d.switch().autostart {
-                        START.into()
-                    } else {
-                        format!("Autostart is off. {START}")
-                    }
+        match v.phase {
+            Phase::Paused => {
+                detail = if autostart {
+                    START.into()
+                } else {
+                    format!("Autostart is off. {START}")
                 }
-                Phase::Setup => {
-                    headline = "Not configured".into();
-                    detail = SETUP.into()
-                }
-                Phase::SignedOut => detail = format!("{detail}. {LOGIN}"),
-                _ => {}
             }
+            Phase::Setup => {
+                headline = "Not configured".into();
+                detail = SETUP.into()
+            }
+            Phase::SignedOut => detail = format!("{detail}. {LOGIN}"),
+            _ => {}
         }
         if let Some(s) = &v.progress {
             detail = summary(s, &speed)
@@ -562,7 +640,6 @@ impl Control {
             state: match v.phase {
                 Phase::Idle => "idle",
                 Phase::Syncing => "syncing",
-                Phase::Paused if self.window() => "paused",
                 Phase::Paused => "stopped",
                 Phase::Offline => "offline",
                 Phase::Setup => "setup",
@@ -600,7 +677,7 @@ impl Control {
             account: v.about.email.clone(),
             folder: v.folder.clone(),
             two_way: v.two_way,
-            window: self.window(),
+            window: self.windows.load(Relaxed) > 0,
         }
     }
 }

@@ -113,7 +113,8 @@ and you do it once.
 Something wrong? **Use another key** is on every page of the sign-in, and
 **Sign out** lets you start over with another account.
 
-Closing the window leaves GoSync in the tray.
+Closing the window leaves GoSync in the tray. **Close GoSync** there takes the icon
+away too, and the sync goes on. To stop that, choose **Stop syncing**.
 
 ## Pictures
 
@@ -145,7 +146,10 @@ On FreeBSD, the service works like `sshd`: one `gosyncd` runs as root. It syncs
 nothing itself, and starts one for each user who uses GoSync, which gives up root
 and becomes that user.
 
-**Starting with the computer** comes with the package `gosync-server`:
+The window is a front end too. It shows the same as `gosync status`, and what you
+change in one place shows up in the other.
+
+**Starting with the computer** comes with the packages:
 
 | System | |
 |---|---|
@@ -208,7 +212,8 @@ was lost. A longer run:
 |---|---|
 | FreeBSD 15 | passes all tests, syncs a real Drive with the window |
 | Linux | tried on CachyOS (Arch): passes all tests, syncs a real Drive without a window, and the window opens on Wayland |
-| Windows, macOS | written for, never tried |
+| macOS | written for, never tried |
+| Windows | not yet: `gosyncd` needs a Unix so far |
 
 Google Docs, Sheets and Slides stay online: they are not files that can be
 copied.

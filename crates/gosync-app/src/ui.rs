@@ -17,7 +17,8 @@ use eframe::egui::{self, *};
 use gosync_core::{Action, Deletes, Mode};
 #[cfg(any(test, debug_assertions))]
 use gosync_service::demo::{DemoOp, OPS};
-use gosync_service::settings::{Env, Settings, SignedIn, MOST_LANES};
+use gosync_service::mirror::Far;
+use gosync_service::settings::{Env, MOST_LANES};
 pub use gosync_service::words::*;
 use gosync_service::worker::{describe, Cmd, Phase, Wake, Worker};
 use std::collections::HashSet;
@@ -53,12 +54,12 @@ const PAGES: &[(Page, Icon, &str)] = &[
 pub struct Gui {
     /// None until the user has signed in or started the demo.
     pub worker: Option<Worker>,
+    /// The connection to gosyncd, which does the work. None in the demo.
+    pub far: Option<Far>,
     /// Where files and services are.
     pub env: Env,
     /// Draws the window again when a thread has news.
     pub wake: Wake,
-    /// Who is signed in. None in the demo too.
-    pub who: Option<SignedIn>,
     /// A sign-in that is waiting for the browser.
     pub signing: Option<Signing>,
     /// Signed in, but Google Drive is not switched on for the key.
@@ -82,15 +83,17 @@ pub struct Gui {
     /// Folders opened (or closed) in the tree.
     pub open: HashSet<String>,
     pub big_logo: Option<TextureHandle>,
-    /// A worker that is ending after signing out.
+    /// gosyncd is signing out.
     pub closing: Option<JoinHandle<()>>,
     /// The folder of the demo, while that is running.
     #[cfg(any(test, debug_assertions))]
     pub demo_home: Option<PathBuf>,
     /// Asking whether the user really wants to sign out.
     confirm_out: bool,
-    /// The settings as they are on disk.
-    pub saved: Option<Settings>,
+    /// The colours as gosyncd knows them. None: not heard yet.
+    theme: Option<String>,
+    /// The notifications that were shown already.
+    noted: Option<usize>,
     pub page: Page,
     events: Receiver<TrayEvent>,
     tray: Option<Tray>,
@@ -103,15 +106,14 @@ pub struct Gui {
     speeds: std::collections::HashMap<String, Speed>,
     /// The profile picture, as a file and ready to draw.
     portrait: Option<(Arc<Vec<u8>>, Option<TextureHandle>)>,
-    /// Answers `gosync status` and the like.
-    #[cfg(unix)]
-    pub control: Option<Arc<gosync_service::control::Control>>,
     /// Ticks that have been changed but not applied yet.
     pub draft: Option<gosync_core::Picks>,
     /// The questions before the first sync.
     pub wizard: crate::wizard::Wizard,
     /// Closing the window now really ends the program.
     quitting: bool,
+    /// Not only an icon in the tray.
+    pub visible: bool,
     /// Frames left in which to hide the window: eframe always shows it after
     /// the first.
     pub hide_frames: u8,
@@ -126,12 +128,10 @@ impl Gui {
     /// An empty window. `resume` or `start_demo` brings it to life.
     pub fn new(env: Env, wake: Wake, events: Receiver<TrayEvent>) -> Gui {
         Gui {
-            #[cfg(unix)]
-            control: None,
             worker: None,
+            far: None,
             env,
             wake,
-            who: None,
             signing: None,
             drive_off: None,
             chooser: None,
@@ -147,7 +147,8 @@ impl Gui {
             #[cfg(any(test, debug_assertions))]
             demo_home: None,
             confirm_out: false,
-            saved: None,
+            theme: None,
+            noted: None,
             page: Page::Status,
             events,
             tray: None,
@@ -159,22 +160,14 @@ impl Gui {
             speeds: Default::default(),
             portrait: None,
             quitting: false,
+            visible: true,
             hide_frames: 0,
         }
     }
 
-    /// Carries on where the last run ended.
-    pub fn resume(&mut self) {
-        if let Some(who) = self.env.load_account() {
-            self.worker = Some(Worker::google(
-                &self.env,
-                &who,
-                &self.env.load_settings(),
-                false,
-                self.wake.clone(),
-            ));
-            self.who = Some(who);
-        }
+    /// Connects to gosyncd, and starts it if it is not running.
+    pub fn connect(&mut self) {
+        self.far = Some(Far::new(self.env.clone(), self.wake.clone()))
     }
 
     /// Starts the pretend Drive, in a temporary folder.
@@ -204,23 +197,24 @@ impl Gui {
 
     /// Forgets the account. The synced files stay where they are.
     pub fn sign_out(&mut self) {
-        let (Some(who), worker) = (self.who.take(), self.worker.take()) else {
-            return;
-        };
-        let env = self.env.clone();
-        let _ = env.save_settings(&env.load_settings().without_account());
-        self.saved = None;
+        let Some(far) = &self.far else { return };
+        let (leave, wake) = (far.sign_out(&self.env), self.wake.clone());
+        self.closing = Some(std::thread::spawn(move || {
+            leave(); // waits until a transfer has been broken off
+            wake();
+        }));
+        self.nobody()
+    }
+
+    /// Nobody is signed in any more: back to the first page.
+    fn nobody(&mut self) {
+        self.worker = None;
         self.draft = None;
         self.wizard = Default::default();
         self.where_to.clear();
-        self.page = Page::Status;
-        let wake = self.wake.clone();
-        self.closing = Some(std::thread::spawn(move || {
-            drop(worker); // waits until a transfer has been broken off
-            env.forget(&who.email);
-            gosync_google::auth::sign_out(&who.account, &env.google);
-            wake();
-        }));
+        self.noted = None;
+        self.confirm_out = false;
+        self.page = Page::Status
     }
 
     /// The worker, on pages that are only shown when there is one.
@@ -230,36 +224,73 @@ impl Gui {
             .expect("only pages with a worker ask for it")
     }
 
-    /// Writes the settings whenever they have changed.
-    pub fn autosave(&mut self, ctx: &egui::Context) {
-        let theme = ctx.options(|o| o.theme_preference);
-        let theme = THEMES
-            .iter()
-            .find(|t| t.0 == theme)
-            .map_or("system", |t| t.1)
-            .to_string();
-        let mut s = self
-            .saved
-            .clone()
-            .unwrap_or_else(|| self.env.load_settings());
-        s.theme = theme;
-        if let (Some(w), Some(_)) = (&self.worker, &self.who) {
-            w.view().keep(&mut s);
+    /// Catches up with what gosyncd has told. Also runs while the window is
+    /// hidden.
+    pub fn follow(&mut self, ctx: &egui::Context) {
+        self.notify();
+        let Some(far) = &self.far else { return };
+        let mut o = far.out();
+        if !o.problem.is_empty() {
+            self.problem = std::mem::take(&mut o.problem)
         }
-        #[cfg(unix)]
-        if let Some(c) = &self.control {
-            c.set(
-                self.worker
-                    .as_ref()
-                    .filter(|_| self.who.is_some())
-                    .map(|w| w.handle()),
-            )
+        if std::mem::take(&mut o.open) {
+            self.visible = true;
+            to_front(ctx)
         }
-        if self.saved.as_ref() != Some(&s) {
-            if let Err(e) = self.env.save_settings(&s) {
-                self.problem = format!("The settings could not be saved: {e}")
+        if o.outdated && !self.quitting {
+            crate::HIDDEN.store(!self.visible, Relaxed);
+            crate::START_AGAIN.store(true, Relaxed);
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if o.seen {
+            // Changed here, or by another window before this one.
+            let now = ctx.options(|o| o.theme_preference);
+            let name =
+                THEMES.iter().find(|t| t.0 == now).map_or("system", |t| t.1);
+            if self.theme.as_ref() != Some(&o.beside.theme) {
+                let t = THEMES.iter().find(|t| t.1 == o.beside.theme);
+                ctx.set_theme(t.map_or(ThemePreference::System, |t| t.0));
+                self.theme = Some(o.beside.theme.clone())
+            } else if self.theme.as_deref() != Some(name) {
+                self.theme = Some(name.into());
+                o.beside.theme = name.into();
+                far.handle().send(Cmd::Looks {
+                    theme: name.into(),
+                    browser: o.beside.browser.clone(),
+                })
             }
-            self.saved = Some(s);
+        }
+        #[cfg(any(test, debug_assertions))]
+        if self.demo_home.is_some() {
+            return;
+        }
+        let signed = o.signed && self.closing.is_none();
+        drop(o);
+        if signed && self.worker.is_none() {
+            self.worker = Some(Worker::far(far.handle()))
+        } else if !signed && self.worker.is_some() {
+            self.nobody()
+        }
+    }
+
+    /// Shows a notification on the desktop, once.
+    fn notify(&mut self) {
+        let Some(w) = &self.worker else { return };
+        let note = w.view().note.clone();
+        let n = note.as_ref().map_or(0, |n| n.0);
+        // The first look only counts: those were shown before, or are too old.
+        if let Some((_, kind, text)) =
+            note.filter(|_| self.noted.is_some_and(|m| n > m))
+        {
+            if !cfg!(test) {
+                crate::note::tell(kind, &text)
+            }
+        }
+        let first = self.noted.is_none() && self.far.is_some();
+        // Before gosyncd has told anything, there is nothing to count.
+        if !first || self.far.as_ref().is_some_and(|f| f.out().seen) {
+            self.noted = Some(n)
         }
     }
 
@@ -293,6 +324,18 @@ impl Gui {
     fn pages(&mut self, ui: &mut Ui) {
         self.poll_sign_in(ui.ctx());
         let p = pal(ui);
+        if self.far.is_some() && !self.is_demo() {
+            let (lost, seen) = {
+                let o = self.far.as_ref().expect("just checked").out();
+                (o.lost.clone(), o.seen)
+            };
+            if lost.is_some() || !seen {
+                CentralPanel::default()
+                    .frame(Frame::new().fill(p.back).inner_margin(26))
+                    .show(ui, |ui| self.no_gosyncd(ui, lost));
+                return;
+            }
+        }
         let ready = self.worker.as_ref().map(|w| w.view().ready);
         if ready == Some(false) && !self.own_key {
             CentralPanel::default()
@@ -354,6 +397,31 @@ impl Gui {
                             });
                     });
             });
+    }
+
+    fn is_demo(&self) -> bool {
+        #[cfg(any(test, debug_assertions))]
+        return self.demo_home.is_some();
+        #[cfg(not(any(test, debug_assertions)))]
+        false
+    }
+
+    /// There is nothing to show without gosyncd.
+    fn no_gosyncd(&mut self, ui: &mut Ui, why: Option<String>) {
+        let Some(why) = why else {
+            ui.centered_and_justified(|ui| ui.spinner());
+            return;
+        };
+        card(ui, |ui| {
+            heading(ui, "GoSync is not running in the background");
+            dim(ui, why);
+            dim(ui, "Nothing is synced until it runs again.");
+            if primary(ui, "Start it").clicked() {
+                if let Some(f) = &self.far {
+                    f.start()
+                }
+            }
+        });
     }
 
     /// The logo, the pages, and who is signed in.
@@ -590,7 +658,7 @@ impl Gui {
                         self.own_key = true
                     }
                 } else if self.w().paused() {
-                    if on_colour(ui, "Resume", true).clicked() {
+                    if on_colour(ui, "Start syncing", true).clicked() {
                         self.w().pause(false)
                     }
                 } else {
@@ -599,16 +667,8 @@ impl Gui {
                     {
                         self.w().sync_now()
                     }
-                    // It takes the place of "Sync now" when a sync starts by
-                    // itself. A click that was meant for that one must not stop
-                    // everything.
                     let now = phase == Phase::Syncing;
-                    if self.syncing.0 != now {
-                        self.syncing = (now, Some(Instant::now()))
-                    }
-                    let steady =
-                        self.syncing.1.is_none_or(|t| t.elapsed() >= STEADY);
-                    if on_colour(ui, "Pause", now).clicked() && steady {
+                    if on_colour(ui, "Stop syncing", now).clicked() {
                         self.w().pause(true)
                     }
                 }
@@ -1069,9 +1129,9 @@ impl Gui {
                         });
                 },
             );
-            let was = std::mem::replace(&mut self.w().view().every_min, every);
+            let was = self.w().view().every_min;
             if was != every {
-                self.w().send(Cmd::Sync)
+                self.w().send(Cmd::Every(every))
             }
             line(ui);
             let folder = self.w().view().folder.display().to_string();
@@ -1088,9 +1148,11 @@ impl Gui {
                 50_000, 100_000,
             ];
 
-            // The worker reads these all the time, so a change counts at once.
+            // A change counts at once.
             let pace = self.w().view().pace.clone();
             let mut lanes = pace.lanes.get();
+            let was = (lanes, pace.limits.down.get(), pace.limits.up.get());
+            let (mut down, mut up) = (was.1, was.2);
             row(
                 ui,
                 "Downloads at the same time",
@@ -1112,33 +1174,29 @@ impl Gui {
                     });
                 },
             );
-            pace.lanes.set(lanes);
-            for (name, about, brake) in [
-                (
-                    "Download limit",
-                    "For all downloads together.",
-                    &pace.limits.down,
-                ),
-                ("Upload limit", "For all uploads together.", &pace.limits.up),
+            for (name, about, rate) in [
+                ("Download limit", "For all downloads together.", &mut down),
+                ("Upload limit", "For all uploads together.", &mut up),
             ] {
                 line(ui);
-                let mut rate = brake.get();
                 row(ui, name, about, |ui| {
                     let list = ComboBox::from_id_salt(name)
                         .width(160.0)
                         .height(600.0) // all of them without scrolling
-                        .selected_text(limit_words(rate))
+                        .selected_text(limit_words(*rate))
                         .show_ui(ui, |ui| {
                             for r in LIMITS.map(|r| r * 1000) {
                                 let words = limit_words(r);
-                                ui.selectable_value(&mut rate, r, words);
+                                ui.selectable_value(rate, r, words);
                             }
                         });
                     list.response.widget_info(|| {
                         WidgetInfo::labeled(Role::ComboBox, true, name)
                     });
                 });
-                brake.set(rate);
+            }
+            if (lanes, down, up) != was {
+                self.w().send(Cmd::Pace { lanes, down, up })
             }
         });
         card(ui, |ui| {
@@ -1206,7 +1264,8 @@ impl Gui {
             }
         });
         card(ui, |ui| {
-            let mut notify = self.w().view().notify;
+            let was = self.w().view().notify;
+            let mut notify = was;
             row(
                 ui,
                 "Notifications",
@@ -1215,7 +1274,9 @@ impl Gui {
                     switch(ui, &mut notify, "Notifications");
                 },
             );
-            self.w().view().notify = notify;
+            if notify != was {
+                self.w().send(Cmd::Notify(notify))
+            }
             line(ui);
             let mut theme = ui.ctx().options(|o| o.theme_preference);
             row(
@@ -1249,12 +1310,26 @@ impl Gui {
     }
 }
 
+/// Brings the window to the front, wherever it is.
+pub fn to_front(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(ViewportCommand::Focus);
+}
+
 impl eframe::App for Gui {
     /// Also runs while the window is hidden.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.autosave(ctx);
+        self.follow(ctx);
+        let lost = self.far.as_ref().is_some_and(|f| f.out().lost.is_some());
         // The tray icon shows the same state as the window.
-        let look = if self.worker.is_none() {
+        let look = if lost {
+            Look {
+                phase: Phase::Offline,
+                attention: false,
+                text: "Not running in the background".into(),
+            }
+        } else if self.worker.is_none() {
             Look {
                 phase: Phase::Setup,
                 attention: false,
@@ -1288,9 +1363,8 @@ impl eframe::App for Gui {
         while let Ok(e) = self.events.try_recv() {
             match e {
                 TrayEvent::Open => {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.visible = true;
+                    to_front(ctx)
                 }
                 TrayEvent::OpenFolder | TrayEvent::Sync | TrayEvent::Pause
                     if self.worker.is_none() => {}
@@ -1308,6 +1382,7 @@ impl eframe::App for Gui {
             && !self.quitting
             && self.tray.is_some()
         {
+            self.visible = false;
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
@@ -1338,6 +1413,7 @@ mod tests {
     use crate::theme;
     use egui_kittest::{kittest::Queryable, Harness};
     use gosync_service::worker::View;
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
     struct App {
@@ -1378,6 +1454,42 @@ mod tests {
         }
     }
 
+    /// gosyncd, on a thread of the test. Ends when it is dropped.
+    struct Service(Arc<AtomicBool>, Option<JoinHandle<()>>);
+
+    impl Service {
+        fn start(e: &Env) -> Service {
+            let (stop, env) = (Arc::new(AtomicBool::new(false)), e.clone());
+            let s = stop.clone();
+            let t = std::thread::spawn(move || {
+                gosync_service::daemon::run(&env, false, &s, |_| {}).unwrap()
+            });
+            Service(stop, Some(t))
+        }
+    }
+
+    impl Drop for Service {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+            let _ = self.1.take().unwrap().join();
+        }
+    }
+
+    /// A window that is connected to it.
+    fn connected(e: &Env, dir: tempfile::TempDir) -> App {
+        let begin = Instant::now();
+        while gosync_service::link::call(e, &["status"]).is_err() {
+            assert!(begin.elapsed().as_secs() < 10, "no gosyncd");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut g =
+            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1);
+        g.connect();
+        let mut a = show(g, dir);
+        a.until("gosyncd", |g| g.far.as_ref().unwrap().out().seen);
+        a
+    }
+
     fn show(gui: Gui, dir: tempfile::TempDir) -> App {
         let mut ready = false;
         let h = Harness::builder()
@@ -1389,7 +1501,7 @@ mod tests {
                         ready = true;
                         return; // fonts are there from the next frame on
                     }
-                    g.autosave(ui.ctx());
+                    g.follow(ui.ctx());
                     g.draw(ui)
                 },
                 gui,
@@ -1622,14 +1734,12 @@ mod tests {
         a.shows("No connection");
         a.click("Reconnect");
         a.wait("online", |v| v.phase == Phase::Idle);
-        a.h.run_steps(1);
-        std::thread::sleep(STEADY);
-        a.click("Pause");
-        a.shows("Nothing is synced until you resume");
+        a.click("Stop syncing");
+        assert!(a.sees("Nothing is synced until you start it"));
         a.click("Add files on Drive");
         std::thread::sleep(Duration::from_millis(100));
         let before = a.files();
-        a.click("Resume");
+        a.click("Start syncing");
         a.wait("resumed", |v| v.files > 30);
         assert_eq!(a.files(), before + 12);
     }
@@ -1656,7 +1766,7 @@ mod tests {
         );
 
         // what is chosen is what will be saved, and comes back after a start
-        let mut s = Settings::default();
+        let mut s = gosync_service::settings::Settings::default();
         v.keep(&mut s);
         assert_eq!(
             (s.lanes, s.limit_down, s.limit_up),
@@ -1770,11 +1880,9 @@ mod tests {
         let mut e = env(dir.path(), s.endpoints());
         e.open = open;
         std::fs::create_dir(dir.path().join("Downloads")).unwrap();
-        let mut a = show(
-            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1),
-            dir,
-        );
-        a.shows("NO WARRANTY");
+        let _service = Service::start(&e);
+        let mut a = connected(&e, dir);
+        assert!(a.sees("NO WARRANTY"));
         a.click("Sign in with Google"); // no key in this build: the guide opens
         a.shows("Get your free key from Google");
         std::fs::write(
@@ -1885,13 +1993,11 @@ mod tests {
                 );
             }
         }
-        // the next run carries on by itself
+        // gosyncd goes on without the window, and the next one shows it all
         let dir = a.dir;
         drop(a.h);
-        let mut g =
-            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1);
-        g.resume();
-        let mut a = show(g, dir);
+        assert!(names(&e.folder).contains(&"mine.txt".to_string()));
+        let mut a = connected(&e, dir);
         a.wait("resumed", |v| v.synced_at.is_some());
         assert_eq!(
             names(&e.folder),
@@ -1907,7 +2013,8 @@ mod tests {
         a.click("Sign out");
         a.click("Yes, sign out");
         a.until("signed out", |g| g.closing.is_none());
-        a.shows("Your Google Drive, on this computer");
+        assert_eq!(a.h.state().problem, "");
+        assert!(a.sees("Your Google Drive, on this computer"));
         assert!(
             s.state.lock().unwrap().revoked
                 && e.load_account().is_none()
@@ -1915,6 +2022,92 @@ mod tests {
         );
         assert_eq!(names(&e.folder).len(), 5, "the files stay");
         assert!(!e.load_settings().ready && !e.load_settings().two_way);
+    }
+
+    /// The terminal and the window are two views of the same thing. And a
+    /// gosyncd that ends is no reason to close the window.
+    #[test]
+    fn beside_a_terminal_and_without_gosyncd() {
+        use gosync_service::link::call;
+        use gosync_service::settings::SignedIn;
+        let (s, _) = google();
+        s.drive.d().add("root", "c.txt", "ccc");
+        s.state.lock().unwrap().token_uses = u32::MAX;
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(dir.path(), s.endpoints());
+        let who = |email: &str| SignedIn {
+            account: gosync_google::Account {
+                key: gosync_google::ClientKey {
+                    id: "x".into(),
+                    secret: None,
+                },
+                refresh_token: "refresh-1".into(),
+            },
+            email: email.into(),
+            name: "Test".into(),
+        };
+        e.save_account(&who("test@example.com")).unwrap();
+        let mut set = gosync_service::settings::Settings {
+            ready: true,
+            folder: e.folder.clone(),
+            theme: "dark".into(),
+            ..Default::default()
+        };
+        std::fs::create_dir(&e.folder).unwrap();
+        e.save_settings(&set).unwrap();
+        let service = Service::start(&e);
+        let mut a = connected(&e, dir);
+        a.until("signed in", |g| g.worker.is_some());
+        a.wait("sync", |v| v.synced_at.is_some());
+        assert!(
+            a.h.ctx.options(|o| o.theme_preference) == ThemePreference::Dark
+        );
+
+        // from the terminal to the window
+        call(&e, &["stop"]).unwrap();
+        a.until("stopped", |g| g.w().paused());
+        assert!(a.sees("Stopped") && a.sees("Start syncing"));
+        call(&e, &["limit", "down", "2M"]).unwrap();
+        a.until("the limit", |g| {
+            g.w().view().pace.limits.down.get() == 2_000_000
+        });
+        // and back
+        a.click("Start syncing");
+        a.until("syncing", |_| {
+            call(&e, &["status"]).unwrap()["state"] == "idle"
+        });
+        a.h.state().w().send(Cmd::Pace {
+            lanes: 7,
+            down: 0,
+            up: 5000,
+        });
+        a.h.state().w().send(Cmd::Every(30));
+        a.h.state().w().send(Cmd::Notify(false));
+        a.h.ctx.set_theme(ThemePreference::Light);
+        a.until("the settings on the disk", |_| {
+            let s = e.load_settings();
+            (s.lanes, s.limit_down, s.limit_up) == (7, 0, 5000)
+                && (s.every_min, s.notify) == (30, false)
+                && s.theme == "light"
+        });
+        set = e.load_settings();
+        assert!(set.ready && set.folder == e.folder);
+        // called to the front from the menu
+        assert_eq!(call(&e, &["show"]).unwrap(), "ok");
+
+        // gosyncd ends, and nobody starts it behind the back of the user
+        drop(service);
+        a.until("the news", |g| g.far.as_ref().unwrap().out().lost.is_some());
+        assert!(a.sees("GoSync is not running in the background"));
+        let _service = Service::start(&e);
+        a.until("it again", |g| g.far.as_ref().unwrap().out().lost.is_none());
+        a.wait("sync again", |v| v.synced_at.is_some());
+        assert!(a.sees("Everything is up to date"));
+
+        // signed out in the terminal
+        call(&e, &["logout"]).unwrap();
+        a.until("signed out", |g| g.worker.is_none());
+        assert!(a.sees("Your Google Drive, on this computer"));
     }
 
     #[test]
@@ -1962,10 +2155,8 @@ mod tests {
         let before = std::time::SystemTime::now() - Duration::from_secs(60);
         let f = std::fs::File::options().write(true).open(&file).unwrap();
         f.set_modified(before).unwrap();
-        let mut a = show(
-            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1),
-            dir,
-        );
+        let _service = Service::start(&e);
+        let mut a = connected(&e, dir);
         a.click("Sign in with Google");
         assert!(!a.sees("Waiting for the download"));
         a.click("Open Google's page");
@@ -2036,10 +2227,8 @@ mod tests {
             let f = std::fs::File::options().write(true).open(&f).unwrap();
             f.set_modified(at).unwrap();
         }
-        let mut a = show(
-            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1),
-            dir,
-        );
+        let _service = Service::start(&e);
+        let mut a = connected(&e, dir);
         a.click("Sign in with Google");
         a.shows("Use right-project");
         a.click("Use wrong-project");
@@ -2050,7 +2239,8 @@ mod tests {
         // out of the sign-in and to the other key
         a.click("Use another key");
         assert!(a.h.state().signing.is_none());
-        a.shows("used last time");
+        a.until("the key", |g| g.key().is_some());
+        assert!(a.sees("used last time"));
         let before = opened.lock().unwrap().len();
         a.click("Use right-project");
         a.until("the browser again", |_| {
@@ -2101,10 +2291,8 @@ mod tests {
             secret: None,
         })
         .unwrap();
-        let mut a = show(
-            Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1),
-            dir,
-        );
+        let _service = Service::start(&e);
+        let mut a = connected(&e, dir);
         a.click("Sign in with Google");
         a.until("folders", |g| {
             g.worker.is_some() && !g.w().view().folders.is_empty()

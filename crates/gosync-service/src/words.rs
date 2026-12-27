@@ -82,9 +82,10 @@ pub fn headline(v: &View) -> (String, String) {
             Some(s) => (transfer::title(s), s.rows[0].path.clone()),
             None => looking(v.looking.get()),
         },
-        Phase::Paused => {
-            ("Paused".into(), "Nothing is synced until you resume".into())
-        }
+        Phase::Paused => (
+            "Stopped".into(),
+            "Nothing is synced until you start it".into(),
+        ),
         Phase::Offline if !v.error.is_empty() => {
             ("Taking a break".into(), v.error.clone())
         }

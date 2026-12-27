@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// One step towards making both sides the same.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     /// Both sides already match: only record it.
     Adopt { id: String, path: String },
@@ -182,7 +182,7 @@ pub enum State {
 
 /// Which Drive folders are synced, by ID. A folder without a mark does what the
 /// folder above it does; the root is on unless it is marked off.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Picks {
     /// Marked as not synced.
     pub off: HashSet<String>,
