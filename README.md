@@ -30,9 +30,22 @@ it into your menu, under **Internet**.
 
 | System | Command |
 |---|---|
-| FreeBSD 15 | `pkg install ./gosync-*.pkg` (as root) |
+| FreeBSD 15 | `pkg install ./gosync-1*.pkg` (as root) |
 | Debian, Ubuntu, Linux Mint | `sudo apt install ./gosync_*_amd64.deb` |
-| Fedora | `sudo dnf install ./gosync-*.x86_64.rpm` |
+| Fedora | `sudo dnf install ./gosync-1*.x86_64.rpm` |
+
+**For a server without a screen,** take the package `gosync-server` instead. It
+has the same commands, but does not install any graphics libraries:
+
+| System | Command |
+|---|---|
+| FreeBSD 15 | `pkg install ./gosync-server-*.pkg` (as root) |
+| Debian, Ubuntu | `sudo apt install ./gosync-server_*_amd64.deb` |
+| Fedora | `sudo dnf install ./gosync-server-*.x86_64.rpm` |
+
+Then go on [here](#without-a-window). Only one of the two packages can be
+installed. To change from one to the other, remove the first one (on Debian and
+Ubuntu, that happens by itself). Your settings, the sign-in and the files stay.
 
 The packages are for 64-bit Intel and AMD computers. Everywhere else, and for the
 newest code, build it yourself:
