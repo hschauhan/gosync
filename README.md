@@ -139,12 +139,16 @@ The work is done by `gosyncd`, a small program in the background. `gosync` start
 when it is needed, and only talks to it: you can close the terminal, and the sync
 goes on. Until you have signed in and chosen what to sync, `gosyncd` just waits.
 
+On FreeBSD, the service works like `sshd`: one `gosyncd` runs as root. It syncs
+nothing itself, and starts one for each user who uses GoSync, which gives up root
+and becomes that user.
+
 **Starting with the computer** comes with the package `gosync-server`:
 
 | System | |
 |---|---|
 | Linux with systemd | On by itself: `gosync setup` arranges it. `gosync autostart off` changes that. The log is in `journalctl --user -u gosyncd` |
-| FreeBSD | As root: `sysrc gosyncd_enable=YES gosyncd_user=john`, with your name, then `service gosyncd start` |
+| FreeBSD | As root, once for all users: `sysrc gosyncd_enable=YES`, then `service gosyncd start`. Each user can change it with `gosync autostart off` |
 
 The browser may be on another computer. It then ends on a page that cannot load;
 paste the address of that page into the terminal. The exit code of `gosync status`

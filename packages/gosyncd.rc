@@ -4,10 +4,10 @@
 # REQUIRE: LOGIN NETWORKING
 # KEYWORD: shutdown
 #
-# Add these lines to /etc/rc.conf to sync the Google Drive of one user:
+# Add this line to /etc/rc.conf, and GoSync starts with the computer for every
+# user who has set it up:
 #
 # gosyncd_enable="YES"
-# gosyncd_user="john"
 
 . /etc/rc.subr
 
@@ -16,21 +16,9 @@ desc="GoSync, keeps Google Drive in sync"
 rcvar=gosyncd_enable
 pidfile=/var/run/gosyncd.pid
 procname=/usr/local/bin/gosyncd
-start_cmd=gosyncd_start
-
-gosyncd_start() {
-	if [ -z "$gosyncd_who" ]; then
-		err 1 "Set gosyncd_user in /etc/rc.conf to the user who syncs."
-	fi
-	# daemon(8) sets the home of the user. It does not start GoSync again when
-	# it ends: "gosync stop" has to count.
-	/usr/sbin/daemon -c -f -p $pidfile -u "$gosyncd_who" $procname &&
-	    echo "Starting $name for $gosyncd_who."
-}
+command=/usr/sbin/daemon
+command_args="-c -f -S -T $name -p $pidfile $procname"
 
 load_rc_config $name
 : ${gosyncd_enable:=NO}
-# rc.subr would run everything here as that user, also what needs root.
-gosyncd_who=$gosyncd_user
-unset gosyncd_user
 run_rc_command "$1"
