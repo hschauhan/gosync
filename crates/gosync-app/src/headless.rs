@@ -382,7 +382,8 @@ https://console.cloud.google.com/auth/clients, download its file, and run:
     }
     env.save_account(&who)
         .map_err(|e| format!("the sign-in could not be saved: {e}"))?;
-    io.say(&format!("Signed in as {}.", who.email));
+    // The link above fills half the screen: this has to stand out.
+    io.say(&format!("\n\nSigned in as {}\n\n", who.email));
     if call(env, &["reload"]).is_err() {
         io.say(if env.load_settings().ready {
             "Start syncing with: gosync --headless"
@@ -426,8 +427,9 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
     let mut s = env.load_settings();
     let again = s.ready;
     io.say(&format!(
-        "{NO_WARRANTY}\n\nSigned in as {}. Reading the list of your files. \
-            This can take a minute for a large Drive.",
+        "{NO_WARRANTY}\n\n\nSigned in as {}\n\n\n\
+            Reading the list of your files. This can take a minute for a \
+            large Drive.\n",
         who.email
     ));
     let rows = {
@@ -897,7 +899,7 @@ mod tests {
             sign_in(&s, &env, &["login", "--key", key.to_str().unwrap()]);
         assert!(
             code == 0
-                && text.contains("Signed in as test@example.com")
+                && text.contains("\n\n\nSigned in as test@example.com\n\n\n")
                 && text.contains("gosync setup"),
             "{text}"
         );
