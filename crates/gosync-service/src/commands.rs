@@ -340,6 +340,17 @@ fn show(s: &Status, io: &Io) -> i32 {
             }
         ));
     }
+    match (s.drive_used, s.drive_limit) {
+        (Some(used), Some(limit)) => io.say(&format!(
+            "Drive storage: {} of {} used",
+            size(used),
+            size(limit)
+        )),
+        (Some(used), None) => {
+            io.say(&format!("Drive storage: {} used", size(used)))
+        }
+        _ => {}
+    }
     io.say(&version(&s.version));
     s.needs_you as i32
 }
@@ -852,6 +863,29 @@ mod tests {
         (run(words, env, &io), paper.text())
     }
 
+    #[test]
+    fn the_storage_is_shown_as_far_as_it_is_known() {
+        let shown = |drive_used, drive_limit| {
+            let (_keep, paper, io) = io();
+            let s = Status {
+                drive_used,
+                drive_limit,
+                ..Status::default()
+            };
+            show(&s, &io);
+            paper.text()
+        };
+        let (tb, all) = (1_200_000_000_000, 5_500_000_000_000);
+        assert!(shown(Some(tb), Some(all))
+            .contains("\nDrive storage: 1.2 TB of 5.5 TB used\n"));
+        // an account without a limit
+        assert!(
+            shown(Some(tb), None).contains("\nDrive storage: 1.2 TB used\n")
+        );
+        // before Google has answered
+        assert!(!shown(None, None).contains("storage"));
+    }
+
     /// GoSync up to 1.0.0-alpha.2 waited for the question, and did not greet.
     #[test]
     fn a_gosync_from_before_gosyncd_is_noticed_and_ended() {
@@ -1207,6 +1241,7 @@ mod tests {
                     && text.contains("Everything is up to date")
                     && text.contains("test@example.com")
                     && text.contains("both ways")
+                    && text.contains("Drive storage: ")
                     && text.ends_with(&format!("GoSync {}\n", crate::VERSION)),
                 "{text}"
             );

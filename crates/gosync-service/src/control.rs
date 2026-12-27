@@ -59,6 +59,11 @@ pub struct Status {
     pub account: String,
     pub folder: PathBuf,
     pub two_way: bool,
+    /// Bytes that count against the storage of the account. None until Google
+    /// has said it.
+    pub drive_used: Option<u64>,
+    /// None if it is not known yet, or if the account has no limit.
+    pub drive_limit: Option<u64>,
     /// There is a window or a tray icon.
     pub window: bool,
     /// Of the gosyncd that is running.
@@ -695,6 +700,10 @@ impl Control {
             account: v.about.email.clone(),
             folder: v.folder.clone(),
             two_way: v.two_way,
+            // The same as in the window.
+            drive_used: (v.about.used > 0 || v.about.limit.is_some())
+                .then(|| v.about.used.max(v.usage.files())),
+            drive_limit: v.about.limit,
             window: self.windows.load(Relaxed) > 0,
             version: crate::VERSION.into(),
         }
