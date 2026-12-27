@@ -955,8 +955,9 @@ fn meddle(
     look: std::time::Duration,
     change: impl Fn() + Send + 'static,
 ) -> Vec<Action> {
-    for i in 0..40 {
-        w.drive.d().add("root", &format!("big{i:02}.bin"), "x");
+    // A second long, so that a busy computer has time to look around too.
+    for i in 0..160 {
+        w.drive.d().add("root", &format!("big{i:03}.bin"), "x");
     }
     w.drive.d().delay = std::time::Duration::from_millis(25);
     let mut e = w.engine();
