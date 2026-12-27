@@ -7,6 +7,8 @@
 pub mod account;
 #[cfg(unix)]
 pub mod autostart;
+#[cfg(all(test, unix))]
+mod big;
 pub mod browser;
 #[cfg(unix)]
 pub mod commands;
