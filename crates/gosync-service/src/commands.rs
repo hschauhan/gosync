@@ -4,6 +4,7 @@
 //! `gosync` in a terminal: a front end that asks gosyncd to do things.
 
 use crate::account::{free_space, read_key};
+use crate::autostart;
 use crate::control::{Choices, Status};
 use crate::link::{call, call_with, Link};
 use crate::questions::{self, Answers, Choice, Step, WAYS};
@@ -138,6 +139,14 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
                 "GoSync is running already."
             })
         }),
+        ["autostart"] => {
+            io.say(&autostart::now(env));
+            Ok(())
+        }
+        ["autostart", how @ ("on" | "off")] => {
+            autostart::set(env, *how == "on").map(|text| io.say(&text))
+        }
+        ["stop"] => stop(env, io),
         ["logout"] => start(env).and_then(|_| ask(env, io, words)),
         ["setup"] => setup(env, io),
         ["status"] => return status(env, io),
@@ -156,8 +165,8 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
             }
         }
         ["status", "--watch"] => return watch(env, io),
-        ["pause" | "resume" | "sync" | "stop" | "log" | "limit"
-        | "deletions" | "folders", ..] => ask(env, io, words),
+        ["pause" | "resume" | "sync" | "log" | "limit" | "deletions"
+        | "folders", ..] => ask(env, io, words),
         _ => {
             eprintln!(
                 "gosync: unknown command {}\n{}",
@@ -351,8 +360,21 @@ fn start(env: &Env) -> Result<bool, String> {
         Err(e) if gone(&e) => {}
         Err(e) => return Err(unreachable(&e)),
     }
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let program = me.with_file_name("gosyncd");
+    let up = |most: u64| {
+        let begin = Instant::now();
+        while begin.elapsed() < Duration::from_secs(most) {
+            if Link::open(env).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50))
+        }
+        false
+    };
+    // Where systemd can do it, it does it always, so it knows about it.
+    if autostart::start(env) && up(5) {
+        return Ok(true);
+    }
+    let program = autostart::gosyncd();
     let log = env.data.join("gosyncd.log");
     let failed = |e: io::Error| format!("{}: {e}", program.display());
     let out = env.private_file("gosyncd.log").map_err(failed)?;
@@ -374,6 +396,21 @@ fn start(env: &Env) -> Result<bool, String> {
         std::thread::sleep(Duration::from_millis(50))
     }
     Err(format!("gosyncd did not start. See {}", log.display()))
+}
+
+/// `gosync stop`: waits until it has ended, so that it can be started again at
+/// once.
+fn stop(env: &Env, io: &Io) -> Result<(), String> {
+    ask(env, io, &["stop"])?;
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(60) {
+        // The socket goes first, and the lock when everything is closed.
+        if Link::open(env).is_err() && matches!(env.lock(), Ok(Some(_))) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50))
+    }
+    Err("it has not ended yet, after a minute".into())
 }
 
 /// `gosync login`: signs in with a browser that may be on another computer.
@@ -585,6 +622,9 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
             window.\n  gosync status --watch    see what it does\n  gosync \
             stop              stop it",
     );
+    if let Some(text) = autostart::after_setup(env) {
+        io.say(&text)
+    }
     Ok(())
 }
 
@@ -839,9 +879,11 @@ mod tests {
             first_run(&s, e, dir.path());
             use_it(&s, e, &paper);
             assert_eq!(go(e, &["stop"], &[]).0, 0);
+            // it has really ended by now
+            assert_eq!(go(e, &["status"], &[]).0, NOT_RUNNING);
+            drop(e.lock().unwrap().expect("nobody holds the lock"));
             assert_eq!(run.join().unwrap(), 0);
         });
-        assert_eq!(go(&env, &["status"], &[]).0, NOT_RUNNING);
         // what was chosen counts after a restart too
         std::thread::scope(|t| {
             let (_keep, paper, io) = io();
