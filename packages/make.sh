@@ -114,6 +114,19 @@ To let GoSync start with this computer, for every user who sets it up:
 
 Each user then signs in, in the window or with: gosync login
 EOS
+}, {
+  type: upgrade
+  message: <<EOS
+If gosyncd runs as a service, change it to the new version with:
+
+    service gosyncd restart
+
+If not, this lets GoSync start with this computer, for every user who has set
+it up:
+
+    sysrc gosyncd_enable=YES
+    service gosyncd start
+EOS
 }]
 END
     } > "$meta/+MANIFEST"

@@ -335,6 +335,7 @@ pub fn run(
         state: String::new(),
     };
     let mut rung = 0;
+    let mut look = Instant::now() + Duration::from_secs(5);
     while !control.stop.load(Relaxed) && !stop.load(Relaxed) {
         for l in daemon.news(&mut heard, demo) {
             say(&l)
@@ -342,6 +343,11 @@ pub fn run(
         // Many changes at once are one. And a signal does not ring.
         std::thread::sleep(CALM);
         daemon.bell.wait(&mut rung, Duration::from_secs(1));
+        // The service may have been switched on in the meantime.
+        if !demo && Instant::now() >= look {
+            crate::master::register();
+            look = Instant::now() + Duration::from_secs(60)
+        }
     }
     // What was changed in the last moment.
     for l in daemon.news(&mut heard, demo) {
