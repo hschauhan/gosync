@@ -114,6 +114,11 @@ pub fn command(args: &[String]) -> Option<i32> {
         println!("{}", crate::USAGE);
         return Some(0);
     }
+    // Needs no gosyncd, and starts none.
+    if words == ["--version"] || words == ["-V"] {
+        println!("gosync {}", crate::VERSION);
+        return Some(0);
+    }
     if words.first().is_none_or(|w| w.starts_with('-'))
         && !words.contains(&"--headless")
     {
@@ -330,7 +335,22 @@ fn show(s: &Status, io: &Io) -> i32 {
             }
         ));
     }
+    io.say(&version(&s.version));
     s.needs_you as i32
+}
+
+/// Which GoSync is running. After an update, the old one goes on until it is
+/// ended. `status` starts the new one, and unlike `start` it does not turn on a
+/// sync that the user has stopped.
+fn version(running: &str) -> String {
+    let here = crate::VERSION;
+    if running == here {
+        return format!("GoSync {here}");
+    }
+    format!(
+        "GoSync {running} is running, but {here} is installed. To use it, run: \
+            gosync quit && gosync status"
+    )
 }
 
 /// Starts gosyncd, unless GoSync is running. It lives on when the terminal is
@@ -821,6 +841,28 @@ mod tests {
         (run(words, env, &io), paper.text())
     }
 
+    #[test]
+    fn an_old_gosyncd_after_an_update_is_noticed() {
+        let shown = |version: &str| {
+            let (_keep, paper, io) = io();
+            let s = Status {
+                version: version.into(),
+                ..Status::default()
+            };
+            show(&s, &io);
+            paper.text()
+        };
+        let same = shown(crate::VERSION);
+        assert!(!same.contains("installed"), "{same}");
+        let old = shown("0.9.0");
+        assert!(
+            old.contains("GoSync 0.9.0 is running")
+                && old.contains(&format!("{} is installed", crate::VERSION))
+                && old.contains("gosync quit && gosync status"),
+            "{old}"
+        );
+    }
+
     fn until(what: &str, ok: impl Fn() -> bool) {
         let t = Instant::now();
         while !ok() {
@@ -1107,7 +1149,8 @@ mod tests {
                 code == 0
                     && text.contains("Everything is up to date")
                     && text.contains("test@example.com")
-                    && text.contains("both ways"),
+                    && text.contains("both ways")
+                    && text.ends_with(&format!("GoSync {}\n", crate::VERSION)),
                 "{text}"
             );
             let (code, text) = go(e, &["status", "--json"], &[]);
@@ -1115,6 +1158,8 @@ mod tests {
                 code == 0 && text.contains("\"state\": \"idle\""),
                 "{text}"
             );
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["version"], crate::VERSION);
             // one at a time
             for c in ["--headless"] {
                 assert!(

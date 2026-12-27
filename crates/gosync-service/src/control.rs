@@ -61,6 +61,8 @@ pub struct Status {
     pub two_way: bool,
     /// There is a window or a tray icon.
     pub window: bool,
+    /// Of the gosyncd that is running.
+    pub version: String,
 }
 
 /// What there is to choose from, before the first sync and later.
@@ -213,7 +215,7 @@ impl Control {
             (&s).write_all((v.to_string() + "\n").as_bytes())
         };
         tell(json!({
-            "gosync": env!("CARGO_PKG_VERSION"),
+            "gosync": crate::VERSION,
             "protocol": PROTOCOL,
         }))?;
         let mut from = BufReader::new(s.try_clone()?);
@@ -694,6 +696,7 @@ impl Control {
             folder: v.folder.clone(),
             two_way: v.two_way,
             window: self.windows.load(Relaxed) > 0,
+            version: crate::VERSION.into(),
         }
     }
 }

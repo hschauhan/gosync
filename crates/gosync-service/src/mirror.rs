@@ -558,7 +558,7 @@ impl Reader {
             Link::open(&self.env).map_err(|e| e.to_string())
         };
         let l = open()?;
-        if l.version == env!("CARGO_PKG_VERSION") || self.replaced() {
+        if l.version == crate::VERSION || self.replaced() {
             return Ok(l);
         }
         // An old one, from before an update. Its files are new already.
