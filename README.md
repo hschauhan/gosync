@@ -90,7 +90,8 @@ and you do it once.
    Google Drive.
 4. If the Drive API is not switched on for your key, GoSync says so and opens the
    page where you press **Enable**.
-5. Answer the questions about what to sync, and press **Start**.
+5. GoSync asks what to sync and how, one question at a time. Nothing is
+   downloaded until you press **Start** at the end.
 
 Something wrong? **Use another key** is on every page of the sign-in, and
 **Sign out** lets you start over with another account.

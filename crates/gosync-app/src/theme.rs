@@ -275,6 +275,40 @@ pub fn switch(ui: &mut Ui, on: &mut bool, name: &str) -> Response {
     resp
 }
 
+/// One of several answers, of which only one can be chosen: its name, and below
+/// it what it means. The whole box can be clicked.
+pub fn option(ui: &mut Ui, on: bool, name: &str, about: &str) -> Response {
+    let p = pal(ui);
+    let wide = ui.available_width();
+    let text = |text: &str, font, ink| {
+        ui.painter().layout(text.into(), font, ink, wide - 60.0)
+    };
+    let name_text = text(name, bold(15.0), p.text);
+    let about_text = text(about, FontId::proportional(13.0), p.dim);
+    let (first, second) = (name_text.size().y, about_text.size().y);
+    let (r, resp) = ui
+        .allocate_exact_size(vec2(wide, first + second + 26.0), Sense::click());
+    resp.widget_info(|| {
+        WidgetInfo::selected(Role::RadioButton, true, on, name)
+    });
+    let bright = on || resp.hovered() || resp.has_focus();
+    let line = if bright { ORANGE } else { p.line };
+    let fill = if on { p.soft } else { p.back };
+    let paint = ui.painter();
+    let edge = Stroke::new(if on { 1.5 } else { 1.0 }, line);
+    paint.rect(r, 11.0, fill, edge, StrokeKind::Inside);
+    let dot = r.left_top() + vec2(24.0, 12.0 + first / 2.0);
+    let ring = if on { ORANGE } else { p.dim };
+    paint.circle_stroke(dot, 8.0, Stroke::new(1.5, ring));
+    if on {
+        paint.circle_filled(dot, 4.5, ORANGE);
+    }
+    let at = r.left_top() + vec2(46.0, 12.0);
+    paint.galley(at, name_text, p.text);
+    paint.galley(at + vec2(0.0, first + 2.0), about_text, p.dim);
+    resp
+}
+
 /// The state of a tick box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {

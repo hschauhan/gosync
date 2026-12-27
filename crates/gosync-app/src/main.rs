@@ -35,6 +35,7 @@ mod tree;
 mod ui;
 mod usage;
 mod welcome;
+mod wizard;
 mod worker;
 
 use eframe::egui;
@@ -200,6 +201,9 @@ fn main() -> eframe::Result {
                     gui.leave_demo();
                     gui.worker = Some(worker::Worker::scene(s));
                 }
+                if let Some(n) = word.strip_prefix("step") {
+                    gui.show_step(n.parse().unwrap_or(1))
+                }
                 match word {
                     "folders" => gui.page = ui::Page::Folders,
                     "account" => gui.page = ui::Page::Account,
@@ -209,7 +213,6 @@ fn main() -> eframe::Result {
                     "enable" => gui.show_step_three(false),
                     "enabling" => gui.show_step_three(true),
                     "signin" => gui.sign_in_button(),
-                    "setup" => gui.w().view().ready = false, // with --demo
                     // with --demo: looks like the real thing
                     "real" => gui.demo_home = None,
                     "dark" => cc.egui_ctx.set_theme(egui::Theme::Dark),

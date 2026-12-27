@@ -1,19 +1,18 @@
 // Copyright (C) 2026 Himanshu Chauhan
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Before the first sync: signing in, the user's own key, and choosing folders.
+//! Before the first sync: signing in, and the user's own key.
 
 use crate::art::Cloud;
 use crate::chooser::{Choice, Chooser};
 use crate::icons::Icon;
 use crate::settings::SignedIn;
 use crate::theme::*;
-use crate::tree::{folder_tree, Chosen};
-use crate::ui::{ago, size, Gui};
-use crate::worker::{Cmd, Phase, Worker};
+use crate::ui::{ago, Gui};
+use crate::worker::Worker;
 use eframe::egui::*;
 use gosync_core::remote::RemoteError;
-use gosync_core::{BothChanged, OneSide, Rules};
+use gosync_core::{BothChanged, OneSide};
 use gosync_google::{
     sign_in, Account, ClientKey, Google, SignInError, DRIVE_OFF,
 };
@@ -73,29 +72,6 @@ pub const DELETED_ON_DRIVE: &[(OneSide, &str)] = &[
     (OneSide::DeleteToo, "Delete it here too"),
     (OneSide::BringBack, "Bring it back"),
 ];
-
-/// What the user must decide before the first sync. Nothing is chosen for them.
-#[derive(Clone, Copy, Default)]
-pub struct Answers {
-    two_way: Option<bool>,
-    edited: Option<BothChanged>,
-    deleted_here: Option<OneSide>,
-    deleted_on_drive: Option<OneSide>,
-}
-
-impl Answers {
-    /// Everything together, once all questions are answered.
-    fn all(&self) -> Option<(bool, Rules)> {
-        Some((
-            self.two_way?,
-            Rules {
-                both_changed: self.edited?,
-                deleted_here: self.deleted_here?,
-                deleted_on_drive: self.deleted_on_drive?,
-            },
-        ))
-    }
-}
 
 /// Asks Google whose Drive it is.
 pub fn look(account: Account, ep: gosync_google::Endpoints) -> Answer {
@@ -186,14 +162,22 @@ pub fn free_space(folder: &Path) -> Option<u64> {
 /// That there is no warranty, and the licence, in a small box at the bottom of
 /// the page, or after its end if the page is longer than the window.
 pub fn disclaimer(ui: &mut Ui) {
-    let link = "https://github.com/hschauhan/gosync#no-warranty-and-license";
-    let p = pal(ui);
     // The height is known from the last frame.
     let id = Id::unique("disclaimer");
     let high = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(120.0);
     let free = ui.clip_rect().bottom() - ui.cursor().top() - high - 28.0;
     ui.add_space(free.max(0.0));
 
+    let top = ui.cursor().top();
+    card(ui, no_warranty);
+    let high = ui.min_rect().bottom() - top;
+    ui.data_mut(|d| d.insert_temp(id, high));
+}
+
+/// The words of the disclaimer.
+pub fn no_warranty(ui: &mut Ui) {
+    let link = "https://github.com/hschauhan/gosync#no-warranty-and-license";
+    let p = pal(ui);
     let grey = TextFormat::simple(FontId::proportional(12.0), p.dim);
     let mut text = text::LayoutJob::default();
     text.append("NO WARRANTY.", 0.0, TextFormat::simple(bold(12.0), p.red));
@@ -211,20 +195,15 @@ pub fn disclaimer(ui: &mut Ui) {
         0.0,
         grey,
     );
-    let top = ui.cursor().top();
-    card(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
-        ui.label(text);
-        ui.hyperlink_to(
-            RichText::new("License: MIT or Apache 2.0")
-                .size(12.0)
-                .color(p.dim)
-                .underline(),
-            link,
-        );
-    });
-    let high = ui.min_rect().bottom() - top;
-    ui.data_mut(|d| d.insert_temp(id, high));
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.label(text);
+    ui.hyperlink_to(
+        RichText::new("License: MIT or Apache 2.0")
+            .size(12.0)
+            .color(p.dim)
+            .underline(),
+        link,
+    );
 }
 
 /// What to do now, in large letters. Signing in has three such steps.
@@ -614,8 +593,8 @@ impl Gui {
         );
         text.label(
             RichText::new(
-                "GoSync starts by only downloading. Nothing on Drive changes \
-                    unless you turn that on later.",
+                "After signing in, you choose what to sync and how. Nothing \
+                    is downloaded before that.",
             )
             .size(13.0)
             .color(Color32::WHITE),
@@ -774,219 +753,5 @@ impl Gui {
                 Err(e) => self.problem = e,
             }
         }
-    }
-
-    /// Signed in for the first time: what to sync, how, and where to.
-    pub fn setup(&mut self, ui: &mut Ui) {
-        let p = pal(ui);
-        ui.spacing_mut().item_spacing.y = 14.0;
-        let (phase, rows, email, error, folder) = {
-            let v = self.w().view();
-            (
-                v.phase,
-                v.folders.clone(),
-                v.about.email.clone(),
-                v.error.clone(),
-                v.folder.clone(),
-            )
-        };
-        title(
-            ui,
-            "What do you want to sync?",
-            "Nothing is downloaded until you press Start.",
-        );
-        let mut out = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            dim(ui, "Signed in as");
-            ui.label(RichText::new(&email).font(bold(16.0)).color(p.text));
-            ui.add_space(8.0);
-            out = ui
-                .button("Sign out")
-                .on_hover_text("To use another account or another key")
-                .clicked();
-        });
-        if out {
-            return self.sign_out();
-        }
-        if !error.is_empty()
-            || matches!(phase, Phase::Offline | Phase::Stuck | Phase::SignedOut)
-        {
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    badge(ui, Icon::Warn, p.amber, 34.0);
-                    ui.label(match phase {
-                        Phase::Offline if error.is_empty() => {
-                            "Google cannot be reached. GoSync tries again \
-                                every 30 seconds."
-                        }
-                        Phase::SignedOut => {
-                            "Google signed you out. Please sign in again."
-                        }
-                        _ => &error,
-                    });
-                    if ui.button("Try again").clicked() {
-                        self.w().send(Cmd::Sync)
-                    }
-                })
-            });
-        }
-        if rows.is_empty() {
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(Spinner::new().size(24.0).color(ORANGE));
-                    dim(
-                        ui,
-                        "Reading the list of your files. This can take a \
-                            minute for a large Drive.",
-                    );
-                })
-            });
-            return;
-        }
-        if self.where_to.is_empty() {
-            self.where_to = folder.display().to_string()
-        }
-        let mut draft = self.draft.take().unwrap_or_default();
-        card(ui, |ui| {
-            folder_tree(ui, &rows, &mut draft, &mut self.open);
-        });
-        card(ui, |ui| {
-            let a = &mut self.answers;
-
-            /// A question with a few answers side by side.
-            fn ask<T: Copy + PartialEq>(
-                ui: &mut Ui,
-                what: &str,
-                about: &str,
-                now: &mut Option<T>,
-                all: &[(T, &str)],
-            ) {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
-                    heading(ui, what);
-                    dim(ui, about);
-                    let all: Vec<_> =
-                        all.iter().map(|(v, name)| (Some(*v), *name)).collect();
-                    ui.horizontal(|ui| segments(ui, now, &all));
-                });
-            }
-            ask(
-                ui,
-                "Which way should files go?",
-                "Download only never changes anything on Drive.",
-                &mut a.two_way,
-                &[(false, "Download only"), (true, "Both ways")],
-            );
-            ask(
-                ui,
-                "If a file was edited here and on Drive?",
-                "The version that is replaced goes to GoSync's trash or \
-                    Drive's version history.",
-                &mut a.edited,
-                EDITED_ON_BOTH,
-            );
-            let about = if a.two_way == Some(false) {
-                "Only used if you switch to Both ways later."
-            } else {
-                "The file is still on Drive."
-            };
-            ask(
-                ui,
-                "If you delete a file on this computer?",
-                about,
-                &mut a.deleted_here,
-                DELETED_HERE,
-            );
-            ask(
-                ui,
-                "If a file is deleted on Drive?",
-                "The file is still on this computer.",
-                &mut a.deleted_on_drive,
-                DELETED_ON_DRIVE,
-            );
-            dim(ui, "You can change all of this later in Settings.");
-        });
-        let answers = self.answers.all();
-        let to = PathBuf::from(self.where_to.trim());
-        let (choice, free) = (Chosen::new(&rows, &draft), free_space(&to));
-        let need = choice.total();
-        // Leaves some room, like the engine does.
-        let fits = free.is_none_or(|f| f > need.saturating_add(500_000_000));
-        let mut start = false;
-        card(ui, |ui| {
-            let label = ui
-                .label(
-                    RichText::new("Folder on this computer")
-                        .font(bold(15.0))
-                        .color(p.text),
-                )
-                .id;
-            ui.add(
-                TextEdit::singleline(&mut self.where_to)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 8))
-                    .background_color(p.soft),
-            )
-            .labelled_by(label);
-            if std::fs::read_dir(&to).is_ok_and(|mut d| d.next().is_some()) {
-                dim(
-                    ui,
-                    "This folder already has files in it. If one differs from \
-                        Drive, it counts as edited on both, and your answer \
-                        above decides.",
-                );
-            }
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(
-                    fits && !choice.nothing()
-                        && answers.is_some()
-                        && to.is_absolute(),
-                    |ui| start = primary(ui, "Start").clicked(),
-                );
-                let text = if choice.nothing() {
-                    "Tick what you want to sync".into()
-                } else if fits && answers.is_none() {
-                    "Please answer the questions above".into()
-                } else {
-                    format!(
-                        "{} to sync, {} free on this disk",
-                        size(need),
-                        free.map_or("?".into(), size)
-                    )
-                };
-                ui.label(
-                    RichText::new(if fits {
-                        text
-                    } else {
-                        format!("{text}. Please untick some folders")
-                    })
-                    .color(if fits {
-                        p.dim
-                    } else {
-                        p.red
-                    }),
-                );
-            });
-            dim(
-                ui,
-                "Google Docs, Sheets and Slides stay online; they are not \
-                    files that can be copied.",
-            );
-        });
-        disclaimer(ui);
-        if let (true, true, Some((two_way, rules))) =
-            (start, self.worker.is_some(), answers)
-        {
-            self.w().send(Cmd::Start {
-                picks: std::mem::take(&mut draft),
-                folder: to,
-                two_way,
-                rules,
-            });
-            self.answers = Answers::default();
-            self.where_to.clear();
-        }
-        self.draft = Some(draft).filter(|d| *d != Default::default());
     }
 }

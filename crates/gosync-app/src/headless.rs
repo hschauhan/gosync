@@ -5,15 +5,12 @@
 
 use crate::control::{call, Control, Status};
 use crate::settings::{Env, Settings};
-use crate::theme::Mark;
 use crate::tree::{pick, Chosen};
 use crate::ui::size;
-use crate::welcome::{
-    free_space, look, read_key, Answer, DELETED_HERE, DELETED_ON_DRIVE,
-    EDITED_ON_BOTH,
-};
-use crate::worker::{describe, Phase, Worker};
-use gosync_core::{Picks, Rules};
+use crate::welcome::{free_space, look, read_key, Answer};
+use crate::wizard::{self, Answers, Choice, Step, WAYS};
+use crate::worker::{describe, FolderRow, Phase, Worker};
+use gosync_core::Picks;
 use gosync_google::{sign_in_with, ClientKey};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -77,28 +74,33 @@ impl Io {
             .map_err(|_| "stopped: no answer".into())
     }
 
-    /// Asks until one of the choices is picked. There is no default.
-    fn choose<T: Copy>(
-        &self,
-        what: &str,
-        all: &[(T, &str)],
-    ) -> Result<T, String> {
-        self.say(&format!("\n{what}"));
-        for (i, (_, name)) in all.iter().enumerate() {
-            self.say(&format!("  {}) {name}", i + 1))
+    /// Asks until one of the choices is picked. There is no default. None: the
+    /// user wants to go back.
+    fn choose<T: Copy>(&self, all: &[Choice<T>]) -> Result<Option<T>, String> {
+        let wide = all.iter().map(|c| c.1.len()).max().unwrap_or(0);
+        for (i, (_, name, about)) in all.iter().enumerate() {
+            self.say(&format!("  {}) {name:wide$}  {about}", i + 1))
         }
         loop {
-            let n = self
-                .ask("> ")?
+            let text = self.ask("> ")?;
+            if is_back(&text) {
+                return Ok(None);
+            }
+            let n = text
                 .parse::<usize>()
                 .ok()
                 .and_then(|n| all.get(n.checked_sub(1)?));
-            if let Some((v, _)) = n {
-                return Ok(*v);
+            if let Some((v, ..)) = n {
+                return Ok(Some(*v));
             }
             self.say(&format!("Please type a number from 1 to {}.", all.len()));
         }
     }
+}
+
+/// The user wants the question before this one.
+fn is_back(text: &str) -> bool {
+    text.eq_ignore_ascii_case("back")
 }
 
 /// Runs a command, if there is one, and returns the exit code.
@@ -464,12 +466,124 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
         }
     };
 
-    // What to sync: numbers from the list, or paths.
-    let c = Chosen::new(&rows, &Picks::default());
+    let mut picks = Picks::default();
+    if s.folder.as_os_str().is_empty() {
+        s.folder = env.folder.clone()
+    }
+    let mut a = Answers::default();
+    let (mut step, mut changing) = (Step::Way, false);
+    io.say("Type \"back\" to return to the question before.");
+    let (two_way, rules) = loop {
+        let mut steps = a.steps();
+        // The record belongs to the folder, so that one stays when setup is run
+        // again.
+        steps.retain(|s| !again || *s != Step::Place);
+        let at = steps.iter().position(|s| *s == step).unwrap_or(0);
+        io.say(&format!(
+            "\nStep {} of {}: {}",
+            at + 1,
+            steps.len(),
+            step.question()
+        ));
+        let answered = match step {
+            Step::Way => io.choose(WAYS)?.map(|v| a.two_way = Some(v)),
+            Step::Folders => {
+                ask_folders(io, &rows)?.map(|chosen| picks = chosen)
+            }
+            Step::Place => ask_place(env, io)?.map(|to| s.folder = to),
+            Step::Edited => {
+                io.choose(&wizard::edited())?.map(|v| a.edited = Some(v))
+            }
+            Step::DeletedHere => io
+                .choose(&wizard::deleted_here())?
+                .map(|v| a.deleted_here = Some(v)),
+            Step::DeletedOnDrive => io
+                .choose(&wizard::deleted_on_drive(a.two_way == Some(true)))?
+                .map(|v| a.deleted_on_drive = Some(v)),
+            Step::Summary => {
+                steps.pop(); // the summary itself
+                let chosen = Chosen::new(&rows, &picks);
+                for (n, q) in steps.iter().enumerate() {
+                    let text = match q {
+                        Step::Folders => chosen.names(&rows),
+                        Step::Place => s.folder.display().to_string(),
+                        other => a.told(*other),
+                    };
+                    io.say(&format!("  {}) {:18} {text}", n + 1, q.short()))
+                }
+                let (need, free) = (chosen.total(), free_space(&s.folder));
+                io.say(&wizard::room(need, free));
+                // Better to say it now than to stop half way.
+                let fits = again || wizard::fits(need, free);
+                if !fits {
+                    io.say("That does not fit. Choose less, or another disk.")
+                }
+                match ask_summary(io, &steps, fits)? {
+                    Next::Save => match a.all() {
+                        Some(all) => break all,
+                        None => step = a.after_change(),
+                    },
+                    Next::Back => step = steps[steps.len() - 1],
+                    Next::Change(to) => (step, changing) = (to, true),
+                }
+                continue;
+            }
+        };
+        step = if changing {
+            // Whether it was changed or not: on to what is still open.
+            let next = a.after_change();
+            changing = next != Step::Summary;
+            next
+        } else if answered.is_none() {
+            steps[at.saturating_sub(1)]
+        } else {
+            let mut steps = a.steps();
+            steps.retain(|s| !again || *s != Step::Place);
+            steps[at + 1]
+        };
+    };
+    (s.two_way, s.rules) = (two_way, rules);
+    std::fs::create_dir_all(&s.folder)
+        .map_err(|e| format!("{}: {e}", s.folder.display()))?;
+    (s.excluded, s.included, s.ready) = (picks.off, picks.on, true);
+    env.save_settings(&s)
+        .map_err(|e| format!("the settings could not be saved: {e}"))?;
+    io.say("\nSaved. Start syncing with: gosync --headless");
+    Ok(())
+}
+
+/// What to do after the summary.
+enum Next {
+    Save,
+    Back,
+    Change(Step),
+}
+
+/// Waits for a decision about the summary.
+fn ask_summary(io: &Io, steps: &[Step], fits: bool) -> Result<Next, String> {
+    loop {
+        let text = io.ask(
+            "Type a number to change it, \"save\" to finish, or \"quit\":\n> ",
+        )?;
+        let n = text.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        match text.to_lowercase().as_str() {
+            "save" if fits => return Ok(Next::Save),
+            "quit" => return Err("stopped: nothing was saved".into()),
+            "back" => return Ok(Next::Back),
+            _ => {}
+        }
+        if let Some(s) = n.and_then(|n| steps.get(n)) {
+            return Ok(Next::Change(*s));
+        }
+    }
+}
+
+/// What to sync: numbers from the list, or paths. None: back.
+fn ask_folders(io: &Io, rows: &[FolderRow]) -> Result<Option<Picks>, String> {
+    let c = Chosen::new(rows, &Picks::default());
     let top: Vec<usize> = (1..rows.len())
         .filter(|i| !rows[*i].path.contains('/'))
         .collect();
-    io.say("\nWhat do you want to sync?");
     for (n, i) in top.iter().enumerate() {
         io.say(&format!("  {}) {}  ({})", n + 1, rows[*i].path, c.note(*i)))
     }
@@ -478,10 +592,13 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
             folder inside\nanother works too, for example: 1, 3, Photos/2024",
         c.note(0)
     ));
-    let picks = 'again: loop {
+    'again: loop {
         let text = io.ask("> ")?;
+        if is_back(&text) {
+            return Ok(None);
+        }
         if text.eq_ignore_ascii_case("all") {
-            break Picks::default();
+            return Ok(Some(Picks::default()));
         }
         let mut picks = Picks {
             off: [rows[0].id.clone()].into(),
@@ -493,82 +610,35 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
                 .ok()
                 .and_then(|n| top.get(n.checked_sub(1)?))
                 .map_or(t.trim_matches('/'), |i| &rows[*i].path);
-            if path.is_empty() || !pick(&rows, &mut picks, path, true) {
+            if path.is_empty() || !pick(rows, &mut picks, path, true) {
                 io.say(&format!("There is no folder \"{t}\" on your Drive."));
                 continue 'again;
             }
         }
-        if Chosen::new(&rows, &picks).mark(0) != Mark::Off {
-            break picks;
+        if !Chosen::new(rows, &picks).nothing() {
+            return Ok(Some(picks));
         }
-    };
+    }
+}
 
-    // How to sync. Nothing is chosen for the user.
-    s.two_way = io.choose(
-        "Which way should files go? Download only never changes anything on \
-            Drive.",
-        &[(false, "Download only"), (true, "Both ways")],
-    )?;
-    s.rules = Rules {
-        both_changed: io.choose(
-            "If a file was edited here and on Drive?",
-            EDITED_ON_BOTH,
-        )?,
-        deleted_here: io.choose(
-            if s.two_way {
-                "If you delete a file on this computer?"
-            } else {
-                "If you delete a file on this computer? Only used if you sync \
-                    both ways later."
-            },
-            DELETED_HERE,
-        )?,
-        deleted_on_drive: io
-            .choose("If a file is deleted on Drive?", DELETED_ON_DRIVE)?,
-    };
-
-    // The record belongs to the folder, so that one stays when setup is run
-    // again.
-    if !again {
-        s.folder = loop {
-            let t = io.ask(&format!(
-                "\nFolder on this computer (press Enter for {}):\n> ",
-                env.folder.display()
-            ))?;
-            let to = match t.strip_prefix("~/") {
-                _ if t.is_empty() => env.folder.clone(),
-                Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
-                None => PathBuf::from(&t),
-            };
-            if to.is_absolute() {
-                break to;
-            }
-            io.say("Please type a full path, starting with / or ~/");
+/// The folder on this computer. None: back.
+fn ask_place(env: &Env, io: &Io) -> Result<Option<PathBuf>, String> {
+    loop {
+        let t = io.ask(&format!(
+            "Press Enter for {}, or type another folder:\n> ",
+            env.folder.display()
+        ))?;
+        let to = match t.strip_prefix("~/") {
+            _ if t.is_empty() => env.folder.clone(),
+            _ if is_back(&t) => return Ok(None),
+            Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+            None => PathBuf::from(&t),
         };
+        if to.is_absolute() {
+            return Ok(Some(to));
+        }
+        io.say("Please type a full path, starting with / or ~/");
     }
-    // Better to say it now than to stop half way.
-    let (need, free) =
-        (Chosen::new(&rows, &picks).total(), free_space(&s.folder));
-    if !again && free.is_some_and(|f| f < need.saturating_add(500_000_000)) {
-        return Err(format!(
-            "{} to sync, but only {} free on this disk. Please run setup again \
-                and choose less",
-            size(need),
-            size(free.unwrap_or(0))
-        ));
-    }
-    std::fs::create_dir_all(&s.folder)
-        .map_err(|e| format!("{}: {e}", s.folder.display()))?;
-    (s.excluded, s.included, s.ready) = (picks.off, picks.on, true);
-    env.save_settings(&s)
-        .map_err(|e| format!("the settings could not be saved: {e}"))?;
-    io.say(&format!(
-        "\n{} to sync, {} free on this disk.\nStart syncing with: gosync \
-            --headless",
-        size(need),
-        free.map_or("?".into(), size)
-    ));
-    Ok(())
 }
 
 /// Syncs until it is told to stop. What happens goes to the output, for the log
@@ -835,7 +905,7 @@ mod tests {
         assert!(go(&env, &["--headless"], &[]).1.contains("gosync setup"));
 
         // no answer, no start
-        let (code, text) = go(&env, &["setup"], &["1", "", "7"]);
+        let (code, text) = go(&env, &["setup"], &["", "7"]);
         assert!(
             code == 1
                 && text.contains("No warranty")
@@ -846,9 +916,32 @@ mod tests {
         let (code, text) = go(
             &env,
             &["setup"],
-            &["", "9", "1, skip/inner", "2", "1", "1", "1", "nowhere", ""],
+            &[
+                "2",
+                "",
+                "9",
+                "back",
+                "2",
+                "1, skip/inner",
+                "nowhere",
+                "",
+                "1",
+                "1", // download only: that was the last question
+                "save it",
+                "1",
+                "1",
+                "1",
+                "save",
+            ],
         );
         assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("Step 6 of 6: Ready to start")
+                && text.contains("Step 5 of 7: If you delete a file")
+                && text.contains("Step 7 of 7: Ready to start")
+                && text.contains("Keep, Skip/Inner"),
+            "{text}"
+        );
         assert!(
             text.contains("There is no folder \"9\"")
                 && text.contains("Please type a full path"),
