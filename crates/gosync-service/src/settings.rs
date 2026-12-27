@@ -86,12 +86,21 @@ impl Env {
 
     /// Held while GoSync runs, so that two copies never sync the same folder.
     pub fn lock(&self) -> io::Result<Option<File>> {
+        self.hold("lock")
+    }
+
+    /// Held while there is a window: one is enough.
+    pub fn window_lock(&self) -> io::Result<Option<File>> {
+        self.hold("window.lock")
+    }
+
+    fn hold(&self, name: &str) -> io::Result<Option<File>> {
         private_dir(&self.data)?;
         let f = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.data.join("lock"))?;
+            .open(self.data.join(name))?;
         match f.try_lock() {
             Ok(()) => Ok(Some(f)),
             Err(fs::TryLockError::WouldBlock) => Ok(None),

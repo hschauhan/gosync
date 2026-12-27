@@ -56,20 +56,17 @@ files() {
         strip "$p/bin/$f"
     done
     install -m 644 LICENSE-MIT LICENSE-APACHE "$p/$2/"
-    # gosync has no service yet: its window still syncs by itself.
-    [ $name = gosync ] || {
-        case $1 in
-        /usr/local)
-            install -d "$p/etc/rc.d"
-            install -m 755 packages/gosyncd.rc "$p/etc/rc.d/gosyncd"
-            ;;
-        *)
-            install -d "$p/lib/systemd/user"
-            install -m 644 packages/gosyncd.service "$p/lib/systemd/user/"
-            ;;
-        esac
-        return 0
-    }
+    case $1 in
+    /usr/local)
+        install -d "$p/etc/rc.d"
+        install -m 755 packages/gosyncd.rc "$p/etc/rc.d/gosyncd"
+        ;;
+    *)
+        install -d "$p/lib/systemd/user"
+        install -m 644 packages/gosyncd.service "$p/lib/systemd/user/"
+        ;;
+    esac
+    [ $name = gosync ] || return 0
     install -m 644 assets/fonts/OFL.txt "$p/$2/LICENSE-FONTS"
     install -d "$p/share/applications"
     install -m 644 assets/gosync.desktop "$p/share/applications/"
@@ -105,10 +102,8 @@ freebsd() {
         echo "categories: [net]"
         echo "licenselogic: or"
         echo "licenses: [MIT, APACHE20]"
-        if [ $name = gosync ]; then
-            window_on_freebsd
-        else
-            cat <<'END'
+        [ $name != gosync ] || window_on_freebsd
+        cat <<'END'
 messages: [{
   type: install
   message: <<EOS
@@ -117,11 +112,10 @@ To let GoSync start with this computer, for every user who sets it up:
     sysrc gosyncd_enable=YES
     service gosyncd start
 
-Each user then runs: gosync login
+Each user then signs in, in the window or with: gosync login
 EOS
 }]
 END
-        fi
     } > "$meta/+MANIFEST"
     (cd "$root" && find usr -type f | sed 's,^,/,') > "$root/plist"
     pkg create -q -m "$meta" -r "$root" -p "$root/plist" -o "$out"
@@ -189,19 +183,17 @@ Homepage: $site
 Description: $short
  $long
 END
-    [ $name = gosync ] || {
-        {
-            printf '#!/bin/sh\nset -e\n'
-            cat packages/service.sh
-            echo '[ "$1" != configure ] || service_on'
-        } > "$root/DEBIAN/postinst"
-        {
-            printf '#!/bin/sh\nset -e\n'
-            cat packages/service.sh
-            echo '[ "$1" != remove ] || service_off'
-        } > "$root/DEBIAN/prerm"
-        chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm"
-    }
+    {
+        printf '#!/bin/sh\nset -e\n'
+        cat packages/service.sh
+        echo '[ "$1" != configure ] || service_on'
+    } > "$root/DEBIAN/postinst"
+    {
+        printf '#!/bin/sh\nset -e\n'
+        cat packages/service.sh
+        echo '[ "$1" != remove ] || service_off'
+    } > "$root/DEBIAN/prerm"
+    chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm"
     find "$root" -type d -exec chmod 755 {} +
     dpkg-deb --root-owner-group --build "$root" "$out" >/dev/null
 }
@@ -210,7 +202,7 @@ fedora() {
     files /usr share/licenses/$name
     v=$(echo "$version" | sed 's/-/~/')
     needs= license="MIT OR Apache-2.0"
-    more=/usr/lib/systemd/user/gosyncd.service
+    more=
     scripts="%post
 $(cat packages/service.sh)
 service_on
@@ -228,7 +220,6 @@ Requires: libxkbcommon.so.0()(64bit) libxkbcommon-x11.so.0()(64bit)
 Requires: libwayland-client.so.0()(64bit) libwayland-egl.so.1()(64bit)
 Requires: libEGL.so.1()(64bit) libGL.so.1()(64bit)
 Recommends: xdg-utils"
-        scripts=
         license="(MIT OR Apache-2.0) AND OFL-1.1"
         more="/usr/bin/gosync-window
 /usr/share/applications/gosync.desktop
@@ -256,6 +247,7 @@ cp -a $root/usr %{buildroot}/
 %license /usr/share/licenses/$name
 /usr/bin/gosync
 /usr/bin/gosyncd
+/usr/lib/systemd/user/gosyncd.service
 $more
 END
     rpmbuild -bb --quiet --buildroot "$root/build" \

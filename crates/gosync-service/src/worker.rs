@@ -42,6 +42,7 @@ pub enum Icon {
 }
 
 /// What the window can ask for.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Cmd {
     /// Look for changes now.
     Sync,
@@ -60,14 +61,42 @@ pub enum Cmd {
     },
     /// Download only, or both ways.
     Mode(Mode),
+    /// Stop syncing, or go on.
+    Pause(bool),
+    /// Minutes between two passes.
+    Every(u64),
+    Notify(bool),
+    /// How much of the connection to use, in bytes a second.
+    Pace {
+        lanes: usize,
+        down: u64,
+        up: u64,
+    },
+    /// How the window looks, and which browser it opens. gosyncd only keeps
+    /// that.
+    Looks {
+        theme: String,
+        browser: String,
+    },
     /// A button of the demo.
     #[cfg(any(test, feature = "pretend", debug_assertions))]
+    #[serde(skip)]
     Demo(DemoOp),
+    #[serde(skip)]
     Quit,
 }
 
 /// What the worker is doing, in one word.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum Phase {
     /// Waiting for the next pass.
     #[default]
@@ -135,6 +164,7 @@ fn count_up(engine: &Engine<Drive>) -> crate::usage::Usage {
 /// A step that is running, for example one of several downloads.
 #[derive(Clone, Debug)]
 pub struct Row {
+    pub what: Action,
     pub icon: Icon,
     pub words: &'static str,
     pub path: String,
@@ -148,6 +178,7 @@ impl Row {
         let (icon, words, path) =
             describe(a).unwrap_or((Icon::Check, "Comparing", ""));
         Row {
+            what: a.clone(),
             icon,
             words,
             path: path.to_string(),
@@ -238,8 +269,9 @@ pub struct View {
     pub events: VecDeque<Event>,
     /// All events so far, also those that are no longer in the list.
     pub logged: usize,
-    /// Nobody is there to see a notification.
-    pub headless: bool,
+    /// The last notification, and how many there were. A front end on a
+    /// desktop shows it.
+    pub note: Option<(usize, Note, String)>,
     /// What could not be synced, and why.
     pub issues: Vec<String>,
     /// Deletions that wait for the user.
@@ -293,6 +325,8 @@ pub struct Handle {
     /// Commands that wait. A pass makes way for them, and goes on after them.
     waiting: Arc<AtomicU64>,
     send: Sender<Cmd>,
+    /// The worker is in another process, see `mirror`.
+    far: bool,
 }
 
 /// The thread that syncs. Dropping it ends the thread.
@@ -389,6 +423,7 @@ impl Worker {
             halt: Default::default(),
             waiting: Default::default(),
             send,
+            far: false,
         };
         let thread = Some(std::thread::spawn(move || {
             crate::scene::play(scene, rows, traffic, recv)
@@ -489,6 +524,7 @@ impl Worker {
             halt,
             waiting: Default::default(),
             send,
+            far: false,
         };
         let waiting = handle.waiting.clone();
         let (paused, halt) = (handle.paused.clone(), handle.halt.clone());
@@ -508,6 +544,14 @@ impl Worker {
         Worker { handle, thread }
     }
 
+    /// One in another process. Dropping it ends nothing there.
+    pub fn far(handle: Handle) -> Worker {
+        Worker {
+            handle,
+            thread: None,
+        }
+    }
+
     /// For others who want to look or give commands.
     pub fn handle(&self) -> Handle {
         self.handle.clone()
@@ -520,9 +564,63 @@ impl Handle {
         self.view.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// For a worker in another process: whoever has the receiver passes the
+    /// commands on.
+    pub fn far() -> (Handle, Receiver<Cmd>) {
+        let (send, orders) = channel();
+        let handle = Handle {
+            view: Default::default(),
+            paused: Default::default(),
+            halt: Default::default(),
+            waiting: Default::default(),
+            send,
+            far: true,
+        };
+        (handle, orders)
+    }
+
+    /// Only what is shown: the worker somewhere else is paused already.
+    pub(crate) fn mark_paused(&self, on: bool) {
+        self.paused.store(on, Relaxed)
+    }
+
     /// Passes on a command. A running pass stops for it, except for "sync now",
-    /// which it is doing already.
+    /// which it is doing already, and for what it reads all the time.
     pub fn send(&self, c: Cmd) {
+        // These count at once, here and in a copy.
+        let c = match c {
+            Cmd::Every(n) => {
+                self.view().every_min = n.clamp(1, 60);
+                if self.far {
+                    c
+                } else {
+                    Cmd::Sync
+                }
+            }
+            Cmd::Notify(on) => {
+                self.view().notify = on;
+                c
+            }
+            Cmd::Pace { lanes, down, up } => {
+                let v = self.view();
+                v.pace
+                    .lanes
+                    .set(lanes.clamp(1, crate::settings::MOST_LANES));
+                v.pace.limits.down.set(down);
+                v.pace.limits.up.set(up);
+                c
+            }
+            c => c,
+        };
+        if self.far {
+            let _ = self.send.send(c);
+            return;
+        }
+        match c {
+            Cmd::Notify(_) | Cmd::Pace { .. } | Cmd::Looks { .. } => return,
+            Cmd::Pause(on) => return self.pause(on),
+            _ => {}
+        }
         if !matches!(c, Cmd::Sync) {
             self.waiting.fetch_add(1, Relaxed);
         }
@@ -536,6 +634,9 @@ impl Handle {
 
     /// Pauses, also in the middle of a transfer, or goes on.
     pub fn pause(&self, on: bool) {
+        if self.far {
+            return self.send(Cmd::Pause(on));
+        }
         let mut v = self.view();
         let before = self.paused.swap(on, Relaxed);
         self.halt.store(on, Relaxed);
@@ -569,9 +670,9 @@ impl Handle {
 impl Drop for Worker {
     /// Breaks off the transfers, and waits until the record is closed.
     fn drop(&mut self) {
-        self.halt.store(true, Relaxed);
-        self.send(Cmd::Quit);
         if let Some(t) = self.thread.take() {
+            self.halt.store(true, Relaxed);
+            self.send(Cmd::Quit);
             let _ = t.join();
         }
     }
@@ -762,6 +863,12 @@ impl Loop {
                         }
                     }
                     Cmd::Quit => return,
+                    // `Handle::send` has done these.
+                    Cmd::Pause(_)
+                    | Cmd::Every(_)
+                    | Cmd::Notify(_)
+                    | Cmd::Pace { .. }
+                    | Cmd::Looks { .. } => {}
                 }
             }
         }
@@ -966,8 +1073,9 @@ impl Loop {
                 }
                 Err(e) => self.failed(v, e),
             }
-            if !v.notify || v.headless {
-                message = None
+            if let Some((note, text)) = message.filter(|_| v.notify) {
+                let n = v.note.as_ref().map_or(0, |n| n.0);
+                v.note = Some((n + 1, note, text))
             }
         });
         // An answer to a large deletion counts once. The next one is asked
@@ -975,19 +1083,14 @@ impl Loop {
         if ok {
             engine.options.deletes = Deletes::Ask;
         }
-        if let (Some((note, text)), Some(tell)) = (message, TELL.get()) {
-            tell(note, &text);
-        }
     }
 }
 
 /// The two reasons for a notification.
-#[derive(Clone, Copy)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub enum Note {
     Deletion,
     Conflict,
 }
-
-/// Shows a notification on the desktop. Set by a front end that can.
-pub static TELL: std::sync::OnceLock<fn(Note, &str)> =
-    std::sync::OnceLock::new();

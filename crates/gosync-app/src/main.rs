@@ -3,11 +3,13 @@
 
 //! GoSync keeps a folder on this computer and a Google Drive in step.
 //!
-//! This is the program itself: it reads the command line and opens the window.
-//! The syncing is done by the crate `gosync_core`, and `gosync_google` talks to
-//! Google.
+//! This is the window and the tray icon. It is a front end: gosyncd does the
+//! work, and goes on without it. See `gosync_service::mirror`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(not(unix))]
+compile_error!("GoSync needs gosyncd, which exists only for Unix so far.");
 
 mod art;
 mod chooser;
@@ -32,9 +34,8 @@ use eframe::egui;
 use gosync_service::demo;
 #[cfg(debug_assertions)]
 use gosync_service::scene;
-#[cfg(unix)]
-use gosync_service::{control, link};
-use gosync_service::{settings, worker};
+use gosync_service::{link, settings, worker};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, OnceLock};
 
@@ -45,6 +46,11 @@ pub const VERSION: &str = env!("GOSYNC_VERSION");
 
 /// The demo is for testing GoSync, so only debug builds have it.
 const DEMO: bool = cfg!(debug_assertions);
+
+/// This program was replaced by a new version: start that one at the end.
+pub static START_AGAIN: AtomicBool = AtomicBool::new(false);
+/// There was only the icon in the tray at the end.
+pub static HIDDEN: AtomicBool = AtomicBool::new(false);
 
 /// Opens the window, or does what the command line says.
 fn main() -> eframe::Result {
@@ -58,17 +64,20 @@ fn main() -> eframe::Result {
     }
     let on = |name: &str| args.iter().any(|a| a == name);
     let (hidden, demo) = (on("--hidden"), DEMO && on("--demo"));
+    let program = std::env::current_exe();
     let env = settings::Env::real();
     // The demo touches nothing real, so it may run next to the real thing.
-    let _lock = match if demo { Ok(None) } else { env.lock() } {
+    let lock = match if demo { Ok(None) } else { env.window_lock() } {
         Ok(None) if !demo => {
             // Started again, for example from the menu: show the window that is
-            // there already.
-            #[cfg(unix)]
-            if link::call(&env, &["show"])
-                .is_ok_and(|a| a.get("error").is_none())
-            {
-                return Ok(());
+            // there already. That one may still be connecting.
+            for _ in 0..30 {
+                if link::call(&env, &["show"])
+                    .is_ok_and(|a| a.get("error").is_none())
+                {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
             let text =
                 "GoSync is already running. Look for the cloud in the tray.";
@@ -91,15 +100,6 @@ fn main() -> eframe::Result {
         needs::say(&text);
         std::process::exit(1);
     }
-    #[cfg(unix)]
-    let control = if demo {
-        None
-    } else {
-        control::Control::open(&env, None)
-            .map_err(|e| eprintln!("gosync: {e}"))
-            .ok()
-    };
-    let _ = worker::TELL.set(note::tell);
     let cloud = art::Cloud::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -138,34 +138,19 @@ fn main() -> eframe::Result {
                 let _ = send.send(e);
                 poke();
             });
-            #[cfg(unix)]
-            if let Some(c) = &control {
-                let (open, quit) = (on.clone(), on.clone());
-                *c.show.lock().unwrap() =
-                    Some(Box::new(move || open(tray::TrayEvent::Open)));
-                *c.quit.lock().unwrap() =
-                    Some(Box::new(move || quit(tray::TrayEvent::Quit)));
-            }
             let tray = tray::Tray::new(look, on, hidden);
             // without a tray there would be no way in
             let hide = hidden && tray.is_some();
-            let saved = env.load_settings();
-            if let Some(t) = theme::THEMES.iter().find(|t| t.1 == saved.theme) {
-                cc.egui_ctx.set_theme(t.0)
-            }
             let mut gui = ui::Gui::new(env, wake, recv).with_tray(tray);
-            #[cfg(unix)]
-            {
-                gui.control = control;
-            }
             #[cfg(any(test, debug_assertions))]
             if demo {
                 gui.start_demo(false)
             }
             if !demo {
-                gui.resume()
+                gui.connect()
             }
             gui.hide_frames = if hide { 3 } else { 0 };
+            gui.visible = !hide;
             if hidden && !hide {
                 cc.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Visible(true))
@@ -216,6 +201,16 @@ fn main() -> eframe::Result {
     if let Err(e) = &end {
         needs::say(&needs::failed(&e.to_string()));
         std::process::exit(1);
+    }
+    if let (true, Ok(program)) = (START_AGAIN.load(Relaxed), program) {
+        use std::os::unix::process::CommandExt;
+        drop(lock);
+        let mut c = std::process::Command::new(program);
+        if HIDDEN.load(Relaxed) {
+            c.arg("--hidden");
+        }
+        let e = c.exec();
+        eprintln!("gosync: the new version does not start: {e}")
     }
     end
 }

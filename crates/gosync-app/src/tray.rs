@@ -36,14 +36,15 @@ const MENU: &[(TrayEvent, &str)] = &[
     (TrayEvent::Open, "Open GoSync"),
     (TrayEvent::OpenFolder, "Open the synced folder"),
     (TrayEvent::Sync, "Sync now"),
-    (TrayEvent::Pause, "Pause"),
-    (TrayEvent::Quit, "Quit"),
+    (TrayEvent::Pause, "Stop syncing"),
+    (TrayEvent::Quit, "Close GoSync"),
 ];
 
-/// "Pause" turns into "Resume" while paused.
+/// "Stop syncing" turns into "Start syncing". "Close GoSync" only takes the icon
+/// away: gosyncd goes on.
 fn label(e: TrayEvent, name: &str, phase: Phase) -> &str {
     if e == TrayEvent::Pause && phase == Phase::Paused {
-        "Resume"
+        "Start syncing"
     } else {
         name
     }
@@ -194,7 +195,7 @@ mod imp {
                 .icon
                 .set_tooltip(Some(format!("GoSync: {}", look.text)));
             if let Some(p) = &self.pause {
-                p.set_text(label(TrayEvent::Pause, "Pause", look.phase))
+                p.set_text(label(TrayEvent::Pause, "Stop syncing", look.phase))
             }
         }
     }

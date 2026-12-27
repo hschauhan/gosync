@@ -39,6 +39,8 @@ pub fn read(from: &mut impl BufRead) -> io::Result<Option<Value>> {
 pub struct Link {
     from: BufReader<UnixStream>,
     to: UnixStream,
+    /// Of the GoSync at the other end.
+    pub version: String,
 }
 
 impl Link {
@@ -51,6 +53,7 @@ impl Link {
         let mut l = Link {
             from: BufReader::new(to.try_clone()?),
             to,
+            version: String::new(),
         };
         let hello = l.next()?;
         if hello["protocol"] != PROTOCOL {
@@ -58,6 +61,7 @@ impl Link {
                 "it is another version. Please stop it and start it again",
             ));
         }
+        l.version = hello["gosync"].as_str().unwrap_or_default().into();
         Ok(l)
     }
 
