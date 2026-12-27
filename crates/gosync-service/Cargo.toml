@@ -1,6 +1,6 @@
 [package]
 name = "gosync-service"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "GoSync without a window: gosyncd and the commands for a terminal"
@@ -13,7 +13,7 @@ pretend = ["gosync-core/pretend"]
 dirs = "7.0.0"
 fs4 = "1.1.1"
 gosync-core = { path = "../gosync-core" }
-gosync-google = { version = "1.0.0-alpha.1", path = "../gosync-google" }
+gosync-google = { version = "1.0.0-alpha.3", path = "../gosync-google" }
 open = "5.4.5"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
