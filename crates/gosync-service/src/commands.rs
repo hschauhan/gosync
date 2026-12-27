@@ -123,6 +123,21 @@ pub fn command(args: &[String]) -> Option<i32> {
 
 /// Finds the function for a command and turns its result into an exit code.
 fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
+    let known = matches!(
+        words,
+        ["login"]
+            | ["login", "--key", _]
+            | ["setup" | "logout" | "start" | "stop" | "pause" | "resume"]
+            | ["sync" | "log" | "autostart" | "limit" | "deletions", ..]
+            | ["folders" | "status", ..]
+    );
+    // gosyncd knows everything, so it has to be there before it is asked.
+    if known {
+        if let Err(e) = wake(env) {
+            io.say(&format!("gosync: {e}"));
+            return if words[0] == "status" { NOT_RUNNING } else { 1 };
+        }
+    }
     let result = match words {
         ["--headless"] => stay(env, io, false),
         #[cfg(any(test, feature = "pretend", debug_assertions))]
@@ -131,23 +146,7 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
         }
         ["login"] => login(env, io, None),
         ["login", "--key", key] => login(env, io, Some(key)),
-        ["start"] => start(env).map(|new| {
-            io.say(if new {
-                "GoSync runs in the background now. See what it does with: \
-                    gosync status"
-            } else {
-                "GoSync is running already."
-            })
-        }),
-        ["autostart"] => {
-            io.say(&autostart::now(env));
-            Ok(())
-        }
-        ["autostart", how @ ("on" | "off")] => {
-            autostart::set(env, *how == "on").map(|text| io.say(&text))
-        }
-        ["stop"] => stop(env, io),
-        ["logout"] => start(env).and_then(|_| ask(env, io, words)),
+        ["quit"] => quit(env, io),
         ["setup"] => setup(env, io),
         ["status"] => return status(env, io),
         ["status", "--json"] => {
@@ -165,8 +164,8 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
             }
         }
         ["status", "--watch"] => return watch(env, io),
-        ["pause" | "resume" | "sync" | "log" | "limit" | "deletions"
-        | "folders", ..] => ask(env, io, words),
+        ["status", ..] => Err("please run: gosync --help".into()),
+        _ if known => ask(env, io, words),
         _ => {
             eprintln!(
                 "gosync: unknown command {}\n{}",
@@ -189,7 +188,7 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
 fn unreachable(e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-            "GoSync is not running. Start it with: gosync start".into()
+            "GoSync is not running.".into()
         }
         _ => format!("the running GoSync does not answer: {e}"),
     }
@@ -272,7 +271,7 @@ fn watch(env: &Env, io: &Io) -> i32 {
     };
     match news() {
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            io.say("GoSync has stopped.")
+            io.say("GoSync has ended.")
         }
         Err(e) => io.say(&unreachable(&e)),
         Ok(()) => {}
@@ -322,15 +321,9 @@ fn show(s: &Status, io: &Io) -> i32 {
         "signed-out" if s.window => {
             io.say("\nNeeds you: please sign in, in the GoSync window")
         }
-        "signed-out" => {
-            io.say("\nNeeds you: please sign in. Run: gosync login")
-        }
         "setup" if s.window => io.say(
             "\nNeeds you: please choose what to sync, in the GoSync window",
         ),
-        "setup" => {
-            io.say("\nNeeds you: please choose what to sync. Run: gosync setup")
-        }
         _ => {}
     }
     if !s.account.is_empty() {
@@ -349,14 +342,14 @@ fn show(s: &Status, io: &Io) -> i32 {
 }
 
 /// Starts gosyncd, unless GoSync is running. It lives on when the terminal is
-/// closed. True: it was not running before.
-fn start(env: &Env) -> Result<bool, String> {
+/// closed.
+fn wake(env: &Env) -> Result<(), String> {
     let gone = |e: &io::Error| {
         use io::ErrorKind::{ConnectionRefused, NotFound};
         [NotFound, ConnectionRefused].contains(&e.kind())
     };
     match Link::open(env) {
-        Ok(_) => return Ok(false),
+        Ok(_) => return Ok(()),
         Err(e) if gone(&e) => {}
         Err(e) => return Err(unreachable(&e)),
     }
@@ -371,8 +364,8 @@ fn start(env: &Env) -> Result<bool, String> {
         false
     };
     // Where systemd can do it, it does it always, so it knows about it.
-    if autostart::start(env) && up(5) {
-        return Ok(true);
+    if autostart::start() && up(5) {
+        return Ok(());
     }
     let program = autostart::gosyncd();
     let log = env.data.join("gosyncd.log");
@@ -388,7 +381,7 @@ fn start(env: &Env) -> Result<bool, String> {
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_secs(10) {
         if Link::open(env).is_ok() {
-            return Ok(true);
+            return Ok(());
         }
         if let Ok(Some(_)) = child.try_wait() {
             break;
@@ -398,10 +391,10 @@ fn start(env: &Env) -> Result<bool, String> {
     Err(format!("gosyncd did not start. See {}", log.display()))
 }
 
-/// `gosync stop`: waits until it has ended, so that it can be started again at
+/// `gosync quit`: waits until it has ended, so that it can be started again at
 /// once.
-fn stop(env: &Env, io: &Io) -> Result<(), String> {
-    ask(env, io, &["stop"])?;
+fn quit(env: &Env, io: &Io) -> Result<(), String> {
+    ask(env, io, &["quit"])?;
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_secs(60) {
         // The socket goes first, and the lock when everything is closed.
@@ -417,7 +410,6 @@ fn stop(env: &Env, io: &Io) -> Result<(), String> {
 fn login(env: &Env, io: &Io, key: Option<&str>) -> Result<(), String> {
     // The file is looked for here: gosyncd is in another folder.
     let key = key.map(read_key).transpose()?;
-    start(env)?;
     let lost = |e: io::Error| unreachable(&e);
     let mut l = Link::open(env).map_err(lost)?;
     l.ask(&["login"], json!(key)).map_err(lost)?;
@@ -507,7 +499,6 @@ fn choices(env: &Env) -> Result<Choices, String> {
 /// `gosync setup`: asks the same questions as the window does before the first
 /// sync.
 fn setup(env: &Env, io: &Io) -> Result<(), String> {
-    start(env)?;
     let status = call(env, &["status"]).map_err(|e| unreachable(&e))?;
     let email = status["account"].as_str().unwrap_or_default();
     if status["window"] == true {
@@ -622,8 +613,8 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
             window.\n  gosync status --watch    see what it does\n  gosync \
             stop              stop it",
     );
-    if let Some(text) = autostart::after_setup(env) {
-        io.say(&text)
+    if let Some(text) = v.as_str() {
+        io.say(&format!("\n{text}"))
     }
     Ok(())
 }
@@ -797,7 +788,7 @@ mod tests {
 
     impl Drop for Stop<'_> {
         fn drop(&mut self) {
-            let _ = call(self.0, &["stop"]);
+            let _ = call(self.0, &["quit"]);
         }
     }
 
@@ -859,7 +850,7 @@ mod tests {
         };
         // not running, and there is no gosyncd next to the test
         assert_eq!(go(&env, &["status"], &[]).0, NOT_RUNNING);
-        assert!(go(&env, &["pause"], &[]).1.contains("gosync start"));
+        assert!(go(&env, &["quit"], &[]).1.contains("not running"));
         assert!(go(&env, &["start"], &[]).1.contains("gosyncd"));
         assert_eq!(go(&env, &["dance"], &[]).0, 2);
 
@@ -873,12 +864,15 @@ mod tests {
             let (code, text) = go(e, &["status"], &[]);
             assert!(code == 1 && text.contains("gosync login"), "{text}");
             assert!(go(e, &["setup"], &[]).1.contains("gosync login"));
-            assert!(go(e, &["start"], &[]).1.contains("running already"));
+            assert!(go(e, &["start"], &[]).1.contains("gosync login"));
             let (code, text) = go(e, &["login"], &[]);
             assert!(code == 1 && text.contains("--key FILE"), "{text}");
             first_run(&s, e, dir.path());
             use_it(&s, e, &paper);
+            // stopped, and asked to stay so after a restart
             assert_eq!(go(e, &["stop"], &[]).0, 0);
+            assert_eq!(go(e, &["autostart", "off"], &[]).0, 0);
+            assert_eq!(go(e, &["quit"], &[]).0, 0);
             // it has really ended by now
             assert_eq!(go(e, &["status"], &[]).0, NOT_RUNNING);
             drop(e.lock().unwrap().expect("nobody holds the lock"));
@@ -890,11 +884,32 @@ mod tests {
             let e = &env;
             let run = t.spawn(move || super::run(&["--headless"], e, &io));
             let _end = Stop(e);
+            // it begins as it was left, and touches nothing
+            paper.wait("Stopped");
+            std::fs::write(e.folder.join("Keep/later.txt"), "later").unwrap();
+            let (code, text) = go(e, &["status"], &[]);
+            assert!(
+                code == 0
+                    && text.contains("Stopped\nAutostart is off. Run: gosync")
+                    && text.contains("test@example.com"),
+                "{text}"
+            );
+            // there is no list of folders now, and it says so
+            for c in ["setup", "folders"] {
+                assert!(go(e, &[c], &[]).1.contains("Run first: gosync start"));
+            }
+            assert!(!s.drive.d().tree().contains_key("Keep/later.txt"));
+            assert!(go(e, &["autostart"], &[]).1.contains("autostart on"));
+            assert!(go(e, &["start"], &[]).1.contains("syncs in the"));
+            assert!(go(e, &["start"], &[]).1.contains("syncing already"));
             paper.wait("Everything is up to date");
+            until("the later file on Drive", || {
+                s.drive.d().tree().contains_key("Keep/later.txt")
+            });
             assert_eq!(go(e, &["logout"], &[]).0, 0);
             paper.wait("Waiting for a sign-in");
             assert_eq!(go(e, &["logout"], &[]).0, 1);
-            assert_eq!(go(e, &["stop"], &[]).0, 0);
+            assert_eq!(go(e, &["quit"], &[]).0, 0);
             assert_eq!(run.join().unwrap(), 0);
         });
         assert!(
@@ -1023,7 +1038,7 @@ mod tests {
             l.ask(&["watch"], Value::Null).unwrap();
             assert_eq!(l.next().unwrap()["status"]["state"], "idle");
             go(e, &["pause"], &[]);
-            while l.next().unwrap()["status"]["state"] != "paused" {}
+            while l.next().unwrap()["status"]["state"] != "stopped" {}
             go(e, &["resume"], &[]);
             while l.next().unwrap()["status"]["state"] != "idle" {}
             drop(l);
@@ -1095,8 +1110,8 @@ mod tests {
             assert!(go(e, &["log"], &[]).1.contains("Downloaded: Keep/"));
 
             go(e, &["pause"], &[]);
-            assert!(go(e, &["status"], &[]).1.contains("Paused"));
-            go(e, &["resume"], &[]);
+            assert!(go(e, &["status"], &[]).1.contains("Stopped"));
+            go(e, &["sync"], &[]);
             until("going on", || {
                 go(e, &["status"], &[]).1.contains("up to date")
             });

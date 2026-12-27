@@ -232,6 +232,17 @@ impl Env {
         write(&self.config.join("settings.json"), s)
     }
 
+    /// Whether it syncs or waits. None: nobody has changed it.
+    #[cfg(unix)]
+    pub fn load_switch(&self) -> Option<crate::switch::Switch> {
+        read(&self.config.join("service.json"))
+    }
+
+    #[cfg(unix)]
+    pub fn save_switch(&self, s: &crate::switch::Switch) -> io::Result<()> {
+        write(&self.config.join("service.json"), s)
+    }
+
     /// Who is signed in, if anybody.
     pub fn load_account(&self) -> Option<SignedIn> {
         read(&self.config.join("account.json"))

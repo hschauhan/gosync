@@ -39,6 +39,9 @@ const AGAIN: Duration = Duration::from_secs(10);
 /// Asks the one that runs as root to start the gosyncd of this user, and to do
 /// so after each restart too. False if there is none, or it refused.
 pub fn call() -> bool {
+    if cfg!(any(test, feature = "pretend")) {
+        return false;
+    }
     let ask = || -> io::Result<bool> {
         let mut s = UnixStream::connect(SOCKET)?;
         s.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -92,10 +95,10 @@ impl User {
     }
 
     /// Starts gosyncd as this user, with nothing left of root.
-    fn start(&self, how: &str) -> io::Result<Child> {
+    fn start(&self) -> io::Result<Child> {
         let text = |c: &CString| OsStr::from_bytes(c.as_bytes()).to_owned();
         let mut c = Command::new(std::env::current_exe()?);
-        c.arg(how)
+        c.arg("--user")
             .env_clear()
             .env("HOME", text(&self.home))
             .env("USER", text(&self.name))
@@ -253,13 +256,13 @@ pub fn run(say: impl Fn(&str)) -> io::Result<()> {
     }
 
     let mut seats: BTreeMap<libc::uid_t, Seat> = BTreeMap::new();
-    let start = |uid: libc::uid_t, how: &str, seat: &mut Seat| {
+    let start = |uid: libc::uid_t, seat: &mut Seat| {
         seat.again = None;
         let Some(u) = User::find(uid) else {
             return false;
         };
         let name = u.name.to_string_lossy();
-        match u.start(how) {
+        match u.start() {
             Ok(c) => {
                 seat.child = Some(c);
                 true
@@ -272,7 +275,7 @@ pub fn run(say: impl Fn(&str)) -> io::Result<()> {
     };
     for uid in parse(&std::fs::read_to_string(USERS).unwrap_or_default()) {
         if User::find(uid).is_some() {
-            start(uid, "--boot", seats.entry(uid).or_default());
+            start(uid, seats.entry(uid).or_default());
         }
     }
     while !STOP.load(Relaxed) {
@@ -283,7 +286,7 @@ pub fn run(say: impl Fn(&str)) -> io::Result<()> {
         );
         let _ = hear.read(&mut [0; 64]);
         // Who has ended? After a crash it starts again, but not if the user
-        // has stopped it.
+        // has ended it.
         for (uid, seat) in &mut seats {
             let end = seat.child.as_mut().and_then(|c| c.try_wait().ok()?);
             if let Some(end) = end {
@@ -294,7 +297,7 @@ pub fn run(say: impl Fn(&str)) -> io::Result<()> {
                 }
             }
             if seat.again.is_some_and(|t| t <= Instant::now()) {
-                start(*uid, "--asked", seat);
+                start(*uid, seat);
             }
         }
         // Not without end: a flood of callers must not keep it from the rest.
@@ -307,7 +310,7 @@ pub fn run(say: impl Fn(&str)) -> io::Result<()> {
             }
             let new = !seats.contains_key(&uid);
             let seat = seats.entry(uid).or_default();
-            let ok = seat.child.is_some() || start(uid, "--asked", seat);
+            let ok = seat.child.is_some() || start(uid, seat);
             if new {
                 if let Err(e) = remember(&seats) {
                     say(&format!("{USERS}: {e}"))

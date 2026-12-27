@@ -12,14 +12,14 @@ fn main() {
 
 #[cfg(unix)]
 mod unix {
-    use gosync_service::{autostart, daemon, master, settings::Env};
+    use gosync_service::{daemon, master, settings::Env};
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
     const USAGE: &str = "usage: gosyncd
-Syncs in the background until it is told to stop. It asks nothing: sign in and
-choose what to sync with gosync.
+Does the work of GoSync in the background. It asks nothing: gosync is its front
+end, to sign in, choose what to sync, start and stop.
 
 As root, it syncs nothing itself: it starts a gosyncd for each user who uses
 GoSync, also after a restart of the computer.";
@@ -35,9 +35,9 @@ GoSync, also after a restart of the computer.";
         let args: Vec<String> = std::env::args().skip(1).collect();
         let is = |what: &str| args == [what];
         let detach = is("--detach");
-        // From the one that runs as root: a user came, or the computer started.
-        let (asked, boot) = (is("--asked"), is("--boot"));
-        if !args.is_empty() && !detach && !asked && !boot {
+        // From the one that runs as root.
+        let user = is("--user");
+        if !args.is_empty() && !detach && !user {
             let help = args == ["--help"] || args == ["-h"];
             println!("{USAGE}");
             std::process::exit(if help { 0 } else { 2 });
@@ -67,14 +67,11 @@ GoSync, also after a restart of the computer.";
             return;
         }
         let env = Env::real();
-        if boot && !autostart::wanted(&env) {
-            return;
-        }
         // Not a failure: or a service would try it again and again.
         if matches!(env.lock(), Ok(None)) {
             return say("GoSync is running already.");
         }
-        if asked || boot {
+        if user {
             // The log belongs to the user, so it is opened only now.
             if let Ok(f) = env.private_file("gosyncd.log") {
                 // SAFETY: both are open. The copies stay open for good.

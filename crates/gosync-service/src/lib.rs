@@ -28,6 +28,8 @@ pub mod scene;
 #[path = "../../gosync-google/tests/server/mod.rs"]
 mod server;
 pub mod settings;
+#[cfg(unix)]
+pub mod switch;
 pub mod transfer;
 pub mod tree;
 pub mod usage;
@@ -40,14 +42,15 @@ pub const USAGE: &str = "usage: gosync [--hidden]              the window
 without a window:
   gosync login [--key FILE]             sign in, with a browser on any computer
   gosync setup                          choose what to sync, and how
-  gosync start                          sync in the background
+  gosync start | stop                   sync in the background, or not
   gosync --headless                     sync in this terminal
   gosync status [--watch | --json]      what is going on
-  gosync pause | resume | sync | stop
+  gosync sync                           look for changes at once
   gosync folders [add | remove PATH]    show or change what is synced
   gosync limit [down | up SPEED]        slow it down: 500K, 2M or off
   gosync limit files NUMBER             downloads at the same time, 1 to 10
   gosync deletions [allow | restore]    a large deletion that waits for you
   gosync log                            the latest changes
   gosync autostart [on | off]           start with this computer
-  gosync logout                         sign out; synced files stay";
+  gosync logout                         sign out; synced files stay
+  gosync quit                           end the program in the background";

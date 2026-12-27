@@ -9,6 +9,7 @@ use crate::account::{look, Answer};
 use crate::control::Control;
 use crate::link::read;
 use crate::settings::{Env, Settings, SignedIn};
+use crate::switch::Switch;
 use crate::worker::{describe, Handle, Phase, Worker};
 use gosync_google::{sign_in_with, ClientKey};
 use serde_json::{json, Value};
@@ -28,6 +29,10 @@ pub struct Daemon {
     state: Mutex<State>,
     /// Somebody is signing in. The next one has to wait.
     signing: Mutex<()>,
+    /// Locked after `state`, if both are needed.
+    switch: Mutex<Switch>,
+    /// The demo leaves nothing behind.
+    demo: bool,
 }
 
 #[derive(Default)]
@@ -51,11 +56,42 @@ impl Daemon {
         st.turn += 1;
         if let Some(who) = self.env.load_account() {
             let s = self.env.load_settings();
-            let w = Worker::google(&self.env, &who, &s, Arc::new(|| {}));
+            // Without choices nothing is synced anyway, and the list of folders
+            // is needed for them.
+            let stopped = s.ready && self.switch().stopped;
+            let w =
+                Worker::google(&self.env, &who, &s, stopped, Arc::new(|| {}));
             w.view().headless = true;
             set(Some(w.handle()));
             st.worker = Some(w);
         }
+    }
+
+    /// Whether it syncs or waits.
+    pub fn switch(&self) -> Switch {
+        self.switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Turns the switch, for good. The worker follows it.
+    pub fn turn(&self, change: impl FnOnce(&mut Switch)) -> Result<(), String> {
+        let st = self.state();
+        let mut s = self.switch.lock().unwrap_or_else(|e| e.into_inner());
+        let mut new = s.clone();
+        change(&mut new);
+        if !self.demo {
+            new.save(&self.env)
+                .map_err(|e| format!("this could not be saved: {e}"))?
+        }
+        if let Some(w) = &st.worker {
+            if w.paused() != new.stopped {
+                w.pause(new.stopped)
+            }
+        }
+        *s = new;
+        Ok(())
     }
 
     /// Signs in with a browser, which may be on another computer. The front end
@@ -205,6 +241,12 @@ pub fn run(
         env: env.clone(),
         state: Default::default(),
         signing: Default::default(),
+        switch: Mutex::new(if demo {
+            Switch::default()
+        } else {
+            Switch::load(env)
+        }),
+        demo,
     });
     let control = Control::open(env, Some(daemon.clone()))
         .map_err(|e| format!("{}: {e}", env.data.display()))?;
@@ -292,6 +334,7 @@ impl Daemon {
             let state = match v.phase {
                 Phase::Syncing => h.state.clone(),
                 Phase::Setup => "Waiting for choices: gosync setup".into(),
+                Phase::Paused => "Stopped. It waits for: gosync start".into(),
                 _ => crate::words::headline(&v).0,
             };
             if state != h.state {

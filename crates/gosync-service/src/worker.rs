@@ -419,11 +419,12 @@ impl Worker {
         )
     }
 
-    /// Syncs with the user's Google Drive.
+    /// Syncs with the user's Google Drive. `paused`: only after `pause(false)`.
     pub fn google(
         env: &Env,
         who: &SignedIn,
         s: &Settings,
+        paused: bool,
         wake: Wake,
     ) -> Worker {
         let mut g = Google::new(who.account.clone(), env.google.clone());
@@ -455,7 +456,10 @@ impl Worker {
         Worker::start(
             Drive::Google(Box::new(g)),
             env.record(&who.email),
-            view,
+            View {
+                phase: if paused { Phase::Paused } else { view.phase },
+                ..view
+            },
             #[cfg(any(test, feature = "pretend", debug_assertions))]
             None,
             halt,
@@ -475,11 +479,13 @@ impl Worker {
         halt: Arc<AtomicBool>,
         wake: Wake,
     ) -> Worker {
+        let paused = matches!(view.phase, Phase::Paused);
+        halt.store(paused, Relaxed);
         let view = Arc::new(Mutex::new(view));
         let (send, recv) = channel();
         let handle = Handle {
             view: view.clone(),
-            paused: Default::default(),
+            paused: Arc::new(AtomicBool::new(paused)),
             halt,
             waiting: Default::default(),
             send,

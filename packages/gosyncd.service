@@ -3,8 +3,6 @@ Description=GoSync, keeps Google Drive in sync
 Documentation=https://github.com/hschauhan/gosync
 # Nobody should sync as root by accident.
 ConditionUser=!root
-# "gosync autostart off" makes this file.
-ConditionPathExists=!%E/gosync/no-autostart
 
 [Service]
 ExecStart=/usr/bin/gosyncd
