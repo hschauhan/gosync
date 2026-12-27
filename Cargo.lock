@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "gosync-service"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.3"
 dependencies = [
  "base64",
  "dirs",
