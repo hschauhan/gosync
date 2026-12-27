@@ -43,6 +43,8 @@ pub struct State {
     /// Accept a sign-in token for this many requests, then ask for a new one.
     pub token_uses: u32,
     pub hits: Vec<String>,
+    /// Items on one page of a list. 0: very few, so that there are many pages.
+    pub page: usize,
     tokens: HashMap<String, u32>,
     codes: HashMap<String, (String, String)>,
     uploads: HashMap<String, Upload>,
@@ -377,10 +379,11 @@ impl Server {
             );
         }
         let path = r.path.strip_prefix("/drive/v3").unwrap();
+        let most = |few: usize| if st.page > 0 { st.page } else { few };
         let page = |all: Vec<RemoteFile>| {
             let at: usize =
                 r.q.get("pageToken").map_or(0, |t| t.parse().unwrap());
-            let end = (at + 7).min(all.len());
+            let end = (at + most(7)).min(all.len());
             let files: Vec<Value> = all[at..end].iter().map(item).collect();
             let mut v = json!({"files": files});
             if end < all.len() {
@@ -437,7 +440,7 @@ impl Server {
                     return refuse(400, "invalid");
                 };
                 let d = self.drive.d();
-                let end = (a + 5).min(d.log.len());
+                let end = (a + most(5)).min(d.log.len());
                 let change = |id: &String| {
                     let f = d.items.get(id)?.0.clone();
                     let file = item(&RemoteFile {
@@ -512,12 +515,15 @@ impl Server {
                     return Reply::Json(200, item(&d.get(id).unwrap()));
                 }
                 let data = self.drive.d().items[id].1.clone();
-                match r.head.get("range").and_then(|x| {
+                let from = r.head.get("range").and_then(|x| {
                     x.strip_prefix("bytes=")?
                         .strip_suffix('-')?
                         .parse::<usize>()
                         .ok()
-                }) {
+                });
+                self.drive.d().sent +=
+                    data.len().saturating_sub(from.unwrap_or(0));
+                match from {
                     Some(a) if a >= data.len() => {
                         refuse(416, "requestedRangeNotSatisfiable")
                     }
