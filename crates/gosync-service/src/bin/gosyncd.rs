@@ -34,6 +34,9 @@ GoSync, also after a restart of the computer.";
     pub fn main() {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let is = |what: &str| args == [what];
+        if is("--version") || is("-V") {
+            return println!("gosyncd {}", gosync_service::VERSION);
+        }
         let detach = is("--detach");
         // From the one that runs as root.
         let user = is("--user");

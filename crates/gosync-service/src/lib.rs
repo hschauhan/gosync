@@ -41,6 +41,10 @@ pub mod usage;
 pub mod words;
 pub mod worker;
 
+/// Of the installed programs. The running gosyncd can still be an older one,
+/// see `control::Status::version`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub const USAGE: &str = "usage: gosync [--hidden]              the window
   --hidden    start in the tray
 
@@ -58,4 +62,5 @@ without a window:
   gosync log                            the latest changes
   gosync autostart [on | off]           start with this computer
   gosync logout                         sign out; synced files stay
-  gosync quit                           end the program in the background";
+  gosync quit                           end the program in the background
+  gosync --version                      which GoSync is installed";
