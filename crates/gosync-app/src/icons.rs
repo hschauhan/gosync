@@ -4,25 +4,7 @@
 //! Icons drawn as lines, so that they look the same on every system.
 
 use eframe::egui::*;
-
-/// Every icon in the program.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Icon {
-    Cloud,
-    Folder,
-    File,
-    Person,
-    Sliders,
-    Down,
-    Up,
-    Move,
-    Trash,
-    Warn,
-    Check,
-    Pause,
-    NoSignal,
-    Question,
-}
+pub use gosync_service::worker::Icon;
 
 /// Draws on a 24 x 24 grid scaled to `size`.
 pub fn draw(p: &Painter, centre: Pos2, size: f32, icon: Icon, ink: Color32) {

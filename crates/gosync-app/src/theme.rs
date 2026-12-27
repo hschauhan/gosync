@@ -5,6 +5,7 @@
 
 use crate::icons::{self, Icon};
 use eframe::egui::{self, *};
+pub use gosync_service::tree::Mark;
 
 /// The colour of the GoSync cloud.
 pub const ORANGE: Color32 = Color32::from_rgb(0xE8, 0x55, 0x0C);
@@ -309,15 +310,6 @@ pub fn option(ui: &mut Ui, on: bool, name: &str, about: &str) -> Response {
     resp
 }
 
-/// The state of a tick box.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mark {
-    Off,
-    /// Some of what is below is ticked.
-    Part,
-    On,
-}
-
 /// A tick box with an icon and a name; the whole row can be clicked.
 pub fn tick(
     ui: &mut Ui,
@@ -561,3 +553,10 @@ pub fn ring(
         painter.add(Shape::line(pts, Stroke::new(width, ink)));
     }
 }
+
+/// The themes and their names in the settings file.
+pub const THEMES: &[(ThemePreference, &str)] = &[
+    (ThemePreference::System, "system"),
+    (ThemePreference::Light, "light"),
+    (ThemePreference::Dark, "dark"),
+];

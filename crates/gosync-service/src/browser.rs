@@ -36,7 +36,7 @@ impl Browser {
     }
 
     /// For tests: nothing is ever started.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "pretend"))]
     pub fn named(name: &str) -> Browser {
         Browser {
             name: name.into(),

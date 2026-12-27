@@ -1,0 +1,48 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The part of GoSync that has no window: the sync in the background, the
+//! settings, and the commands for a terminal.
+
+pub mod account;
+pub mod browser;
+#[cfg(unix)]
+pub mod commands;
+#[cfg(unix)]
+pub mod control;
+#[cfg(unix)]
+pub mod daemon;
+#[cfg(any(test, feature = "pretend", debug_assertions))]
+pub mod demo;
+mod drives;
+#[cfg(unix)]
+pub mod link;
+pub mod questions;
+#[cfg(debug_assertions)]
+pub mod scene;
+#[cfg(test)]
+#[path = "../../gosync-google/tests/server/mod.rs"]
+mod server;
+pub mod settings;
+pub mod transfer;
+pub mod tree;
+pub mod usage;
+pub mod words;
+pub mod worker;
+
+pub const USAGE: &str = "usage: gosync [--hidden]              the window
+  --hidden    start in the tray
+
+without a window:
+  gosync login [--key FILE]             sign in, with a browser on any computer
+  gosync setup                          choose what to sync, and how
+  gosync start                          sync in the background
+  gosync --headless                     sync in this terminal
+  gosync status [--watch | --json]      what is going on
+  gosync pause | resume | sync | stop
+  gosync folders [add | remove PATH]    show or change what is synced
+  gosync limit [down | up SPEED]        slow it down: 500K, 2M or off
+  gosync limit files NUMBER             downloads at the same time, 1 to 10
+  gosync deletions [allow | restore]    a large deletion that waits for you
+  gosync log                            the latest changes
+  gosync logout                         sign out; synced files stay";

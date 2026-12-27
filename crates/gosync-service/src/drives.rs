@@ -3,7 +3,7 @@
 
 //! The drive in use: Google, or the pretend one of the demo and the tests.
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, feature = "pretend", debug_assertions))]
 use gosync_core::pretend::Fake;
 use gosync_core::remote::{Changes, Remote, RemoteFile, Result, Transfer};
 use gosync_google::{About, Google};
@@ -12,7 +12,7 @@ use std::path::Path;
 
 /// The engine works with one type. This one can be either of the two.
 pub enum Drive {
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, feature = "pretend", debug_assertions))]
     Demo(Fake),
     Google(Box<Google>),
 }
@@ -21,7 +21,7 @@ impl Drive {
     /// Whose Drive it is and how full. None if Google cannot be asked now.
     pub fn about(&mut self) -> Option<About> {
         match self {
-            #[cfg(any(test, debug_assertions))]
+            #[cfg(any(test, feature = "pretend", debug_assertions))]
             Drive::Demo(f) => Some(About {
                 picture: Default::default(),
                 name: "Demo account".into(),
@@ -36,7 +36,7 @@ impl Drive {
     /// Whichever drive it is.
     fn on(&mut self) -> &mut dyn Remote {
         match self {
-            #[cfg(any(test, debug_assertions))]
+            #[cfg(any(test, feature = "pretend", debug_assertions))]
             Drive::Demo(d) => d,
             Drive::Google(g) => &mut **g,
         }
@@ -47,7 +47,7 @@ impl Drive {
 impl Remote for Drive {
     fn helper(&self, t: &Transfer) -> Box<dyn Remote + Send> {
         match self {
-            #[cfg(any(test, debug_assertions))]
+            #[cfg(any(test, feature = "pretend", debug_assertions))]
             Drive::Demo(d) => d.helper(t),
             Drive::Google(g) => g.helper(t),
         }

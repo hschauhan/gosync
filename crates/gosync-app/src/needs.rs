@@ -9,7 +9,7 @@ use std::ffi::CString;
 /// What is said when there is no screen, or no window can be opened.
 const NO_WINDOW: &str = "GoSync also works without a window:
   gosync login         sign in, with a browser on any computer
-  gosync --headless    sync until stopped";
+  gosync start         sync in the background";
 
 /// One library, or two of which one is enough, and the packages that have it.
 struct Lib {
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn a_missing_driver_is_explained() {
         let t = failed("NoGlutinConfigs(ConfigTemplate { .. })");
-        assert!(t.contains("no OpenGL") && t.contains("--headless"));
+        assert!(t.contains("no OpenGL") && t.contains("gosync start"));
         assert!(!t.contains("ConfigTemplate"));
     }
 
