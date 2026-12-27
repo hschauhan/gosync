@@ -6,7 +6,7 @@
 use crate::account::{free_space, read_key};
 use crate::autostart;
 use crate::control::{Choices, Status};
-use crate::link::{call, call_with, Link};
+use crate::link::{call, call_with, stop_old, Link};
 use crate::place::{meaning, Place};
 use crate::questions::{self, Answers, Choice, Step, WAYS};
 use crate::settings::{Env, Settings};
@@ -196,6 +196,11 @@ fn unreachable(e: &io::Error) -> String {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
             "GoSync is not running.".into()
         }
+        io::ErrorKind::Unsupported => format!(
+            "An older GoSync is still running, but {} is installed. To use it, \
+                run: gosync quit && gosync status",
+            crate::VERSION
+        ),
         _ => format!("the running GoSync does not answer: {e}"),
     }
 }
@@ -382,7 +387,9 @@ pub fn wake(env: &Env) -> Result<(), String> {
     let program = autostart::gosyncd();
     let log = env.data.join("gosyncd.log");
     let failed = |e: io::Error| format!("{}: {e}", program.display());
-    let out = env.private_file("gosyncd.log").map_err(failed)?;
+    let out = env
+        .private_file("gosyncd.log")
+        .map_err(|e| format!("{}: {e}", log.display()))?;
     let mut child = Command::new(&program)
         .arg("--detach")
         .stdin(Stdio::null())
@@ -412,11 +419,15 @@ fn quit(env: &Env, io: &Io) -> Result<(), String> {
 
 /// Ends gosyncd, and waits until it has, so that another can start at once.
 pub fn end(env: &Env) -> Result<(), String> {
-    call(env, &["quit"]).map_err(|e| unreachable(&e))?;
+    match call(env, &["quit"]) {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => stop_old(env),
+        r => r.map(|_| ()),
+    }
+    .map_err(|e| unreachable(&e))?;
     let begin = Instant::now();
     while begin.elapsed() < Duration::from_secs(60) {
         // The socket goes first, and the lock when everything is closed.
-        if Link::open(env).is_err() && matches!(env.lock(), Ok(Some(_))) {
+        if matches!(env.lock(), Ok(Some(_))) && Link::open(env).is_err() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50))
@@ -839,6 +850,52 @@ mod tests {
         }
         drop(send);
         (run(words, env, &io), paper.text())
+    }
+
+    /// GoSync up to 1.0.0-alpha.2 waited for the question, and did not greet.
+    #[test]
+    fn a_gosync_from_before_gosyncd_is_noticed_and_ended() {
+        use std::io::{BufRead, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+            folder: dir.path().join("Google Drive"),
+            ..Env::real()
+        };
+        let lock = env.lock().unwrap().expect("nobody holds the lock");
+        let at = crate::link::socket(&env);
+        let door = std::os::unix::net::UnixListener::bind(&at).unwrap();
+        let old = std::thread::spawn(move || {
+            for s in door.incoming().flatten() {
+                s.set_read_timeout(Some(Duration::from_millis(200)))
+                    .unwrap();
+                let mut line = String::new();
+                if BufReader::new(&s).read_line(&mut line).is_err() {
+                    continue;
+                }
+                assert_eq!(line, "[\"stop\"]\n");
+                write!(&s, "\"GoSync stops.\"").unwrap();
+                break;
+            }
+            // it finishes what it is doing
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::remove_file(at).unwrap();
+            drop(lock);
+        });
+        for c in [&["status"][..], &["start"], &["status", "--json"]] {
+            let (code, text) = go(&env, c, &[]);
+            assert!(
+                code != 0 && text.contains("An older GoSync is still running"),
+                "{c:?}: {text}"
+            );
+        }
+        let (code, text) = go(&env, &["quit"], &[]);
+        assert!(code == 0 && text.contains("has ended"), "{text}");
+        // it has really ended by now
+        assert!(old.is_finished());
+        old.join().unwrap();
+        assert!(env.lock().unwrap().is_some());
     }
 
     #[test]
