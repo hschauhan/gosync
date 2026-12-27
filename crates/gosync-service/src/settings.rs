@@ -4,7 +4,6 @@
 //! What GoSync remembers between runs, and where.
 
 use crate::browser::Browser;
-use eframe::egui::ThemePreference;
 use gosync_google::{About, Account, ClientKey, Endpoints};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashSet;
@@ -79,6 +78,12 @@ impl Env {
         self.data.join(format!("{safe}.db"))
     }
 
+    /// Makes a new file beside the sync record. Only the user can read it.
+    pub fn private_file(&self, name: &str) -> io::Result<File> {
+        private_dir(&self.data)?;
+        File::create(self.data.join(name))
+    }
+
     /// Held while GoSync runs, so that two copies never sync the same folder.
     pub fn lock(&self) -> io::Result<Option<File>> {
         private_dir(&self.data)?;
@@ -118,7 +123,7 @@ pub struct Settings {
     pub rules: gosync_core::Rules,
     /// The user has chosen folders and pressed Start.
     pub ready: bool,
-    /// One of `THEMES`.
+    /// "system", "light" or "dark".
     pub theme: String,
     /// The name of the browser for signing in. Empty: the default one.
     pub browser: String,
@@ -157,13 +162,6 @@ impl Default for Settings {
 
 /// More downloads than this at the same time only annoy Google.
 pub const MOST_LANES: usize = 10;
-
-/// The themes and their names in the settings file.
-pub const THEMES: &[(ThemePreference, &str)] = &[
-    (ThemePreference::System, "system"),
-    (ThemePreference::Light, "light"),
-    (ThemePreference::Dark, "dark"),
-];
 
 /// Who is signed in. Kept apart from the settings because it gives access to
 /// the Drive.

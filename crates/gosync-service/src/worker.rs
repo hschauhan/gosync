@@ -3,12 +3,11 @@
 
 //! Runs the sync engine on its own thread and tells the window about it.
 
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, feature = "pretend", debug_assertions))]
 use crate::demo::{self, DemoOp};
 use crate::drives::Drive;
-use crate::icons::Icon;
 use crate::settings::{Env, Settings, SignedIn};
-#[cfg(any(test, debug_assertions))]
+#[cfg(any(test, feature = "pretend", debug_assertions))]
 use gosync_core::pretend::Fake;
 use gosync_core::{
     Action, Deletes, Engine, Lanes, Mode, Options, Picks, RemoteError, Rules,
@@ -22,6 +21,25 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Every icon in the program. What it looks like is up to the front end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Cloud,
+    Folder,
+    File,
+    Person,
+    Sliders,
+    Down,
+    Up,
+    Move,
+    Trash,
+    Warn,
+    Check,
+    Pause,
+    NoSignal,
+    Question,
+}
 
 /// What the window can ask for.
 pub enum Cmd {
@@ -43,7 +61,7 @@ pub enum Cmd {
     /// Download only, or both ways.
     Mode(Mode),
     /// A button of the demo.
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, feature = "pretend", debug_assertions))]
     Demo(DemoOp),
     Quit,
 }
@@ -73,7 +91,9 @@ pub struct Event {
 }
 
 /// A folder on Drive and what lies directly in it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub struct FolderRow {
     pub id: String,
     pub path: String,
@@ -156,11 +176,19 @@ pub struct Step {
 
 /// How often to look for changes in the folder between passes.
 const LOOK: Duration =
-    Duration::from_millis(if cfg!(test) { 50 } else { 2000 });
+    Duration::from_millis(if cfg!(any(test, feature = "pretend")) {
+        50
+    } else {
+        2000
+    });
 
 /// How long a file must rest before it is uploaded.
 const CALM: Duration =
-    Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
+    Duration::from_millis(if cfg!(any(test, feature = "pretend")) {
+        100
+    } else {
+        2000
+    });
 
 /// How much of the connection syncing may use. All of it can be changed while
 /// files are on their way.
@@ -236,18 +264,18 @@ pub struct View {
     pub about: About,
     pub usage: crate::usage::Usage,
     /// A pretend Drive, not a real one.
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, feature = "pretend", debug_assertions))]
     pub demo: bool,
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, feature = "pretend", debug_assertions))]
     pub offline_demo: bool,
 }
 
 impl View {
     /// True for the pretend Drive, which only test builds have.
     pub fn is_demo(&self) -> bool {
-        #[cfg(any(test, debug_assertions))]
+        #[cfg(any(test, feature = "pretend", debug_assertions))]
         return self.demo;
-        #[cfg(not(any(test, debug_assertions)))]
+        #[cfg(not(any(test, feature = "pretend", debug_assertions)))]
         false
     }
 }
@@ -369,7 +397,7 @@ impl Worker {
     }
 
     /// Syncs with the pretend Drive.
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, feature = "pretend", debug_assertions))]
     pub fn demo(drive: Fake, home: PathBuf, wake: Wake) -> Worker {
         let view = View {
             two_way: true,
@@ -428,7 +456,7 @@ impl Worker {
             Drive::Google(Box::new(g)),
             env.record(&who.email),
             view,
-            #[cfg(any(test, debug_assertions))]
+            #[cfg(any(test, feature = "pretend", debug_assertions))]
             None,
             halt,
             wake,
@@ -441,7 +469,9 @@ impl Worker {
         drive: Drive,
         record: PathBuf,
         view: View,
-        #[cfg(any(test, debug_assertions))] play: Option<Fake>,
+        #[cfg(any(test, feature = "pretend", debug_assertions))] play: Option<
+            Fake,
+        >,
         halt: Arc<AtomicBool>,
         wake: Wake,
     ) -> Worker {
@@ -460,7 +490,7 @@ impl Worker {
             Loop {
                 record,
                 view,
-                #[cfg(any(test, debug_assertions))]
+                #[cfg(any(test, feature = "pretend", debug_assertions))]
                 play,
                 paused,
                 halt,
@@ -545,7 +575,7 @@ impl Drop for Worker {
 struct Loop {
     record: PathBuf,
     view: Arc<Mutex<View>>,
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(any(test, feature = "pretend", debug_assertions))]
     play: Option<Fake>,
     paused: Arc<AtomicBool>,
     halt: Arc<AtomicBool>,
@@ -575,7 +605,7 @@ impl Loop {
             calm: CALM,
             ..Default::default()
         };
-        #[cfg(any(test, debug_assertions))]
+        #[cfg(any(test, feature = "pretend", debug_assertions))]
         if self.play.is_some() {
             std::fs::create_dir_all(&v.folder)?
         }
@@ -680,7 +710,17 @@ impl Loop {
                     } => {
                         // Made only here: a folder that vanishes later must not
                         // come back empty.
-                        if let Err(e) = std::fs::create_dir_all(&folder) {
+                        // Chosen again: the folder stays as it is.
+                        let known = {
+                            let v = self.view.lock().unwrap();
+                            v.ready && v.folder == folder
+                        };
+                        let made = if known {
+                            Ok(())
+                        } else {
+                            std::fs::create_dir_all(&folder)
+                        };
+                        if let Err(e) = made {
                             let why = format!("{}: {e}", folder.display());
                             self.set(|v| v.error = why);
                             due = planned; // or the error would be gone at once
@@ -693,14 +733,16 @@ impl Loop {
                             Mode::DownloadOnly
                         };
                         engine.options.rules = rules;
-                        engine.set_folder(&folder);
+                        if !known {
+                            engine.set_folder(&folder);
+                        }
                         self.set(|v| {
                             (v.two_way, v.rules) = (two_way, rules);
                             (v.picks, v.folder, v.ready, v.phase) =
                                 (picks, folder, true, Phase::Idle);
                         });
                     }
-                    #[cfg(any(test, debug_assertions))]
+                    #[cfg(any(test, feature = "pretend", debug_assertions))]
                     Cmd::Demo(op) => {
                         if let Some(fake) = &self.play {
                             demo::play(
@@ -927,7 +969,7 @@ impl Loop {
         if ok {
             engine.options.deletes = Deletes::Ask;
         }
-        if let Some((note, text)) = message.filter(|_| !cfg!(test)) {
+        if let (Some((note, text)), Some(tell)) = (message, TELL.get()) {
             tell(note, &text);
         }
     }
@@ -935,31 +977,11 @@ impl Loop {
 
 /// The two reasons for a notification.
 #[derive(Clone, Copy)]
-enum Note {
+pub enum Note {
     Deletion,
     Conflict,
 }
 
-/// Shows a notification on the desktop.
-fn tell(note: Note, text: &str) {
-    let mut n = notify_rust::Notification::new();
-    let title = match note {
-        Note::Deletion => "Delete all of these?",
-        Note::Conflict => "Two versions kept",
-    };
-    n.summary(title).appname("GoSync").body(text);
-    // Windows and macOS show the icon of the installed app by themselves.
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        use eframe::egui::Color32;
-        let colour = match note {
-            Note::Deletion => Color32::from_rgb(0xDC, 0x26, 0x26),
-            Note::Conflict => Color32::from_rgb(0xD9, 0x77, 0x06),
-        };
-        let px = crate::art::Cloud::load().alert(96, colour);
-        if let Ok(i) = notify_rust::Image::from_rgba(96, 96, px) {
-            n.image_data(i);
-        }
-    }
-    let _ = n.show();
-}
+/// Shows a notification on the desktop. Set by a front end that can.
+pub static TELL: std::sync::OnceLock<fn(Note, &str)> =
+    std::sync::OnceLock::new();

@@ -2,14 +2,15 @@
 # Makes a package of GoSync: for FreeBSD on FreeBSD, for Debian and Fedora on
 # Linux. Build it first: cargo build --release
 #
-# With "server", it makes gosync-server: the same program for computers without
-# a screen. It needs none of the libraries of the window, and has no menu entry.
+# With "server", it makes gosync-server, for computers without a screen: GoSync
+# without gosync-window. It needs none of the libraries of the window, and has no
+# menu entry.
 # Only one of the two can be installed.
 set -eu
 usage="usage: packages/make.sh pkg | deb | rpm [server]"
 cd "$(dirname "$0")/.."
 top=$PWD
-built=${CARGO_TARGET_DIR:-target}/release/gosync
+built=${CARGO_TARGET_DIR:-target}/release
 out=$top/target/packages
 site=https://github.com/hschauhan/gosync
 who="Himanshu Chauhan <himanshu@thechauhan.dev>"
@@ -23,9 +24,9 @@ fail() {
 }
 
 case $#,${2:-} in
-1,) name=gosync other=gosync-server ;;
+1,) name=gosync other=gosync-server programs="gosync gosyncd gosync-window" ;;
 2,server)
-    name=gosync-server other=gosync
+    name=gosync-server other=gosync programs="gosync gosyncd"
     short="Keeps Google Drive in sync with this server"
     long="GoSync syncs both ways or only downloads, and you choose the \
 folders. This package is for computers without a screen: you use it in the \
@@ -33,7 +34,9 @@ terminal, for example over ssh. The package gosync also has a window."
     ;;
 *) fail "$usage" ;;
 esac
-[ -x "$built" ] || fail "Build it first: cargo build --release"
+for f in $programs; do
+    [ -x "$built/$f" ] || fail "Build it first: cargo build --release"
+done
 
 # 1.0.0-alpha.1 has to count as older than 1.0.0. Every system writes that in
 # its own way.
@@ -48,11 +51,13 @@ mkdir -p "$out"
 files() {
     p=$root$1
     install -d "$p/bin" "$p/$2"
-    install -m 755 "$built" "$p/bin/gosync"
-    strip "$p/bin/gosync"
+    for f in $programs; do
+        install -m 755 "$built/$f" "$p/bin/"
+        strip "$p/bin/$f"
+    done
     install -m 644 LICENSE-MIT LICENSE-APACHE "$p/$2/"
-    install -m 644 assets/fonts/OFL.txt "$p/$2/LICENSE-FONTS"
     [ $name = gosync ] || return 0
+    install -m 644 assets/fonts/OFL.txt "$p/$2/LICENSE-FONTS"
     install -d "$p/share/applications"
     install -m 644 assets/gosync.desktop "$p/share/applications/"
     for s in 16 32 64 512; do
@@ -67,7 +72,7 @@ files() {
 
 # The oldest glibc that has all GoSync needs.
 glibc() {
-    objdump -T "$built" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1 |
+    for f in $programs; do objdump -T "$built/$f"; done | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1 |
         cut -d_ -f2
 }
 
@@ -128,6 +133,9 @@ debian() {
 GoSync, $site
 Copyright (c) 2026 Himanshu Chauhan
 License: MIT or Apache-2.0, see LICENSE-MIT and LICENSE-APACHE here.
+END
+    [ $name != gosync ] ||
+        cat >> "$root/usr/share/doc/$name/copyright" <<END
 The fonts inside the program are under the SIL Open Font License, see
 LICENSE-FONTS here.
 END
@@ -159,7 +167,7 @@ END
 fedora() {
     files /usr share/licenses/$name
     v=$(echo "$version" | sed 's/-/~/')
-    needs= more=
+    needs= more= license="MIT OR Apache-2.0"
     # Fedora and openSUSE name packages differently, but not the files in them.
     [ $name != gosync ] || {
         needs="Requires: libX11.so.6()(64bit) libX11-xcb.so.1()(64bit)
@@ -169,7 +177,9 @@ Requires: libxkbcommon.so.0()(64bit) libxkbcommon-x11.so.0()(64bit)
 Requires: libwayland-client.so.0()(64bit) libwayland-egl.so.1()(64bit)
 Requires: libEGL.so.1()(64bit) libGL.so.1()(64bit)
 Recommends: xdg-utils"
-        more="/usr/share/applications/gosync.desktop
+        license="(MIT OR Apache-2.0) AND OFL-1.1"
+        more="/usr/bin/gosync-window
+/usr/share/applications/gosync.desktop
 /usr/share/icons/hicolor/*/apps/gosync.*"
     }
     cat > "$root.spec" <<END
@@ -177,7 +187,7 @@ Name: $name
 Version: $v
 Release: 1
 Summary: $short
-License: (MIT OR Apache-2.0) AND OFL-1.1
+License: $license
 URL: $site
 Conflicts: $other
 $needs
@@ -192,6 +202,7 @@ cp -a $root/usr %{buildroot}/
 %files
 %license /usr/share/licenses/$name
 /usr/bin/gosync
+/usr/bin/gosyncd
 $more
 END
     rpmbuild -bb --quiet --buildroot "$root/build" \

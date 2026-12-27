@@ -6,16 +6,13 @@
 use crate::art::Cloud;
 use crate::chooser::{Choice, Chooser};
 use crate::icons::Icon;
-use crate::settings::SignedIn;
 use crate::theme::*;
 use crate::ui::{ago, Gui};
-use crate::worker::Worker;
 use eframe::egui::*;
-use gosync_core::remote::RemoteError;
-use gosync_core::{BothChanged, OneSide};
-use gosync_google::{
-    sign_in, Account, ClientKey, Google, SignInError, DRIVE_OFF,
-};
+use gosync_google::{sign_in, Account, ClientKey, SignInError};
+pub use gosync_service::account::*;
+use gosync_service::settings::SignedIn;
+use gosync_service::worker::Worker;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver};
@@ -38,15 +35,6 @@ pub struct Signing {
     answer: Receiver<Answer>,
 }
 
-/// What came of a sign-in.
-pub enum Answer {
-    Yes(SignedIn),
-    /// Signed in, but Google Drive is not switched on for the key.
-    DriveOff(Account),
-    /// It did not work. An empty text: the user cancelled it.
-    No(String),
-}
-
 /// Signed in, and waiting for the user to switch on Drive.
 pub struct DriveOff {
     account: Account,
@@ -57,56 +45,11 @@ pub struct DriveOff {
     answer: Option<Receiver<Answer>>,
 }
 
-/// The choices, in the same words everywhere.
-pub const EDITED_ON_BOTH: &[(BothChanged, &str)] = &[
-    (BothChanged::KeepBoth, "Keep both versions"),
-    (BothChanged::Newest, "Keep the newer one"),
-    (BothChanged::Drive, "Keep Drive's"),
-    (BothChanged::Here, "Keep this computer's"),
-];
-pub const DELETED_HERE: &[(OneSide, &str)] = &[
-    (OneSide::DeleteToo, "Delete it on Drive too"),
-    (OneSide::BringBack, "Bring it back"),
-];
-pub const DELETED_ON_DRIVE: &[(OneSide, &str)] = &[
-    (OneSide::DeleteToo, "Delete it here too"),
-    (OneSide::BringBack, "Bring it back"),
-];
-
-/// Asks Google whose Drive it is.
-pub fn look(account: Account, ep: gosync_google::Endpoints) -> Answer {
-    match Google::new(account.clone(), ep).about() {
-        Ok(about) => Answer::Yes(SignedIn::new(account, &about)),
-        Err(RemoteError::Other(e)) if e == DRIVE_OFF => {
-            Answer::DriveOff(account)
-        }
-        Err(e) => Answer::No(e.to_string()),
-    }
-}
-
 impl Drop for Signing {
     /// Forgetting about a sign-in also ends it.
     fn drop(&mut self) {
         self.cancel.store(true, Relaxed)
     }
-}
-
-/// Text or the path of a file, as typed, pasted or dropped.
-pub fn read_key(text: &str) -> Result<ClientKey, String> {
-    let t = text.trim().trim_matches('"');
-    let path = t.strip_prefix("file://").unwrap_or(t);
-    if !t.starts_with('{') && Path::new(path).is_file() {
-        let is_small = std::fs::metadata(path).is_ok_and(|m| m.len() < 100_000);
-        let inside = if is_small {
-            std::fs::read_to_string(path).ok()
-        } else {
-            None
-        };
-        return ClientKey::parse(
-            &inside.ok_or("This is not a key file from Google")?,
-        );
-    }
-    ClientKey::parse(t)
 }
 
 /// A key file from Google. They all have similar names, so the user must see
@@ -149,14 +92,6 @@ fn key_files(dir: &Path) -> Vec<KeyFile> {
     let mut seen = std::collections::HashSet::new();
     all.retain(|k| seen.insert(k.id.clone()));
     all
-}
-
-/// Room on the disk that will hold `folder`, which may not exist yet.
-pub fn free_space(folder: &Path) -> Option<u64> {
-    folder
-        .ancestors()
-        .find(|p| p.is_dir())
-        .and_then(|p| fs4::available_space(p).ok())
 }
 
 /// That there is no warranty, and the licence, in a small box at the bottom of
