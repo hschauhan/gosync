@@ -3,16 +3,16 @@
 
 //! Whether gosyncd starts with the computer. On Linux, systemd does it for
 //! each user; the package brings the service. On FreeBSD, the gosyncd that runs
-//! as root does it, see `master`.
+//! as root does it, see `master`. Whether it then syncs or waits is up to the
+//! `switch`.
 
 use crate::master;
-use crate::settings::Env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const RC: &str = "/usr/local/etc/rc.d/gosyncd";
-const NO_SERVICE: &str =
-    "This GoSync has no service. Start it after each restart with: gosync start";
+const NO_SERVICE: &str = "This GoSync has no service. After a restart of the \
+    computer, run: gosync start";
 
 /// The gosyncd that belongs to this program.
 pub fn gosyncd() -> PathBuf {
@@ -41,18 +41,12 @@ fn systemd() -> bool {
         && ask("systemctl", &show).is_some_and(|t| t.contains(&path))
 }
 
-/// The service does not start while this file exists.
-fn off(env: &Env) -> PathBuf {
-    env.config.join("no-autostart")
-}
-
 /// Has the system start it. False if that is not how it is done here.
-pub fn start(env: &Env) -> bool {
-    if !cfg!(any(test, feature = "pretend")) && master::call() {
+pub fn start() -> bool {
+    if master::call() {
         return true;
     }
-    !off(env).exists()
-        && systemd()
+    systemd()
         && ask("systemctl", &["--user", "start", "gosyncd.service"]).is_some()
 }
 
@@ -67,20 +61,13 @@ fn user() -> String {
     ask("id", &["-un"]).unwrap_or_default()
 }
 
-/// Has it start before anybody signs in. Else, what is missing for that.
-fn linger() -> Result<(), String> {
-    if lingers() {
-        return Ok(());
-    }
-    let _ = ask("loginctl", &["enable-linger", "--no-ask-password"]);
-    if lingers() {
-        return Ok(());
-    }
-    Err(format!(
+/// Not everywhere may users do that themselves.
+fn at_sign_in() -> String {
+    format!(
         "GoSync starts when you sign in. To let it start with the computer \
             already, run:\n  sudo loginctl enable-linger {}",
         user()
-    ))
+    )
 }
 
 const ON: &str = "GoSync starts with this computer.";
@@ -91,83 +78,44 @@ const FOR_ROOT: &str = "GoSync does not start with this computer yet. An \
     gosyncd_enable=YES\n  service gosyncd start";
 
 const OFF: &str =
-    "GoSync does not start with this computer. Change it with: gosync \
-        autostart on";
+    "GoSync does not sync after a restart of this computer until you run: \
+        gosync start\nTo change that: gosync autostart on";
 
-/// The answer to `gosync autostart`.
-pub fn now(env: &Env) -> String {
+/// Whether it starts with the computer. Else, what is missing for that.
+fn placed() -> Result<(), String> {
     if systemd() {
-        return if off(env).exists() {
-            OFF.into()
-        } else if lingers() {
-            ON.into()
-        } else {
-            "GoSync starts when you sign in. To let it start with the computer \
-                already: gosync autostart on"
-                .into()
-        };
+        return if lingers() { Ok(()) } else { Err(at_sign_in()) };
     }
-    if Path::new(RC).exists() {
-        return if off(env).exists() {
-            OFF
-        } else if master::call() {
-            ON
-        } else {
-            FOR_ROOT
-        }
-        .into();
-    }
-    NO_SERVICE.into()
-}
-
-/// `gosync autostart on` and `off`. What is running now goes on.
-pub fn set(env: &Env, on: bool) -> Result<String, String> {
-    let systemd = systemd();
-    if !systemd && !Path::new(RC).exists() {
+    if !Path::new(RC).exists() {
         return Err(NO_SERVICE.into());
     }
-    let file = off(env);
-    let failed = |e| format!("{}: {e}", file.display());
+    if master::call() {
+        Ok(())
+    } else {
+        Err(FOR_ROOT.into())
+    }
+}
+
+/// Does what a user may do so that it starts with the computer.
+pub fn arrange() {
+    if systemd() && !lingers() {
+        let _ = ask("loginctl", &["enable-linger", "--no-ask-password"]);
+    }
+}
+
+/// The answer to `gosync autostart`.
+pub fn now(on: bool) -> String {
     if !on {
-        std::fs::create_dir_all(&env.config)
-            .and_then(|_| std::fs::write(&file, ""))
-            .map_err(failed)?;
-        return Ok("GoSync no longer starts with this computer.".into());
+        return OFF.into();
     }
-    match std::fs::remove_file(&file) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(failed(e))
-        }
-        _ => {}
-    }
-    Ok(if systemd {
-        linger().err().unwrap_or(ON.into())
-    } else {
-        now(env)
-    })
+    placed().err().unwrap_or(ON.into())
 }
 
-/// After the first setup: it starts with the computer from now on. None if
-/// there is nothing to say.
-pub fn after_setup(env: &Env) -> Option<String> {
-    if off(env).exists() {
-        return None;
+/// What to say after the choices are made. None if there is no service.
+pub fn after_setup() -> Option<String> {
+    match placed() {
+        Ok(()) => Some(format!("{ON} To change that: gosync autostart off")),
+        Err(e) if e == NO_SERVICE => None,
+        Err(e) => Some(e),
     }
-    let text = if systemd() {
-        linger().err().unwrap_or(ON.into())
-    } else if Path::new(RC).exists() {
-        now(env)
-    } else {
-        return None;
-    };
-    Some(if text == ON {
-        format!("\n{ON} To change that: gosync autostart off")
-    } else {
-        format!("\n{text}")
-    })
-}
-
-/// Whether gosyncd has something to do for this user when the computer starts.
-pub fn wanted(env: &Env) -> bool {
-    !off(env).exists() && env.load_account().is_some()
 }

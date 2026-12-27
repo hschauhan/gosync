@@ -302,6 +302,7 @@ impl Gui {
             &self.env,
             &who,
             &self.env.load_settings(),
+            false,
             self.wake.clone(),
         ));
         self.who = Some(who);

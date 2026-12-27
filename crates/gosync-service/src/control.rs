@@ -3,6 +3,7 @@
 
 //! Answers the front ends that come through the socket, see `link`.
 
+use crate::autostart;
 use crate::daemon::Daemon;
 use crate::link::{read, socket, PROTOCOL};
 use crate::settings::{Env, Settings, MOST_LANES};
@@ -37,7 +38,8 @@ pub struct Transfer {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
-    /// idle, syncing, paused, offline, setup, signed-out or stuck
+    /// idle, syncing, stopped, offline, setup, signed-out or stuck; paused
+    /// in the window
     pub state: String,
     pub headline: String,
     pub detail: String,
@@ -107,6 +109,14 @@ fn begin(w: &Handle, s: Settings) -> Result<(), String> {
     }
     Err("GoSync does not answer.".into())
 }
+
+const LOGIN: &str = "Run: gosync login";
+const SETUP: &str = "Run: gosync setup";
+const START: &str = "Run: gosync start";
+/// The list of folders comes from Drive, and nobody asks there now.
+const STOPPED: &str =
+    "GoSync is stopped, so it has no list of your folders. Run first: gosync \
+        start";
 
 /// The side that answers.
 pub struct Control {
@@ -219,11 +229,12 @@ impl Control {
                     )
                 }
                 (["logout"], Some(d)) => end(d.logout(|h| self.set(h)))?,
-                (["login" | "logout" | "choices" | "begin"], None) => end(
-                    Err("GoSync is running with a window. Please do that \
+                (["login" | "logout" | "choices" | "begin"], None)
+                | (["autostart", ..], None) => end(Err(
+                    "GoSync is running with a window. Please do that \
                         there."
-                        .into()),
-                )?,
+                        .into(),
+                ))?,
                 _ => end(self.answer(&words, &v["with"]))?,
             }
         }
@@ -248,18 +259,33 @@ impl Control {
     /// Carries out a command. An error is a text for the user.
     fn answer(&self, words: &[&str], with: &Value) -> Result<Value, String> {
         match words {
-            ["stop"] if self.window() => {
+            ["quit"] if self.window() => {
                 return match &*self.quit.lock().unwrap() {
                     Some(f) => {
                         f();
-                        Ok(json!("GoSync stops."))
+                        Ok(json!("GoSync ends."))
                     }
                     None => Err("GoSync is still starting.".into()),
                 }
             }
-            ["stop"] => {
+            ["quit"] => {
                 self.stop.store(true, Relaxed);
-                return Ok(json!("GoSync stops."));
+                return Ok(json!("GoSync ends."));
+            }
+            ["autostart", how @ ..] => {
+                let Some(d) = &self.daemon else {
+                    return Err("GoSync is running with a window.".into());
+                };
+                match how {
+                    [] => {}
+                    ["on"] => {
+                        d.turn(|s| s.autostart = true)?;
+                        autostart::arrange()
+                    }
+                    ["off"] => d.turn(|s| s.autostart = false)?,
+                    _ => return Err("Please say on or off.".into()),
+                }
+                return Ok(json!(autostart::now(d.switch().autostart)));
             }
             ["show"] => {
                 return match &*self.show.lock().unwrap() {
@@ -279,13 +305,18 @@ impl Control {
                 return Ok(json!(Status {
                     state: "signed-out".into(),
                     headline: "Not signed in".into(),
+                    detail: LOGIN.into(),
                     needs_you: true,
                     window: self.window(),
                     ..Default::default()
                 }))
             }
+            (None, ["start" | "stop" | "pause" | "resume" | "sync"]) => {
+                return Err("please sign in first: gosync login".into())
+            }
             _ => return Err("Nobody is signed in.".into()),
         };
+        let ready = w.view().ready;
         Ok(match words {
             ["status"] => json!(self.status(&w)),
             // What a front end needs for its questions.
@@ -297,6 +328,7 @@ impl Control {
                     folder: v.folder.clone(),
                     rows: v.folders.to_vec(),
                     trouble: match v.phase {
+                        Phase::Paused => STOPPED.into(),
                         Phase::Offline => "Google cannot be reached. Please \
                             try again later"
                             .into(),
@@ -313,17 +345,32 @@ impl Control {
                 let s: Settings = serde_json::from_value(with.clone())
                     .map_err(|e| e.to_string())?;
                 begin(&w, s)?;
-                json!("ok")
+                self.hold(&w, false)?;
+                let on = self.daemon.as_ref().map(|d| d.switch().autostart);
+                json!(on.filter(|on| *on).and_then(|_| {
+                    autostart::arrange();
+                    autostart::after_setup()
+                }))
             }
-            ["pause"] => {
-                w.pause(true);
-                json!("Paused. Nothing is synced until you resume.")
+            ["start" | "stop" | "pause" | "resume" | "sync"] if !ready => {
+                return Err(
+                    "please choose what to sync first: gosync setup".into()
+                )
             }
-            ["resume"] => {
-                w.pause(false);
-                json!("GoSync goes on.")
+            ["stop" | "pause"] => {
+                self.hold(&w, true)?;
+                json!("GoSync has stopped syncing. Go on with: gosync start")
             }
+            ["start" | "resume"] if w.paused() => {
+                self.hold(&w, false)?;
+                json!(
+                    "GoSync syncs in the background now. See what it does \
+                        with: gosync status"
+                )
+            }
+            ["start" | "resume"] => json!("GoSync is syncing already."),
             ["sync"] => {
+                self.hold(&w, false)?;
                 w.sync_now();
                 json!("Looking for changes.")
             }
@@ -410,6 +457,9 @@ impl Control {
             }
             ["folders"] => {
                 let v = w.view();
+                if v.folders.is_empty() && w.paused() {
+                    return Err(STOPPED.into());
+                }
                 let c = Chosen::new(&v.folders, &v.picks);
                 json!(v
                     .folders
@@ -437,6 +487,9 @@ impl Control {
                     let v = w.view();
                     (v.folders.clone(), v.picks.clone())
                 };
+                if rows.is_empty() && w.paused() {
+                    return Err(STOPPED.into());
+                }
                 if rows.is_empty() {
                     return Err(
                         "The list of folders is not there yet. Please try \
@@ -465,11 +518,43 @@ impl Control {
         })
     }
 
+    /// Stops the sync, or goes on with it. gosyncd remembers that.
+    fn hold(&self, w: &Handle, on: bool) -> Result<(), String> {
+        match &self.daemon {
+            Some(d) => d.turn(|s| s.stopped = on),
+            None => {
+                if w.paused() != on {
+                    w.pause(on)
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// What the window would show, in one value.
     fn status(&self, w: &Handle) -> Status {
         let v = w.view();
         let speed = self.speed.lock().unwrap();
-        let (headline, mut detail) = headline(&v);
+        let (mut headline, mut detail) = headline(&v);
+        // In the terminal it is said with the command that helps.
+        if let Some(d) = &self.daemon {
+            match v.phase {
+                Phase::Paused => {
+                    headline = "Stopped".into();
+                    detail = if d.switch().autostart {
+                        START.into()
+                    } else {
+                        format!("Autostart is off. {START}")
+                    }
+                }
+                Phase::Setup => {
+                    headline = "Not configured".into();
+                    detail = SETUP.into()
+                }
+                Phase::SignedOut => detail = format!("{detail}. {LOGIN}"),
+                _ => {}
+            }
+        }
         if let Some(s) = &v.progress {
             detail = summary(s, &speed)
         }
@@ -477,7 +562,8 @@ impl Control {
             state: match v.phase {
                 Phase::Idle => "idle",
                 Phase::Syncing => "syncing",
-                Phase::Paused => "paused",
+                Phase::Paused if self.window() => "paused",
+                Phase::Paused => "stopped",
                 Phase::Offline => "offline",
                 Phase::Setup => "setup",
                 Phase::SignedOut => "signed-out",

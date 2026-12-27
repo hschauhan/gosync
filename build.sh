@@ -103,6 +103,10 @@ refresh() {
 # Ends the GoSync that is running, and waits for it. "gosync status" gives 3 if
 # there is none.
 stop() {
+    r=0
+    "$program" quit >/dev/null 2>&1 || r=$?
+    # 2: an older one, which does not know this word.
+    [ $r = 2 ] || return $r
     "$program" stop >/dev/null 2>&1 || return 1
     n=0
     while "$program" status >/dev/null 2>&1 || [ $? != 3 ]; do

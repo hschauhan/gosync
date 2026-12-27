@@ -133,11 +133,13 @@ For servers, and for computers without a desktop. The program is
     gosync login --key client_secret.json   # sign in, with a browser on any computer
     gosync setup                            # what to sync, and how
     gosync status                           # also --watch and --json
-    gosync stop                             # and: gosync start
+    gosync stop                             # stop syncing; and: gosync start
 
-The work is done by `gosyncd`, a small program in the background. `gosync` starts it
-when it is needed, and only talks to it: you can close the terminal, and the sync
-goes on. Until you have signed in and chosen what to sync, `gosyncd` just waits.
+The work is done by `gosyncd`, a small program that is always there in the
+background. `gosync` is its front end: it asks `gosyncd` for everything, and starts it
+if it is missing. You can close the terminal, and the sync goes on. Until you have
+signed in and chosen what to sync, and after `gosync stop`, `gosyncd` just waits.
+`gosync quit` ends it.
 
 On FreeBSD, the service works like `sshd`: one `gosyncd` runs as root. It syncs
 nothing itself, and starts one for each user who uses GoSync, which gives up root
@@ -147,16 +149,19 @@ and becomes that user.
 
 | System | |
 |---|---|
-| Linux with systemd | On by itself: `gosync setup` arranges it. `gosync autostart off` changes that. The log is in `journalctl --user -u gosyncd` |
-| FreeBSD | As root, once for all users: `sysrc gosyncd_enable=YES`, then `service gosyncd start`. Each user can change it with `gosync autostart off` |
+| Linux with systemd | On by itself: `gosync setup` arranges it. The log is in `journalctl --user -u gosyncd` |
+| FreeBSD | As root, once for all users: `sysrc gosyncd_enable=YES`, then `service gosyncd start` |
+
+After `gosync autostart off`, GoSync waits after a restart until you run `gosync
+start`. Each user decides that.
 
 The browser may be on another computer. It then ends on a page that cannot load;
 paste the address of that page into the terminal. The exit code of `gosync status`
-is 0 if all is well, 1 if GoSync needs you and 3 if it is not running.
+is 0 if all is well, 1 if GoSync needs you and 3 if `gosyncd` cannot be started.
 
 These work while the window is open too:
 
-    gosync pause                 # and: gosync resume
+    gosync stop                  # and: gosync start
     gosync limit down 2M         # 2 MB/s; also 500K, or off
     gosync limit up 300K
     gosync limit files 6         # downloads at the same time
