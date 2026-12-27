@@ -226,7 +226,6 @@ fn walk(
             continue;
         }
         let path = join(rel, name);
-        let checked_ns = now_ns();
         let meta = match fs::symlink_metadata(item.path()) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -235,6 +234,9 @@ fn walk(
                 continue;
             }
         };
+        // Only now: UFS may write down the time of a change when it is asked
+        // for it. The file is read after this, so nothing is missed.
+        let checked_ns = now_ns();
         if meta.is_dir() {
             out.entries.insert(
                 path.clone(),

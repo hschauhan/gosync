@@ -1629,7 +1629,9 @@ impl<R: Remote> Engine<R> {
             None if !rename_new(tmp, &self.full(path))? => return Ok(Changed),
             None => {}
         }
-        // The new name counts as a change, but it was ours.
+        // The new name counts as a change, but it was ours. UFS moves that
+        // time once more a moment later. Then the file is read once again: a
+        // tolerance could hide a real change.
         entry.checked_ns = local::now_ns();
         self.step()?;
         self.agree(&known.id, path, md5, &entry)?;

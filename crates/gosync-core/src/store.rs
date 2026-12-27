@@ -117,12 +117,13 @@ impl Store {
         db.execute_batch(SCHEMA)?;
         let s = Store { db };
         // Older versions noted a file just before it got its name, and naming
-        // it counts as a change now. Without this, all files would be read
-        // once more after the update.
+        // it counts as a change now. UFS moves that time up to a minute
+        // later. Without this, all files would be read once more after
+        // the update.
         if s.meta("change_times")?.is_none() {
             let tx = s.db.unchecked_transaction()?;
             tx.execute(
-                "UPDATE base SET checked_ns = checked_ns + 1000000000",
+                "UPDATE base SET checked_ns = checked_ns + 60000000000",
                 [],
             )?;
             put_meta(&tx, "change_times", "1")?;
