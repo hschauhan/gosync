@@ -52,7 +52,12 @@ choose what to sync with gosync.";
             // It does not matter if nobody reads it.
             let _ = writeln!(o, "{l}").and_then(|_| o.flush());
         };
-        if let Err(e) = daemon::run(&Env::real(), false, &STOP, say) {
+        let env = Env::real();
+        // Not a failure: or a service would try it again and again.
+        if matches!(env.lock(), Ok(None)) {
+            return say("GoSync is running already.");
+        }
+        if let Err(e) = daemon::run(&env, false, &STOP, say) {
             eprintln!("gosyncd: {e}");
             std::process::exit(1);
         }

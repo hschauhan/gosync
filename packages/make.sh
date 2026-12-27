@@ -56,7 +56,20 @@ files() {
         strip "$p/bin/$f"
     done
     install -m 644 LICENSE-MIT LICENSE-APACHE "$p/$2/"
-    [ $name = gosync ] || return 0
+    # gosync has no service yet: its window still syncs by itself.
+    [ $name = gosync ] || {
+        case $1 in
+        /usr/local)
+            install -d "$p/etc/rc.d"
+            install -m 755 packages/gosyncd.rc "$p/etc/rc.d/gosyncd"
+            ;;
+        *)
+            install -d "$p/lib/systemd/user"
+            install -m 644 packages/gosyncd.service "$p/lib/systemd/user/"
+            ;;
+        esac
+        return 0
+    }
     install -m 644 assets/fonts/OFL.txt "$p/$2/LICENSE-FONTS"
     install -d "$p/share/applications"
     install -m 644 assets/gosync.desktop "$p/share/applications/"
@@ -160,6 +173,19 @@ Homepage: $site
 Description: $short
  $long
 END
+    [ $name = gosync ] || {
+        {
+            printf '#!/bin/sh\nset -e\n'
+            cat packages/service.sh
+            echo '[ "$1" != configure ] || service_on'
+        } > "$root/DEBIAN/postinst"
+        {
+            printf '#!/bin/sh\nset -e\n'
+            cat packages/service.sh
+            echo '[ "$1" != remove ] || service_off'
+        } > "$root/DEBIAN/prerm"
+        chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm"
+    }
     find "$root" -type d -exec chmod 755 {} +
     dpkg-deb --root-owner-group --build "$root" "$out" >/dev/null
 }
@@ -167,7 +193,16 @@ END
 fedora() {
     files /usr share/licenses/$name
     v=$(echo "$version" | sed 's/-/~/')
-    needs= more= license="MIT OR Apache-2.0"
+    needs= license="MIT OR Apache-2.0"
+    more=/usr/lib/systemd/user/gosyncd.service
+    scripts="%post
+$(cat packages/service.sh)
+service_on
+
+%preun
+$(cat packages/service.sh)
+[ \$1 != 0 ] || service_off
+"
     # Fedora and openSUSE name packages differently, but not the files in them.
     [ $name != gosync ] || {
         needs="Requires: libX11.so.6()(64bit) libX11-xcb.so.1()(64bit)
@@ -177,6 +212,7 @@ Requires: libxkbcommon.so.0()(64bit) libxkbcommon-x11.so.0()(64bit)
 Requires: libwayland-client.so.0()(64bit) libwayland-egl.so.1()(64bit)
 Requires: libEGL.so.1()(64bit) libGL.so.1()(64bit)
 Recommends: xdg-utils"
+        scripts=
         license="(MIT OR Apache-2.0) AND OFL-1.1"
         more="/usr/bin/gosync-window
 /usr/share/applications/gosync.desktop
@@ -195,6 +231,7 @@ $needs
 %description
 $long
 
+$scripts
 %install
 mkdir -p %{buildroot}
 cp -a $root/usr %{buildroot}/
