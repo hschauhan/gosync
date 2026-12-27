@@ -52,6 +52,19 @@ pub fn call() -> bool {
     ask().unwrap_or(false)
 }
 
+/// For a gosyncd that was there before the service: once it is known, it starts
+/// with the computer.
+pub fn register() {
+    // SAFETY: only returns a number.
+    let me = unsafe { libc::getuid() };
+    let known = || {
+        parse(&std::fs::read_to_string(USERS).unwrap_or_default()).contains(&me)
+    };
+    if Path::new(SOCKET).exists() && !known() {
+        call();
+    }
+}
+
 /// Whether this process may do everything.
 pub fn is_root() -> bool {
     // SAFETY: only returns a number.
@@ -95,9 +108,9 @@ impl User {
     }
 
     /// Starts gosyncd as this user, with nothing left of root.
-    fn start(&self) -> io::Result<Child> {
+    fn start(&self, program: &Path) -> io::Result<Child> {
         let text = |c: &CString| OsStr::from_bytes(c.as_bytes()).to_owned();
-        let mut c = Command::new(std::env::current_exe()?);
+        let mut c = Command::new(program);
         c.arg("--user")
             .env_clear()
             .env("HOME", text(&self.home))
@@ -236,6 +249,9 @@ fn wait(fds: [RawFd; 2], most: Option<Duration>) {
 
 /// Runs until the system ends it. `say` is for the log of the system.
 pub fn run(say: impl Fn(&str)) -> io::Result<()> {
+    // Now, because an update replaces the file, and then the system does not
+    // know its name any more. From then on, this starts the new version.
+    let program = std::env::current_exe()?;
     if UnixStream::connect(SOCKET).is_ok() {
         return Err(io::Error::other("it is running already"));
     }
@@ -262,7 +278,7 @@ pub fn run(say: impl Fn(&str)) -> io::Result<()> {
             return false;
         };
         let name = u.name.to_string_lossy();
-        match u.start() {
+        match u.start(&program) {
             Ok(c) => {
                 seat.child = Some(c);
                 true

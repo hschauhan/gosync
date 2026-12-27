@@ -466,6 +466,7 @@ fn pass_on(orders: Receiver<Cmd>, line: &Line) {
 
 /// The file of this program, and what tells whether it is still the same.
 fn myself() -> Option<(PathBuf, (u64, i64))> {
+    crate::autostart::gosyncd();
     let path = std::env::current_exe().ok()?;
     let id = file_id(&path)?;
     Some((path, id))

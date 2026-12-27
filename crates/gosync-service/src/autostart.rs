@@ -9,16 +9,22 @@
 use crate::master;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 const RC: &str = "/usr/local/etc/rc.d/gosyncd";
 const NO_SERVICE: &str = "This GoSync has no service. After a restart of the \
     computer, run: gosync start";
 
-/// The gosyncd that belongs to this program.
+/// The gosyncd that belongs to this program. A program that runs for long asks
+/// at its start: after an update, the system does not know the name any more.
 pub fn gosyncd() -> PathBuf {
-    std::env::current_exe()
-        .unwrap_or_default()
-        .with_file_name("gosyncd")
+    static AT: OnceLock<PathBuf> = OnceLock::new();
+    AT.get_or_init(|| {
+        std::env::current_exe()
+            .unwrap_or_default()
+            .with_file_name("gosyncd")
+    })
+    .clone()
 }
 
 /// What a program prints. None if it is missing or fails.
