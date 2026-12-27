@@ -38,6 +38,8 @@ pub struct State {
     pub drive_off: bool,
     /// Refuse everything for this reason, and say how many seconds to wait.
     pub limit: Option<(u16, &'static str, u32)>,
+    /// Refuse the tokens of so many requests, even new ones.
+    pub deny: u32,
     /// Accept a sign-in token for this many requests, then ask for a new one.
     pub token_uses: u32,
     pub hits: Vec<String>,
@@ -268,6 +270,10 @@ impl Server {
             .and_then(|a| a.strip_prefix("Bearer "))
             .unwrap_or("")
             .to_string();
+        if st.deny > 0 {
+            st.deny -= 1;
+            return refuse(401, "authError");
+        }
         match st.tokens.get_mut(&token) {
             Some(n) if *n > 0 => *n -= 1,
             _ => return refuse(401, "authError"),

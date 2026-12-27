@@ -177,9 +177,10 @@ fn reason(body: &[u8]) -> (String, String) {
     )
 }
 
-/// Whether the same request can work in a moment.
+/// Whether the same request can work in a moment. That includes 401: whether
+/// the sign-in has ended is only known from asking for a new token.
 fn worth_retrying(status: u16, body: &[u8]) -> bool {
-    status == 429
+    matches!(status, 401 | 429)
         || status >= 500
         || status == 403
             && matches!(
@@ -326,6 +327,10 @@ impl Google {
         let answer = sent.map_err(|_| RemoteError::Offline);
         let status = answer.as_ref().map_or(0, |a| a.status().as_u16());
         self.limited = matches!(status, 403 | 429);
+        if status == 401 {
+            // The next try asks for a new token.
+            self.access = None
+        }
         self.hint = answer
             .as_ref()
             .ok()
@@ -386,10 +391,7 @@ impl Google {
                     })
                 });
             match got {
-                Ok(a) if a.status == 401 && !renewed => {
-                    self.access = None;
-                    renewed = true;
-                }
+                Ok(a) if a.status == 401 && !renewed => renewed = true,
                 Ok(a) if !worth_retrying(a.status, &a.body) => return Ok(a),
                 Err(e) if e != RemoteError::Offline => return Err(e),
                 Ok(_) | Err(_) if n + 1 >= TRIES => return Err(self.give_up()),
@@ -634,10 +636,7 @@ impl Google {
                         continue 'session;
                     }
                     // The token ran out on the way.
-                    Ok((401, ..)) if failed < 2 => {
-                        self.access = None;
-                        failed += 1;
-                    }
+                    Ok((401, ..)) if failed < 2 => failed += 1,
                     Ok((s, _, body)) if !worth_retrying(s, &body) => {
                         return Err(problem(s, &body))
                     }
@@ -840,7 +839,6 @@ impl Remote for Google {
                         }
                     }
                     401 if !renewed => {
-                        self.access = None;
                         renewed = true;
                         continue;
                     }

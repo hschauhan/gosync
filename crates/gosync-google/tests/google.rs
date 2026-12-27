@@ -530,3 +530,28 @@ fn a_wait_can_be_broken_off() {
     assert_eq!(g.root_id(), Err(RemoteError::Stopped));
     assert!(t.elapsed() < Duration::from_secs(3));
 }
+
+#[test] // only Google's word on the sign-in itself counts, not a refusal
+fn a_refusal_is_not_the_end_of_the_sign_in() {
+    let s = Server::start();
+    let mut g = drive(&s);
+    let id = g.new_id().unwrap();
+    g.create_folder(&id, "root", "a").unwrap();
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(b"text").unwrap();
+    let file = g.new_id().unwrap();
+    let deny = |n| s.state.lock().unwrap().deny = n;
+    deny(4);
+    assert!(g.get(&id).is_ok());
+    deny(4);
+    g.create_file(&file, &id, "b", f.path()).unwrap();
+    deny(4);
+    let mut to = tempfile::tempfile().unwrap();
+    g.download(&file, &mut to).unwrap();
+    // For good: it is tried again later, and nobody has to sign in.
+    deny(u32::MAX);
+    assert_eq!(g.get(&id), Err(RemoteError::Offline));
+    assert_eq!(g.download(&file, &mut to), Err(RemoteError::Offline));
+    s.state.lock().unwrap().revoked = true;
+    assert_eq!(g.get(&id), Err(RemoteError::SignedOut));
+}
