@@ -2230,6 +2230,9 @@ mod tests {
         a.click("Open Google's page");
         a.h.run_steps(5);
         assert!(a.sees("Waiting for the download"), "took an old key");
+        // Linux writes times that are some milliseconds old. Nobody downloads
+        // a key that fast.
+        std::thread::sleep(Duration::from_millis(50));
         // half of the file is not taken
         let (file, text) = key("new");
         std::fs::write(&file, &text[..30]).unwrap();
