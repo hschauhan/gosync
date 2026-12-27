@@ -105,7 +105,23 @@ freebsd() {
         echo "categories: [net]"
         echo "licenselogic: or"
         echo "licenses: [MIT, APACHE20]"
-        [ $name != gosync ] || window_on_freebsd
+        if [ $name = gosync ]; then
+            window_on_freebsd
+        else
+            cat <<'END'
+messages: [{
+  type: install
+  message: <<EOS
+To let GoSync start with this computer, for every user who sets it up:
+
+    sysrc gosyncd_enable=YES
+    service gosyncd start
+
+Each user then runs: gosync login
+EOS
+}]
+END
+        fi
     } > "$meta/+MANIFEST"
     (cd "$root" && find usr -type f | sed 's,^,/,') > "$root/plist"
     pkg create -q -m "$meta" -r "$root" -p "$root/plist" -o "$out"

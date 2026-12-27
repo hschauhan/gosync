@@ -19,6 +19,8 @@ pub mod demo;
 mod drives;
 #[cfg(unix)]
 pub mod link;
+#[cfg(unix)]
+pub mod master;
 pub mod questions;
 #[cfg(debug_assertions)]
 pub mod scene;
