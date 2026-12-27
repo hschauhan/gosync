@@ -1677,7 +1677,7 @@ dependencies = [
 
 [[package]]
 name = "gosync-app"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "base64",
  "dirs",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "gosync-core"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "fs4",
  "gosync-core",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "gosync-google"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 dependencies = [
  "base64",
  "getrandom 0.4.4",

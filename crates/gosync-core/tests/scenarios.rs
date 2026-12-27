@@ -1187,10 +1187,23 @@ fn downloads_are_not_read_again() {
     for i in 0..20 {
         w.drive.d().add("root", &format!("{i}.txt"), "text");
     }
-    for _ in 0..2 {
+    // On UFS each one once, see `put_in_place`.
+    let df = std::process::Command::new("df")
+        .arg("-T")
+        .arg(w.dir.path())
+        .output()
+        .unwrap();
+    let ufs = String::from_utf8_lossy(&df.stdout).contains(" ufs ");
+    let mut again = 0;
+    for n in 0..5 {
         let mut e = w.engine();
         e.sync().unwrap();
-        assert_eq!(e.looking.get().files, 0, "read again");
+        let read = e.looking.get().files;
+        again += read;
+        assert!(
+            read == 0 || ufs && n < 2 && again <= 20,
+            "{read} read again in pass {n}"
+        );
     }
     // A record from an older version was made just before the last rename.
     let db =
