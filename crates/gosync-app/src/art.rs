@@ -4,8 +4,8 @@
 //! The GoSync cloud in any size, with a dot for the status. The original is
 //! assets/gosync.svg; the pictures beside it are made from that.
 
-use crate::worker::Phase;
 use eframe::egui::{Color32, ColorImage};
+use gosync_service::worker::Phase;
 
 const ICON: &[u8] = include_bytes!("../../../assets/GoSyncIcon.png");
 

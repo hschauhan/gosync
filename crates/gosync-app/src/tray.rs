@@ -5,7 +5,7 @@
 //! macOS their own.
 
 use crate::art::Cloud;
-use crate::worker::Phase;
+use gosync_service::worker::Phase;
 use std::sync::Arc;
 
 /// What was clicked.

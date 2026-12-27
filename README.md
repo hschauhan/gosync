@@ -132,8 +132,13 @@ For servers, and for computers without a desktop. The program is
 
     gosync login --key client_secret.json   # sign in, with a browser on any computer
     gosync setup                            # what to sync, and how
-    gosync --headless                       # sync until stopped
     gosync status                           # also --watch and --json
+    gosync stop                             # and: gosync start
+
+The work is done by `gosyncd`, a small program in the background. `gosync` starts it
+when it is needed, and only talks to it: you can close the terminal, and the sync
+goes on. Until you have signed in and chosen what to sync, `gosyncd` just waits.
+It does not start with the computer yet.
 
 The browser may be on another computer. It then ends on a page that cannot load;
 paste the address of that page into the terminal. The exit code of `gosync status`
@@ -206,10 +211,11 @@ anything from `~/.config/gosync`.
 |---|---|
 | `crates/gosync-core` | the sync engine; knows nothing about Google |
 | `crates/gosync-google` | sign-in and Drive API v3 |
-| `crates/gosync-app` | window, tray icon and commands |
+| `crates/gosync-service` | `gosyncd` and the commands of `gosync`; knows nothing about windows |
+| `crates/gosync-app` | `gosync-window`: window and tray icon |
 
 The code is formatted with `cargo fmt`. A debug build can play with a pretend
-Drive: `cargo run -- --demo`. A release build does not have that. `docs/pictures.sh` makes the pictures
+Drive: `cargo run --bin gosync-window -- --demo`. A release build does not have that. `docs/pictures.sh` makes the pictures
 above.
 
 To build GoSync with a key inside, so that users only have to sign in:

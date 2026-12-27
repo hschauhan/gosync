@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 cargo build -p gosync-app
-gosync=${CARGO_TARGET_DIR:-target}/debug/gosync
+gosync=${CARGO_TARGET_DIR:-target}/debug/gosync-window
 home=$(mktemp -d)
 trap 'rm -rf "$home"' EXIT
 

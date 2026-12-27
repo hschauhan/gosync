@@ -7,10 +7,12 @@ usage="usage: ./build.sh [--install | --uninstall]
   --uninstall   remove it again; your files and settings stay"
 
 cd "$(dirname "$0")"
-program=$HOME/.local/bin/gosync
+bin=$HOME/.local/bin
+program=$bin/gosync
+programs="gosync gosyncd gosync-window"
 menu=$HOME/.local/share/applications
 icons=$HOME/.local/share/icons/hicolor
-built=${CARGO_TARGET_DIR:-target}/release/gosync
+built=${CARGO_TARGET_DIR:-target}/release
 
 # The oldest Rust that can build GoSync.
 rust=1.95
@@ -111,11 +113,13 @@ stop() {
 }
 
 install_files() {
-    # Swapped in at once, because the old one may be running.
-    mkdir -p "$(dirname "$program")" "$menu"
-    cp "$built" "$program.new"
-    chmod 755 "$program.new"
-    mv -f "$program.new" "$program"
+    # Swapped in at once, because an old one may be running.
+    mkdir -p "$bin" "$menu"
+    for f in $programs; do
+        cp "$built/$f" "$bin/$f.new"
+        chmod 755 "$bin/$f.new"
+        mv -f "$bin/$f.new" "$bin/$f"
+    done
     for s in 16 32 64 512; do
         from=assets/GoSyncIcon-$s.png
         [ $s != 512 ] || from=assets/GoSyncIcon.png
@@ -130,20 +134,28 @@ install_files() {
     refresh
 }
 
-# A GoSync that is running is still the old version.
-restart() {
+# Ends a GoSync that is running, before the files are swapped: the new version
+# may not understand the old one. $was tells how to start it again.
+end_old() {
+    was=
+    [ -x "$program" ] || return 0
     state=$("$program" status --json 2>/dev/null) || [ $? != 3 ] || return 0
     case $state in
-    *'"window": true'*)
-        if stop; then
-            nohup "$program" --hidden >/dev/null 2>&1 &
-            echo "The running GoSync was restarted. Look for it in the tray."
-            return
-        fi
-        ;;
+    *'"window": true'*) was=window ;;
+    *) was=background ;;
     esac
-    echo "GoSync is still running in the old version. Please quit it and" \
-        "start it again."
+    stop || fail "GoSync is running and does not stop. Please quit it, and" \
+        "run this again. Nothing was changed."
+}
+
+start_new() {
+    case $was in
+    window)
+        nohup "$program" --hidden >/dev/null 2>&1 &
+        echo "The running GoSync was restarted. Look for it in the tray."
+        ;;
+    background) "$program" start ;;
+    esac
 }
 
 [ $# -le 1 ] || fail "$usage"
@@ -155,12 +167,13 @@ case ${1:-} in
     check
     cargo build --release
     if [ $# = 0 ]; then
-        echo "GoSync is built: $built"
+        echo "GoSync is built, in $built"
         echo "To put it into your menu: ./build.sh --install"
     else
+        end_old
         install_files
         echo "GoSync is installed. You find it in the menu, under Internet."
-        restart
+        start_new
     fi
     check_window
     ;;
@@ -168,7 +181,8 @@ case ${1:-} in
     if [ -x "$program" ]; then
         stop || true
     fi
-    rm -f "$program" "$menu/gosync.desktop" "$icons/scalable/apps/gosync.svg"
+    for f in $programs; do rm -f "$bin/$f"; done
+    rm -f "$menu/gosync.desktop" "$icons/scalable/apps/gosync.svg"
     for s in 16 32 64 512; do
         rm -f "$icons/${s}x$s/apps/gosync.png"
     done

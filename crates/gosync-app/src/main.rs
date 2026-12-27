@@ -10,24 +10,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod art;
-mod browser;
 mod chooser;
-#[cfg(unix)]
-mod control;
-#[cfg(any(test, debug_assertions))]
-mod demo;
-mod drives;
-#[cfg(unix)]
-mod headless;
 mod icons;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod needs;
-#[cfg(debug_assertions)]
-mod scene;
+mod note;
 #[cfg(test)]
 #[path = "../../gosync-google/tests/server/mod.rs"]
 mod server;
-mod settings;
 mod theme;
 mod transfer;
 mod tray;
@@ -36,29 +26,19 @@ mod ui;
 mod usage;
 mod welcome;
 mod wizard;
-mod worker;
 
 use eframe::egui;
+#[cfg(debug_assertions)]
+use gosync_service::demo;
+#[cfg(debug_assertions)]
+use gosync_service::scene;
+#[cfg(unix)]
+use gosync_service::{control, link};
+use gosync_service::{settings, worker};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, OnceLock};
 
-pub const USAGE: &str = "usage: gosync [--hidden]              the window
-  --hidden    start in the tray
-  --version   which version this is
-
-without a window:
-  gosync login [--key FILE]             sign in, with a browser on any computer
-  gosync setup                          choose what to sync, and how
-  gosync --headless                     sync until stopped
-  gosync status [--watch | --json]      what is going on
-  gosync pause | resume | sync | stop
-  gosync folders [add | remove PATH]    show or change what is synced
-  gosync limit [down | up SPEED]        slow it down: 500K, 2M or off
-  gosync limit files NUMBER             downloads at the same time, 1 to 10
-  gosync deletions [allow | restore]    a large deletion that waits for you
-  gosync log                            the latest changes
-  gosync logout                         sign out; synced files stay";
-
+use gosync_service::USAGE;
 /// For example "1.0.0-alpha.3", or "1.0.0-alpha.3, not released, 1a2b3c4".
 /// See build.rs.
 pub const VERSION: &str = env!("GOSYNC_VERSION");
@@ -69,14 +49,6 @@ const DEMO: bool = cfg!(debug_assertions);
 /// Opens the window, or does what the command line says.
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args == ["--version"] {
-        println!("GoSync {VERSION}");
-        return Ok(());
-    }
-    #[cfg(unix)]
-    if let Some(code) = headless::command(&args) {
-        std::process::exit(code)
-    }
     if let Some(bad) = args
         .iter()
         .find(|a| *a != "--hidden" && !(DEMO && *a == "--demo"))
@@ -93,7 +65,7 @@ fn main() -> eframe::Result {
             // Started again, for example from the menu: show the window that is
             // there already.
             #[cfg(unix)]
-            if control::call(&env, &["show"])
+            if link::call(&env, &["show"])
                 .is_ok_and(|a| a.get("error").is_none())
             {
                 return Ok(());
@@ -123,10 +95,11 @@ fn main() -> eframe::Result {
     let control = if demo {
         None
     } else {
-        control::Control::open(&env, true)
+        control::Control::open(&env, None)
             .map_err(|e| eprintln!("gosync: {e}"))
             .ok()
     };
+    let _ = worker::TELL.set(note::tell);
     let cloud = art::Cloud::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -177,9 +150,7 @@ fn main() -> eframe::Result {
             // without a tray there would be no way in
             let hide = hidden && tray.is_some();
             let saved = env.load_settings();
-            if let Some(t) =
-                settings::THEMES.iter().find(|t| t.1 == saved.theme)
-            {
+            if let Some(t) = theme::THEMES.iter().find(|t| t.1 == saved.theme) {
                 cc.egui_ctx.set_theme(t.0)
             }
             let mut gui = ui::Gui::new(env, wake, recv).with_tray(tray);

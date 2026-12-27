@@ -1,0 +1,28 @@
+[package]
+name = "gosync-service"
+version = "1.0.0-alpha.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "GoSync without a window: gosyncd and the commands for a terminal"
+
+[features]
+# A pretended Drive and short waits, for tests.
+pretend = ["gosync-core/pretend"]
+
+[dependencies]
+dirs = "7.0.0"
+fs4 = "1.1.1"
+gosync-core = { path = "../gosync-core" }
+gosync-google = { version = "1.0.0-alpha.1", path = "../gosync-google" }
+open = "5.4.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+gosync-core = { path = "../gosync-core", features = ["pretend"] }
+base64 = "0.23.1"
+sha2 = "0.11.3"
+tempfile = "3.27.0"

@@ -1,23 +1,25 @@
 // Copyright (C) 2026 Himanshu Chauhan
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! GoSync without a window: the commands for a terminal.
+//! `gosync` in a terminal: a front end that asks gosyncd to do things.
 
-use crate::control::{call, Control, Status};
+use crate::account::{free_space, read_key};
+use crate::control::{Choices, Status};
+use crate::link::{call, call_with, Link};
+use crate::questions::{self, Answers, Choice, Step, WAYS};
 use crate::settings::{Env, Settings};
 use crate::tree::{pick, Chosen};
-use crate::ui::size;
-use crate::welcome::{free_space, look, read_key, Answer};
-use crate::wizard::{self, Answers, Choice, Step, WAYS};
-use crate::worker::{describe, FolderRow, Phase, Worker};
+use crate::words::size;
+use crate::worker::FolderRow;
 use gosync_core::Picks;
-use gosync_google::{sign_in_with, ClientKey};
+use serde_json::{json, Value};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The exit code of `gosync status` when GoSync is not running, as services do
 /// it.
@@ -121,14 +123,22 @@ pub fn command(args: &[String]) -> Option<i32> {
 /// Finds the function for a command and turns its result into an exit code.
 fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
     let result = match words {
-        ["--headless"] => sync(env, io, false),
-        #[cfg(any(test, debug_assertions))]
+        ["--headless"] => stay(env, io, false),
+        #[cfg(any(test, feature = "pretend", debug_assertions))]
         ["--headless", "--demo"] | ["--demo", "--headless"] => {
-            sync(env, io, true)
+            stay(env, io, true)
         }
         ["login"] => login(env, io, None),
         ["login", "--key", key] => login(env, io, Some(key)),
-        ["logout"] => logout(env, io),
+        ["start"] => start(env).map(|new| {
+            io.say(if new {
+                "GoSync runs in the background now. See what it does with: \
+                    gosync status"
+            } else {
+                "GoSync is running already."
+            })
+        }),
+        ["logout"] => start(env).and_then(|_| ask(env, io, words)),
         ["setup"] => setup(env, io),
         ["status"] => return status(env, io),
         ["status", "--json"] => {
@@ -145,15 +155,7 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
                 }
             }
         }
-        ["status", "--watch"] => loop {
-            if io::stdout().is_terminal() {
-                io.say("\x1b[H\x1b[2J")
-            }
-            match status(env, io) {
-                NOT_RUNNING => return NOT_RUNNING,
-                _ => std::thread::sleep(Duration::from_secs(1)),
-            }
-        },
+        ["status", "--watch"] => return watch(env, io),
         ["pause" | "resume" | "sync" | "stop" | "log" | "limit"
         | "deletions" | "folders", ..] => ask(env, io, words),
         _ => {
@@ -178,7 +180,7 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
 fn unreachable(e: &io::Error) -> String {
     match e.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
-            "GoSync is not running. Start it with: gosync --headless".into()
+            "GoSync is not running. Start it with: gosync start".into()
         }
         _ => format!("the running GoSync does not answer: {e}"),
     }
@@ -236,15 +238,41 @@ fn ask(env: &Env, io: &Io, words: &[&str]) -> Result<(), String> {
 
 /// `gosync status`
 fn status(env: &Env, io: &Io) -> i32 {
-    let s: Status = match call(env, &["status"])
-        .and_then(|v| Ok(serde_json::from_value(v)?))
-    {
-        Ok(s) => s,
+    match call(env, &["status"]).and_then(|v| Ok(serde_json::from_value(v)?)) {
+        Ok(s) => show(&s, io),
         Err(e) => {
             io.say(&unreachable(&e));
-            return NOT_RUNNING;
+            NOT_RUNNING
+        }
+    }
+}
+
+/// `gosync status --watch`: gosyncd tells when something changes.
+fn watch(env: &Env, io: &Io) -> i32 {
+    let news = || -> io::Result<()> {
+        let mut l = Link::open(env)?;
+        l.patient()?;
+        l.ask(&["watch"], Value::Null)?;
+        loop {
+            let s = serde_json::from_value(l.next()?["status"].take())?;
+            if io::stdout().is_terminal() {
+                io.say("\x1b[H\x1b[2J")
+            }
+            show(&s, io);
         }
     };
+    match news() {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            io.say("GoSync has stopped.")
+        }
+        Err(e) => io.say(&unreachable(&e)),
+        Ok(()) => {}
+    }
+    NOT_RUNNING
+}
+
+/// Prints the state. The result is the exit code.
+fn show(s: &Status, io: &Io) -> i32 {
     let speed = s
         .bytes_per_second
         .filter(|b| *b >= 1000)
@@ -286,11 +314,14 @@ fn status(env: &Env, io: &Io) -> i32 {
             io.say("\nNeeds you: please sign in, in the GoSync window")
         }
         "signed-out" => {
-            io.say("\nNeeds you: please sign in again. Run: gosync login")
+            io.say("\nNeeds you: please sign in. Run: gosync login")
         }
-        "setup" => io.say(
+        "setup" if s.window => io.say(
             "\nNeeds you: please choose what to sync, in the GoSync window",
         ),
+        "setup" => {
+            io.say("\nNeeds you: please choose what to sync. Run: gosync setup")
+        }
         _ => {}
     }
     if !s.account.is_empty() {
@@ -308,28 +339,71 @@ fn status(env: &Env, io: &Io) -> i32 {
     s.needs_you as i32
 }
 
+/// Starts gosyncd, unless GoSync is running. It lives on when the terminal is
+/// closed. True: it was not running before.
+fn start(env: &Env) -> Result<bool, String> {
+    let gone = |e: &io::Error| {
+        use io::ErrorKind::{ConnectionRefused, NotFound};
+        [NotFound, ConnectionRefused].contains(&e.kind())
+    };
+    match Link::open(env) {
+        Ok(_) => return Ok(false),
+        Err(e) if gone(&e) => {}
+        Err(e) => return Err(unreachable(&e)),
+    }
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let program = me.with_file_name("gosyncd");
+    let log = env.data.join("gosyncd.log");
+    let failed = |e: io::Error| format!("{}: {e}", program.display());
+    let out = env.private_file("gosyncd.log").map_err(failed)?;
+    let mut child = Command::new(&program)
+        .arg("--detach")
+        .stdin(Stdio::null())
+        .stdout(out.try_clone().map_err(failed)?)
+        .stderr(out)
+        .spawn()
+        .map_err(failed)?;
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(10) {
+        if Link::open(env).is_ok() {
+            return Ok(true);
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50))
+    }
+    Err(format!("gosyncd did not start. See {}", log.display()))
+}
+
 /// `gosync login`: signs in with a browser that may be on another computer.
 fn login(env: &Env, io: &Io, key: Option<&str>) -> Result<(), String> {
-    if let Ok(v) = call(env, &["status"]) {
-        if v["window"] == true {
-            return Err(
-                "GoSync is running with a window. Please sign in there".into(),
-            );
+    // The file is looked for here: gosyncd is in another folder.
+    let key = key.map(read_key).transpose()?;
+    start(env)?;
+    let lost = |e: io::Error| unreachable(&e);
+    let mut l = Link::open(env).map_err(lost)?;
+    l.ask(&["login"], json!(key)).map_err(lost)?;
+    let mut to = l.patient().map_err(lost)?;
+    // The news come in on a thread, while this one passes on what the user
+    // types.
+    let (send, news) = channel();
+    std::thread::spawn(move || loop {
+        let v = l.next();
+        let last = v.is_err();
+        if send.send(v).is_err() || last {
+            break;
         }
-    }
-    if let Some(k) = key {
-        env.save_key(&read_key(k)?).map_err(|e| e.to_string())?
-    }
-    let key = env.load_key().or_else(ClientKey::builtin).ok_or(
-        "GoSync needs a key from Google first. Make one of the type \"Desktop \
-            app\" at
-https://console.cloud.google.com/auth/clients, download its file, and run:
-  gosync login --key FILE",
-    )?;
-    let account = sign_in_with(
-        &key,
-        &env.google,
-        |url| {
+    });
+    let who = loop {
+        for text in io.input.try_iter() {
+            let _ = writeln!(to, "{}", json!({"typed": text}));
+        }
+        let v = match news.recv_timeout(Duration::from_millis(50)) {
+            Ok(v) => v.map_err(|e| unreachable(&e))?,
+            Err(_) => continue,
+        };
+        if let Some(url) = v["link"].as_str() {
             io.say(&format!(
                 "
 1. Open this link in a browser, on any computer, and sign in:
@@ -337,135 +411,90 @@ https://console.cloud.google.com/auth/clients, download its file, and run:
 {url}
 
 2. On another computer, the browser then says that it is \"Unable to \
-                    connect\". That is
+                        connect\". That is
    expected. Copy the whole address from its address bar, paste it here and \
-                    press Enter.
+                        press Enter.
 "
             ))
-        },
-        &AtomicBool::new(false),
-        &io.input,
-        |why| io.say(&format!("{why}\n")),
-    )
-    .map_err(|e| e.to_string())?;
-    let mut told = false;
-    // Signed in. Now wait until the key may use Drive.
-    let who = loop {
-        match look(account.clone(), env.google.clone()) {
-            Answer::Yes(who) => break who,
-            Answer::No(e) => return Err(e),
-            Answer::DriveOff(a) => {
-                if !told {
-                    io.say(&format!(
-                        "You are signed in, but your key may not use Google \
-                            Drive yet. Open this page and press \
-                            \"Enable\":\n\n{}\n\nGoSync goes on by itself \
-                            after that.",
-                        a.key.drive_page()
-                    ))
-                }
-                told = true;
-                std::thread::sleep(Duration::from_secs(if cfg!(test) {
-                    0
-                } else {
-                    10
-                }));
-            }
+        } else if let Some(why) = v["refused"].as_str() {
+            io.say(&format!("{why}\n"))
+        } else if let Some(page) = v["enable"].as_str() {
+            io.say(&format!(
+                "You are signed in, but your key may not use Google Drive \
+                        yet. Open this page and press \"Enable\":\n\n{page}\n\n\
+                        GoSync goes on by itself after that."
+            ))
+        } else if let Some(e) = v["error"].as_str() {
+            return Err(e.into());
+        } else {
+            break v["done"].clone();
         }
     };
-    if let Some(before) = env.load_account().filter(|b| b.email != who.email) {
-        return Err(format!(
-            "you signed in as {}, but the synced folder belongs to {}. To \
-                change accounts, run first: gosync logout",
-            who.email, before.email
-        ));
-    }
-    env.save_account(&who)
-        .map_err(|e| format!("the sign-in could not be saved: {e}"))?;
     // The link above fills half the screen: this has to stand out.
-    io.say(&format!("\n\nSigned in as {}\n\n", who.email));
-    if call(env, &["reload"]).is_err() {
-        io.say(if env.load_settings().ready {
-            "Start syncing with: gosync --headless"
-        } else {
-            "Now choose what to sync: gosync setup"
-        });
-    }
+    io.say(&format!(
+        "\n\nSigned in as {}\n\n",
+        who["email"].as_str().unwrap_or_default()
+    ));
+    io.say(if who["ready"] == true {
+        "GoSync goes on in the background. See what it does with: gosync \
+                status"
+    } else {
+        "Now choose what to sync: gosync setup"
+    });
     Ok(())
 }
 
-/// Only one GoSync at a time may touch the record.
-fn alone(env: &Env) -> Result<std::fs::File, String> {
-    match env.lock() {
-        Ok(Some(f)) => Ok(f),
-        Ok(None) => {
-            Err("GoSync is running. Please stop it first: gosync stop".into())
+/// Waits until gosyncd has read the Drive.
+fn choices(env: &Env) -> Result<Choices, String> {
+    loop {
+        let v = call(env, &["choices"]).map_err(|e| unreachable(&e))?;
+        if v["error"].is_string() {
+            return Err(if v["error"] == "Nobody is signed in." {
+                "please sign in first: gosync login".into()
+            } else {
+                v["error"].as_str().unwrap_or_default().into()
+            });
         }
-        Err(e) => Err(format!("{}: {e}", env.data.display())),
+        let c: Choices =
+            serde_json::from_value(v).map_err(|e| e.to_string())?;
+        if !c.rows.is_empty() {
+            return Ok(c);
+        }
+        if !c.trouble.is_empty() {
+            return Err(c.trouble);
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
-}
-
-/// `gosync logout`
-fn logout(env: &Env, io: &Io) -> Result<(), String> {
-    let _lock = alone(env)?;
-    let who = env.load_account().ok_or("nobody is signed in")?;
-    env.save_settings(&env.load_settings().without_account())
-        .map_err(|e| e.to_string())?;
-    env.forget(&who.email);
-    gosync_google::auth::sign_out(&who.account, &env.google);
-    io.say("Signed out. The synced files stay on this computer.");
-    Ok(())
 }
 
 /// `gosync setup`: asks the same questions as the window does before the first
 /// sync.
 fn setup(env: &Env, io: &Io) -> Result<(), String> {
-    let _lock = alone(env)?;
-    let who = env
-        .load_account()
-        .ok_or("please sign in first: gosync login")?;
-    let mut s = env.load_settings();
-    let again = s.ready;
+    start(env)?;
+    let status = call(env, &["status"]).map_err(|e| unreachable(&e))?;
+    let email = status["account"].as_str().unwrap_or_default();
+    if status["window"] == true {
+        return Err(
+            "GoSync is running with a window. Please choose there.".into()
+        );
+    }
+    if email.is_empty() {
+        return Err("please sign in first: gosync login".into());
+    }
     io.say(&format!(
-        "{NO_WARRANTY}\n\n\nSigned in as {}\n\n\n\
+        "{NO_WARRANTY}\n\n\nSigned in as {email}\n\n\n\
             Reading the list of your files. This can take a minute for a \
             large Drive.\n",
-        who.email
     ));
-    let rows = {
-        let w = Worker::google(
-            env,
-            &who,
-            &Settings {
-                ready: false,
-                ..s.clone()
-            },
-            Arc::new(|| {}),
-        );
-        loop {
-            let v = w.view();
-            if !v.folders.is_empty() {
-                break v.folders.clone();
-            }
-            match v.phase {
-                Phase::Offline => {
-                    return Err(
-                        "Google cannot be reached. Please try again later"
-                            .into(),
-                    )
-                }
-                Phase::SignedOut => {
-                    return Err(
-                        "Google signed you out. Please run: gosync login"
-                            .into(),
-                    )
-                }
-                Phase::Stuck => return Err(v.error.clone()),
-                _ => {}
-            }
-            drop(v);
-            std::thread::sleep(Duration::from_millis(100));
-        }
+    let Choices {
+        again,
+        folder,
+        rows,
+        ..
+    } = choices(env)?;
+    let mut s = Settings {
+        folder,
+        ..Default::default()
     };
 
     let mut picks = Picks::default();
@@ -494,13 +523,13 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
             }
             Step::Place => ask_place(env, io)?.map(|to| s.folder = to),
             Step::Edited => {
-                io.choose(&wizard::edited())?.map(|v| a.edited = Some(v))
+                io.choose(&questions::edited())?.map(|v| a.edited = Some(v))
             }
             Step::DeletedHere => io
-                .choose(&wizard::deleted_here())?
+                .choose(&questions::deleted_here())?
                 .map(|v| a.deleted_here = Some(v)),
             Step::DeletedOnDrive => io
-                .choose(&wizard::deleted_on_drive(a.two_way == Some(true)))?
+                .choose(&questions::deleted_on_drive(a.two_way == Some(true)))?
                 .map(|v| a.deleted_on_drive = Some(v)),
             Step::Summary => {
                 steps.pop(); // the summary itself
@@ -514,9 +543,9 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
                     io.say(&format!("  {}) {:18} {text}", n + 1, q.short()))
                 }
                 let (need, free) = (chosen.total(), free_space(&s.folder));
-                io.say(&wizard::room(need, free));
+                io.say(&questions::room(need, free));
                 // Better to say it now than to stop half way.
-                let fits = again || wizard::fits(need, free);
+                let fits = again || questions::fits(need, free);
                 if !fits {
                     io.say("That does not fit. Choose less, or another disk.")
                 }
@@ -545,12 +574,17 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
         };
     };
     (s.two_way, s.rules) = (two_way, rules);
-    std::fs::create_dir_all(&s.folder)
-        .map_err(|e| format!("{}: {e}", s.folder.display()))?;
-    (s.excluded, s.included, s.ready) = (picks.off, picks.on, true);
-    env.save_settings(&s)
-        .map_err(|e| format!("the settings could not be saved: {e}"))?;
-    io.say("\nSaved. Start syncing with: gosync --headless");
+    (s.excluded, s.included) = (picks.off, picks.on);
+    let v =
+        call_with(env, &["begin"], json!(s)).map_err(|e| unreachable(&e))?;
+    if let Some(e) = v["error"].as_str() {
+        return Err(e.into());
+    }
+    io.say(
+        "\nSaved. GoSync syncs in the background now, and you can close this \
+            window.\n  gosync status --watch    see what it does\n  gosync \
+            stop              stop it",
+    );
     Ok(())
 }
 
@@ -643,104 +677,9 @@ fn ask_place(env: &Env, io: &Io) -> Result<Option<PathBuf>, String> {
     }
 }
 
-/// Syncs until it is told to stop. What happens goes to the output, for the log
-/// of a service.
-fn sync(env: &Env, io: &Io, demo: bool) -> Result<(), String> {
-    let _lock = alone(env)?;
-    #[cfg(any(test, debug_assertions))]
-    let home = std::env::temp_dir()
-        .join(format!("gosync-demo-{}", std::process::id()));
-    let start = || -> Result<Worker, String> {
-        let wake: crate::worker::Wake = Arc::new(|| {});
-        #[cfg(any(test, debug_assertions))]
-        if demo {
-            let w = Worker::demo(crate::demo::drive(), home.clone(), wake);
-            w.view().headless = true;
-            return Ok(w);
-        }
-        let w = {
-            let who = env
-                .load_account()
-                .ok_or("please sign in first: gosync login")?;
-            let s = env.load_settings();
-            if !s.ready {
-                return Err(
-                    "please choose first what to sync: gosync setup".into()
-                );
-            }
-            Worker::google(env, &who, &s, wake)
-        };
-        w.view().headless = true;
-        Ok(w)
-    };
-    let mut w = start()?;
-    let control = Control::open(env, false)
-        .map_err(|e| format!("{}: {e}", env.data.display()))?;
-    control.set(Some(w.handle()));
-    io.say(&format!("GoSync syncs {}", w.view().folder.display()));
-    let (mut logged, mut state, mut saved) =
-        (0, String::new(), env.load_settings());
-    let mut on_disk = saved.clone();
-    while !control.stop.load(Relaxed) {
-        std::thread::sleep(Duration::from_millis(if cfg!(test) {
-            5
-        } else {
-            500
-        }));
-        if control.reload.swap(false, Relaxed) {
-            control.set(None);
-            drop(w); // ends before the new one opens the same record
-            w = start()?;
-            logged = 0;
-            control.set(Some(w.handle()));
-        }
-        // Collected first and printed later, so that a slow terminal does not
-        // hold the lock.
-        let mut lines = vec![];
-        {
-            let v = w.view();
-            let new = (v.logged - logged).min(v.events.len());
-            lines.extend(
-                v.events
-                    .iter()
-                    .take(new)
-                    .rev()
-                    .filter_map(|e| describe(&e.what))
-                    .map(|(_, what, path)| format!("{what}: {path}")),
-            );
-            logged = v.logged;
-            let now = if v.phase == Phase::Syncing {
-                state.clone()
-            } else {
-                crate::ui::headline(&v).0
-            };
-            if now != state {
-                lines.push(now.clone())
-            }
-            state = now;
-            if !demo {
-                v.keep(&mut saved)
-            }
-        }
-        for l in lines {
-            io.say(&l)
-        }
-        if saved != on_disk {
-            if let Err(e) = env.save_settings(&saved) {
-                io.say(&format!("The settings could not be saved: {e}"))
-            }
-            on_disk = saved.clone();
-        }
-    }
-    control.close();
-    drop(w);
-    // only the demo's own made-up files
-    #[cfg(any(test, debug_assertions))]
-    if demo {
-        let _ = std::fs::remove_dir_all(home);
-    }
-    io.say("GoSync has stopped.");
-    Ok(())
+/// `gosync --headless`: the same as gosyncd, but in this terminal.
+fn stay(env: &Env, io: &Io, demo: bool) -> Result<(), String> {
+    crate::daemon::run(env, demo, &AtomicBool::new(false), |l| io.say(l))
 }
 
 #[cfg(test)]
@@ -748,7 +687,7 @@ mod tests {
     use super::*;
     use crate::server::{pairs, Server};
     use std::sync::mpsc::Sender;
-    use std::time::Instant;
+    use std::sync::Arc;
 
     #[derive(Clone, Default)]
     struct Paper(Arc<Mutex<Vec<u8>>>);
@@ -878,15 +817,55 @@ mod tests {
             folder: dir.path().join("Google Drive"),
             downloads: None,
         };
-        // too early
+        // not running, and there is no gosyncd next to the test
         assert_eq!(go(&env, &["status"], &[]).0, NOT_RUNNING);
-        assert!(go(&env, &["--headless"], &[]).1.contains("gosync login"));
-        assert!(go(&env, &["setup"], &[]).1.contains("gosync login"));
-        let (code, text) = go(&env, &["login"], &[]);
-        assert!(code == 1 && text.contains("--key FILE"), "{text}");
+        assert!(go(&env, &["pause"], &[]).1.contains("gosync start"));
+        assert!(go(&env, &["start"], &[]).1.contains("gosyncd"));
         assert_eq!(go(&env, &["dance"], &[]).0, 2);
 
-        let key = dir.path().join("client_secret_1.json");
+        std::thread::scope(|t| {
+            let (_keep, paper, io) = io();
+            let e = &env;
+            let run = t.spawn(move || super::run(&["--headless"], e, &io));
+            let _end = Stop(e);
+            // it waits for the user, and says so
+            paper.wait("Waiting for a sign-in");
+            let (code, text) = go(e, &["status"], &[]);
+            assert!(code == 1 && text.contains("gosync login"), "{text}");
+            assert!(go(e, &["setup"], &[]).1.contains("gosync login"));
+            assert!(go(e, &["start"], &[]).1.contains("running already"));
+            let (code, text) = go(e, &["login"], &[]);
+            assert!(code == 1 && text.contains("--key FILE"), "{text}");
+            first_run(&s, e, dir.path());
+            use_it(&s, e, &paper);
+            assert_eq!(go(e, &["stop"], &[]).0, 0);
+            assert_eq!(run.join().unwrap(), 0);
+        });
+        assert_eq!(go(&env, &["status"], &[]).0, NOT_RUNNING);
+        // what was chosen counts after a restart too
+        std::thread::scope(|t| {
+            let (_keep, paper, io) = io();
+            let e = &env;
+            let run = t.spawn(move || super::run(&["--headless"], e, &io));
+            let _end = Stop(e);
+            paper.wait("Everything is up to date");
+            assert_eq!(go(e, &["logout"], &[]).0, 0);
+            paper.wait("Waiting for a sign-in");
+            assert_eq!(go(e, &["logout"], &[]).0, 1);
+            assert_eq!(go(e, &["stop"], &[]).0, 0);
+            assert_eq!(run.join().unwrap(), 0);
+        });
+        assert!(
+            env.load_account().is_none()
+                && !env.load_settings().ready
+                && s.state.lock().unwrap().revoked
+                && env.folder.join("Keep/a0.txt").exists()
+        );
+    }
+
+    /// Signs in and chooses, while gosyncd is running.
+    fn first_run(s: &Server, env: &Env, dir: &std::path::Path) {
+        let key = dir.join("client_secret_1.json");
         std::fs::write(
             &key,
             r#"{"installed": {
@@ -896,7 +875,7 @@ mod tests {
         )
         .unwrap();
         let (code, text) =
-            sign_in(&s, &env, &["login", "--key", key.to_str().unwrap()]);
+            sign_in(s, env, &["login", "--key", key.to_str().unwrap()]);
         assert!(
             code == 0
                 && text.contains("\n\n\nSigned in as test@example.com\n\n\n")
@@ -904,10 +883,11 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("refresh-"), "no tokens on the screen");
-        assert!(go(&env, &["--headless"], &[]).1.contains("gosync setup"));
+        let (code, text) = go(env, &["status"], &[]);
+        assert!(code == 1 && text.contains("gosync setup"), "{text}");
 
         // no answer, no start
-        let (code, text) = go(&env, &["setup"], &["", "7"]);
+        let (code, text) = go(env, &["setup"], &["", "7"]);
         assert!(
             code == 1
                 && text.contains("No warranty")
@@ -916,7 +896,7 @@ mod tests {
         );
         assert!(!env.load_settings().ready && !env.folder.exists());
         let (code, text) = go(
-            &env,
+            env,
             &["setup"],
             &[
                 "2",
@@ -949,12 +929,16 @@ mod tests {
                 && text.contains("Please type a full path"),
             "{text}"
         );
+    }
 
-        std::thread::scope(|t| {
-            let (_keep, paper, io) = io();
-            let e = &env;
-            let run = t.spawn(move || super::run(&["--headless"], e, &io));
-            let _end = Stop(e);
+    /// A folder that nobody has chosen.
+    fn dir_beside(env: &Env) -> PathBuf {
+        env.folder.with_file_name("Another")
+    }
+
+    /// Every command, while GoSync syncs.
+    fn use_it(s: &Server, e: &Env, paper: &Paper) {
+        {
             paper.wait("Everything is up to date");
             let there = |p: &str| e.folder.join(p).exists();
             assert!(
@@ -978,7 +962,7 @@ mod tests {
                 "{text}"
             );
             // one at a time
-            for c in ["--headless", "setup", "logout"] {
+            for c in ["--headless"] {
                 assert!(
                     go(e, &[c], &[]).1.contains("GoSync is running"),
                     "{c}"
@@ -992,6 +976,37 @@ mod tests {
                     && text.contains("[x] Skip/Inner"),
                 "{text}"
             );
+            // live news, for as long as somebody listens
+            let mut l = Link::open(e).unwrap();
+            l.ask(&["watch"], Value::Null).unwrap();
+            assert_eq!(l.next().unwrap()["status"]["state"], "idle");
+            go(e, &["pause"], &[]);
+            while l.next().unwrap()["status"]["state"] != "paused" {}
+            go(e, &["resume"], &[]);
+            while l.next().unwrap()["status"]["state"] != "idle" {}
+            drop(l);
+            // other choices, without a stop; the folder is not asked about
+            let (code, text) =
+                go(e, &["setup"], &["2", "1, skip/inner", "2", "1", "save"]);
+            assert!(
+                code == 0
+                    && text.contains("Step 5 of 5: Ready to start")
+                    && !text.contains("Where on this computer"),
+                "{text}"
+            );
+            until("the saved way", || !e.load_settings().two_way);
+            let mut to = e.load_settings();
+            to.folder = dir_beside(e);
+            let v = call_with(e, &["begin"], json!(to)).unwrap();
+            assert!(v["error"].as_str().unwrap().contains("cannot be"), "{v}");
+            assert!(!to.folder.exists());
+            let (code, text) = go(
+                e,
+                &["setup"],
+                &["1", "1, skip/inner", "1", "1", "1", "save"],
+            );
+            assert_eq!(code, 0, "{text}");
+            until("both ways again", || e.load_settings().two_way);
             assert_eq!(go(e, &["folders", "add", "Nope"], &[]).0, 1);
             assert_eq!(go(e, &["folders", "add", "Skip"], &[]).0, 0);
             until("the added folder", || there("Skip/no.txt"));
@@ -1056,7 +1071,7 @@ mod tests {
                 st.revoked = false;
                 st.token_uses = u32::MAX;
             }
-            assert_eq!(sign_in(&s, e, &["login"]).0, 0);
+            assert_eq!(sign_in(s, e, &["login"]).0, 0);
             until("back", || go(e, &["status"], &[]).1.contains("up to date"));
 
             use std::os::unix::fs::PermissionsExt;
@@ -1068,15 +1083,6 @@ mod tests {
                     & 0o777,
                 0o600
             );
-            assert_eq!(go(e, &["stop"], &[]).0, 0);
-            assert_eq!(run.join().unwrap(), 0);
-        });
-        assert_eq!(go(&env, &["status"], &[]).0, NOT_RUNNING);
-        assert_eq!(go(&env, &["logout"], &[]).0, 0);
-        assert!(
-            env.load_account().is_none()
-                && s.state.lock().unwrap().revoked
-                && env.folder.join("Keep/a0.txt").exists()
-        );
+        }
     }
 }

@@ -1,23 +1,21 @@
 // Copyright (C) 2026 Himanshu Chauhan
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A private socket through which `gosync status` and the like talk to the
-//! running GoSync, whether that has a window or not. One line with the words of
-//! the command goes in, and one JSON value comes back.
+//! Answers the front ends that come through the socket, see `link`.
 
-use crate::settings::Env;
-use crate::settings::MOST_LANES;
-use crate::theme::Mark;
+use crate::daemon::Daemon;
+use crate::link::{read, socket, PROTOCOL};
+use crate::settings::{Env, Settings, MOST_LANES};
 use crate::transfer::{
     limit_words, overall, parse_limit, percent, summary, Speed,
 };
-use crate::tree::{pick, Chosen};
-use crate::ui::{ago, headline};
-use crate::worker::{describe, Cmd, Handle, Phase};
-use gosync_core::Deletes;
+use crate::tree::{pick, Chosen, Mark};
+use crate::words::{ago, headline};
+use crate::worker::{describe, Cmd, FolderRow, Handle, Phase};
+use gosync_core::{Deletes, Picks};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -57,9 +55,63 @@ pub struct Status {
     pub window: bool,
 }
 
+/// What there is to choose from, before the first sync and later.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choices {
+    pub email: String,
+    /// Chosen before. The folder stays: the record belongs to it.
+    pub again: bool,
+    pub folder: PathBuf,
+    /// Empty until Drive has been read.
+    pub rows: Vec<FolderRow>,
+    /// Why there are no rows yet.
+    pub trouble: String,
+}
+
+/// Starts to sync with these choices, or goes on with them.
+fn begin(w: &Handle, s: Settings) -> Result<(), String> {
+    if !s.folder.is_absolute() {
+        return Err("Please give a full path.".into());
+    }
+    let known = {
+        let v = w.view();
+        if v.ready && v.folder != s.folder {
+            return Err("The folder cannot be changed any more.".into());
+        }
+        v.ready
+    };
+    if !known {
+        std::fs::create_dir_all(&s.folder)
+            .map_err(|e| format!("{}: {e}", s.folder.display()))?;
+    }
+    let picks = Picks {
+        off: s.excluded,
+        on: s.included,
+    };
+    w.send(Cmd::Start {
+        picks: picks.clone(),
+        folder: s.folder,
+        two_way: s.two_way,
+        rules: s.rules,
+    });
+    // It answers at once, unless it has to break off a transfer first.
+    for _ in 0..500 {
+        let v = w.view();
+        let now = (v.two_way, v.rules);
+        if v.ready && v.picks == picks && now == (s.two_way, s.rules) {
+            return Ok(());
+        }
+        drop(v);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err("GoSync does not answer.".into())
+}
+
 /// The side that answers.
 pub struct Control {
-    window: bool,
+    /// gosyncd. None: the window does the work itself.
+    daemon: Option<Arc<Daemon>>,
     /// The path of the socket.
     at: PathBuf,
     worker: Mutex<Option<Handle>>,
@@ -67,52 +119,38 @@ pub struct Control {
     speed: Mutex<Speed>,
     /// Somebody asked GoSync to stop.
     pub stop: AtomicBool,
-    /// Signed in again: the worker must start over with the new sign-in.
-    pub reload: AtomicBool,
     /// Brings the window to the front.
     pub show: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Quits the window.
     pub quit: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
-/// Where the socket is. The folder can only be opened by the user.
-fn socket(env: &Env) -> PathBuf {
-    env.data.join("control")
-}
-
-/// Asks the running GoSync. An error of the kind NotFound or ConnectionRefused:
-/// there is none.
-pub fn call(env: &Env, words: &[&str]) -> io::Result<Value> {
-    let mut s = UnixStream::connect(socket(env))?;
-    s.set_read_timeout(Some(Duration::from_secs(10)))?;
-    writeln!(s, "{}", json!(words))?;
-    let mut text = String::new();
-    s.read_to_string(&mut text)?;
-    Ok(serde_json::from_str(&text)?)
-}
-
 impl Control {
     /// Only for the one process that holds the lock, so an old socket can go.
-    pub fn open(env: &Env, window: bool) -> io::Result<Arc<Control>> {
+    pub fn open(
+        env: &Env,
+        daemon: Option<Arc<Daemon>>,
+    ) -> io::Result<Arc<Control>> {
         let at = socket(env);
         let _ = std::fs::remove_file(&at);
         // The folder is private already.
         let door = UnixListener::bind(&at)?;
         std::fs::set_permissions(&at, PermissionsExt::from_mode(0o600))?;
         let c = Arc::new(Control {
-            window,
+            daemon,
             at,
             worker: Default::default(),
             speed: Default::default(),
             stop: Default::default(),
-            reload: Default::default(),
             show: Mutex::new(None),
             quit: Mutex::new(None),
         });
         let me = c.clone();
         std::thread::spawn(move || {
             for s in door.incoming().flatten() {
-                let _ = me.visitor(s);
+                // Each has its own thread: some stay for hours.
+                let me = me.clone();
+                std::thread::spawn(move || me.visitor(s));
             }
         });
         let me = Arc::downgrade(&c);
@@ -145,23 +183,72 @@ impl Control {
         self.worker.lock().unwrap().clone()
     }
 
-    /// Answers one command.
+    /// Whether the window does the work, and not gosyncd.
+    fn window(&self) -> bool {
+        self.daemon.is_none()
+    }
+
+    /// Talks to one front end until it leaves.
     fn visitor(&self, s: UnixStream) -> io::Result<()> {
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
         s.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let mut line = String::new();
-        BufReader::new((&s).take(65_536)).read_line(&mut line)?;
-        let words: Vec<String> = serde_json::from_str(&line)?;
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        let answer =
-            self.answer(&words).unwrap_or_else(|e| json!({"error": e}));
-        write!(&s, "{answer}")
+        let tell = |v: Value| writeln!(&s, "{v}");
+        tell(json!({
+            "gosync": env!("CARGO_PKG_VERSION"),
+            "protocol": PROTOCOL,
+        }))?;
+        let mut from = BufReader::new(s.try_clone()?);
+        while let Some(v) = read(&mut from)? {
+            let words: Vec<&str> = v["do"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let end = |r: Result<Value, String>| {
+                tell(match r {
+                    Ok(v) => json!({"done": v}),
+                    Err(e) => json!({"error": e}),
+                })
+            };
+            match (&words[..], &self.daemon) {
+                (["watch"], _) => return self.watch(tell),
+                // From here on, the socket belongs to the sign-in.
+                (["login"], Some(d)) => {
+                    return end(
+                        d.login(from, &v["with"], &tell, |h| self.set(h))
+                    )
+                }
+                (["logout"], Some(d)) => end(d.logout(|h| self.set(h)))?,
+                (["login" | "logout" | "choices" | "begin"], None) => end(
+                    Err("GoSync is running with a window. Please do that \
+                        there."
+                        .into()),
+                )?,
+                _ => end(self.answer(&words, &v["with"]))?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells what `status` would, each time that it is different.
+    fn watch(&self, tell: impl Fn(Value) -> io::Result<()>) -> io::Result<()> {
+        let mut last = Value::Null;
+        while !self.stop.load(Relaxed) {
+            let now =
+                self.answer(&["status"], &Value::Null).unwrap_or_default();
+            if now != last {
+                tell(json!({"status": now}))?
+            }
+            last = now;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Ok(())
     }
 
     /// Carries out a command. An error is a text for the user.
-    fn answer(&self, words: &[&str]) -> Result<Value, String> {
+    fn answer(&self, words: &[&str], with: &Value) -> Result<Value, String> {
         match words {
-            ["stop"] if self.window => {
+            ["stop"] if self.window() => {
                 return match &*self.quit.lock().unwrap() {
                     Some(f) => {
                         f();
@@ -183,10 +270,6 @@ impl Control {
                     None => Err("GoSync is running without a window.".into()),
                 }
             }
-            ["reload"] => {
-                self.reload.store(true, Relaxed);
-                return Ok(json!("ok"));
-            }
             _ => {}
         }
         // Everything from here on needs somebody who is signed in.
@@ -197,7 +280,7 @@ impl Control {
                     state: "signed-out".into(),
                     headline: "Not signed in".into(),
                     needs_you: true,
-                    window: self.window,
+                    window: self.window(),
                     ..Default::default()
                 }))
             }
@@ -205,6 +288,33 @@ impl Control {
         };
         Ok(match words {
             ["status"] => json!(self.status(&w)),
+            // What a front end needs for its questions.
+            ["choices"] => {
+                let v = w.view();
+                json!(Choices {
+                    email: v.about.email.clone(),
+                    again: v.ready,
+                    folder: v.folder.clone(),
+                    rows: v.folders.to_vec(),
+                    trouble: match v.phase {
+                        Phase::Offline => "Google cannot be reached. Please \
+                            try again later"
+                            .into(),
+                        Phase::SignedOut => "Google signed you out. Please \
+                            run: gosync login"
+                            .into(),
+                        Phase::Stuck => v.error.clone(),
+                        _ => String::new(),
+                    },
+                })
+            }
+            // The answers to them. Only now something is synced.
+            ["begin"] => {
+                let s: Settings = serde_json::from_value(with.clone())
+                    .map_err(|e| e.to_string())?;
+                begin(&w, s)?;
+                json!("ok")
+            }
             ["pause"] => {
                 w.pause(true);
                 json!("Paused. Nothing is synced until you resume.")
@@ -404,7 +514,7 @@ impl Control {
             account: v.about.email.clone(),
             folder: v.folder.clone(),
             two_way: v.two_way,
-            window: self.window,
+            window: self.window(),
         }
     }
 }

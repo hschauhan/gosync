@@ -85,7 +85,7 @@ pub fn drive() -> Fake {
     fake
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "pretend"))]
 pub fn quick() -> Fake {
     let d = drive();
     d.d().delay = Duration::from_millis(1);
