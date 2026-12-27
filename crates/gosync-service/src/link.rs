@@ -45,7 +45,7 @@ pub struct Link {
 
 impl Link {
     /// An error of the kind NotFound or ConnectionRefused: GoSync is not
-    /// running.
+    /// running. Unsupported: it is one from before gosyncd, see `stop_old`.
     pub fn open(env: &Env) -> io::Result<Link> {
         let to = UnixStream::connect(socket(env))?;
         to.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -55,7 +55,15 @@ impl Link {
             to,
             version: String::new(),
         };
-        let hello = l.next()?;
+        // Up to 1.0.0-alpha.2, GoSync did not greet. It waited five seconds for
+        // a question, and hung up.
+        let hello = l.next().map_err(|e| match e.kind() {
+            io::ErrorKind::UnexpectedEof => io::Error::new(
+                io::ErrorKind::Unsupported,
+                "an older version is still running",
+            ),
+            _ => e,
+        })?;
         if hello["protocol"] != PROTOCOL {
             return Err(io::Error::other(
                 "it is another version. Please stop it and start it again",
@@ -85,6 +93,19 @@ impl Link {
     pub fn patient(&self) -> io::Result<UnixStream> {
         self.to.set_read_timeout(None)?;
         self.to.try_clone()
+    }
+}
+
+/// Ends a GoSync from before gosyncd, in the way it understands. It finishes
+/// cleanly, which can take a moment longer than this.
+pub fn stop_old(env: &Env) -> io::Result<()> {
+    let mut to = UnixStream::connect(socket(env))?;
+    to.set_read_timeout(Some(Duration::from_secs(10)))?;
+    writeln!(to, "{}", json!(["stop"]))?;
+    let answer = read(&mut BufReader::new(to))?.unwrap_or_default();
+    match answer["error"].as_str() {
+        Some(e) => Err(io::Error::other(e.to_string())),
+        None => Ok(()),
     }
 }
 

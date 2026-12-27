@@ -557,6 +557,12 @@ impl Reader {
             wake(&self.env)?;
             Link::open(&self.env).map_err(|e| e.to_string())
         };
+        // One from before gosyncd holds the lock, so gosyncd cannot start.
+        if Link::open(&self.env)
+            .is_err_and(|e| e.kind() == io::ErrorKind::Unsupported)
+        {
+            end(&self.env)?
+        }
         let l = open()?;
         if l.version == crate::VERSION || self.replaced() {
             return Ok(l);
