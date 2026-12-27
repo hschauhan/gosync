@@ -134,6 +134,7 @@ impl Teller {
                 "up": v.pace.limits.up.get(),
                 "folder": v.folder,
                 "ready": v.ready,
+                "place": v.place,
                 "files": v.files,
                 "about": [
                     json!(v.about.name),
@@ -254,6 +255,7 @@ fn apply(h: &Handle, m: &mut Map<String, Value>) {
         "every_min" v.every_min,
         "folder" v.folder,
         "ready" v.ready,
+        "place" v.place,
         "files" v.files,
         "held" v.held,
     }

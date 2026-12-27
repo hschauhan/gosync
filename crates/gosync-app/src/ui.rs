@@ -1840,6 +1840,7 @@ mod tests {
             }
             self.click("Next");
             assert!(self.sees("Where on this computer?"));
+            self.until("the folder", |g| g.found().is_some());
             self.click("Next");
             self.step("edited here and on Drive?", "Keep both versions");
             if direction == "Both ways" {
@@ -1945,10 +1946,12 @@ mod tests {
         // a folder that cannot be made: the answers are still there
         let bad = a.dir.path().join("Downloads/client_secret_1.json/in");
         a.h.state_mut().where_to = bad.display().to_string();
+        a.until("a look", |g| g.found().is_some());
         a.click("Start");
         a.until("the error", |g| !g.w().view().error.is_empty());
         assert!(a.sees("Ready to start") && a.sees("Skip/Inner"));
         a.h.state_mut().where_to = e.folder.display().to_string();
+        a.until("a look", |g| g.found().is_some());
         a.click("Start");
         a.wait("sync", |v| v.synced_at.is_some());
         let names = |d: &std::path::Path| {
@@ -2022,6 +2025,71 @@ mod tests {
         );
         assert_eq!(names(&e.folder).len(), 5, "the files stay");
         assert!(!e.load_settings().ready && !e.load_settings().two_way);
+    }
+
+    /// Files are there already: nobody gets past that without a decision.
+    #[test]
+    fn a_folder_with_files_needs_a_decision() {
+        let (s, _) = google();
+        s.drive.d().add("root", "same.txt", "same");
+        s.state.lock().unwrap().token_uses = u32::MAX;
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(dir.path(), s.endpoints());
+        std::fs::create_dir(&e.folder).unwrap();
+        std::fs::write(e.folder.join("same.txt"), "same").unwrap();
+        std::fs::write(e.folder.join("mine.txt"), "mine").unwrap();
+        e.save_account(&gosync_service::settings::SignedIn {
+            account: gosync_google::Account {
+                key: gosync_google::ClientKey {
+                    id: "x".into(),
+                    secret: None,
+                },
+                refresh_token: "refresh-1".into(),
+            },
+            name: "John Doe".into(),
+            email: "john.doe@example.com".into(),
+        })
+        .unwrap();
+        let _service = Service::start(&e);
+        let mut a = connected(&e, dir);
+        a.until("folders", |g| {
+            g.worker.is_some() && !g.w().view().folders.is_empty()
+        });
+        a.step("How should GoSync work?", "Download only");
+        a.click("Next");
+        a.until("a look", |g| g.found().is_some());
+        assert!(a.sees("This folder already has 2 files"));
+        assert!(a.sees("Files that are only here stay here"));
+        a.click("Next");
+        assert!(a.sees("Where on this computer?"), "nothing was decided");
+        // somewhere else, and back again
+        a.click("Use a new folder");
+        a.until("the other", |g| g.found().is_some_and(|p| !p.taken));
+        assert!(a.h.state().where_to.ends_with(" 2"));
+        a.click("Use this folder and keep its files");
+        a.until("the first", |g| g.found().is_some_and(|p| p.taken));
+        a.click("Next");
+        a.step("edited here and on Drive?", "Keep both versions");
+        a.step("is deleted on Drive?", "Delete it here too");
+        assert!(a.sees("(already has 2 files)"));
+        // both ways means something else for these files: asked again
+        a.click("Change Works");
+        a.click("Both ways");
+        a.click("Done");
+        assert!(a.sees("will be uploaded to"));
+        a.click("Done");
+        assert!(a.sees("Where on this computer?"), "agreed to less");
+        a.click("Use this folder and keep its files");
+        a.click("Done");
+        a.click("Bring it back");
+        a.click("Done");
+        assert!(a.sees("Ready to start"));
+        assert_eq!(s.drive.d().writes, 0, "nothing happens before Start");
+        a.click("Start");
+        a.wait("sync", |v| v.synced_at.is_some() && v.files == 2);
+        // the same file was not sent again
+        assert_eq!(s.drive.d().tree().len(), 2);
+        assert_eq!(s.drive.d().writes, 1);
     }
 
     /// The terminal and the window are two views of the same thing. And a

@@ -169,6 +169,9 @@ fn main() -> eframe::Result {
                 if let Some(n) = word.strip_prefix("step") {
                     gui.show_step(n.parse().unwrap_or(1))
                 }
+                if let Some(folder) = word.strip_prefix("in:") {
+                    gui.where_to = folder.into()
+                }
                 match word {
                     "folders" => gui.page = ui::Page::Folders,
                     "account" => gui.page = ui::Page::Account,

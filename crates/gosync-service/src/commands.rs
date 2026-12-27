@@ -7,6 +7,7 @@ use crate::account::{free_space, read_key};
 use crate::autostart;
 use crate::control::{Choices, Status};
 use crate::link::{call, call_with, Link};
+use crate::place::{meaning, Place};
 use crate::questions::{self, Answers, Choice, Step, WAYS};
 use crate::settings::{Env, Settings};
 use crate::tree::{pick, Chosen};
@@ -15,7 +16,7 @@ use crate::worker::FolderRow;
 use gosync_core::Picks;
 use serde_json::{json, Value};
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
@@ -522,6 +523,7 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
         s.folder = env.folder.clone()
     }
     let mut a = Answers::default();
+    let mut place = Place::default();
     let (mut step, mut changing) = (Step::Way, false);
     io.say("Type \"back\" to return to the question before.");
     let (two_way, rules) = loop {
@@ -541,7 +543,15 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
             Step::Folders => {
                 ask_folders(io, &rows)?.map(|chosen| picks = chosen)
             }
-            Step::Place => ask_place(env, io)?.map(|to| s.folder = to),
+            Step::Place => {
+                let two_way = a.two_way == Some(true);
+                ask_place(env, io, &s.folder, two_way, email)?.map(|p| {
+                    a.taken = p.taken;
+                    a.keep = p.taken.then_some(two_way);
+                    s.folder = p.folder.clone();
+                    place = p
+                })
+            }
             Step::Edited => {
                 io.choose(&questions::edited())?.map(|v| a.edited = Some(v))
             }
@@ -557,6 +567,11 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
                 for (n, q) in steps.iter().enumerate() {
                     let text = match q {
                         Step::Folders => chosen.names(&rows),
+                        Step::Place if place.taken => format!(
+                            "{} (already has {})",
+                            s.folder.display(),
+                            place.number()
+                        ),
                         Step::Place => s.folder.display().to_string(),
                         other => a.told(*other),
                     };
@@ -595,8 +610,9 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
     };
     (s.two_way, s.rules) = (two_way, rules);
     (s.excluded, s.included) = (picks.off, picks.on);
-    let v =
-        call_with(env, &["begin"], json!(s)).map_err(|e| unreachable(&e))?;
+    let mut with = json!(s);
+    with["keep"] = json!(a.keeps());
+    let v = call_with(env, &["begin"], with).map_err(|e| unreachable(&e))?;
     if let Some(e) = v["error"].as_str() {
         return Err(e.into());
     }
@@ -680,23 +696,61 @@ fn ask_folders(io: &Io, rows: &[FolderRow]) -> Result<Option<Picks>, String> {
     }
 }
 
-/// The folder on this computer. None: back.
-fn ask_place(env: &Env, io: &Io) -> Result<Option<PathBuf>, String> {
+/// The folder on this computer, and what is in it. None: back.
+fn ask_place(
+    env: &Env,
+    io: &Io,
+    now: &Path,
+    two_way: bool,
+    email: &str,
+) -> Result<Option<Place>, String> {
+    let mut usual = now.to_path_buf();
     loop {
         let t = io.ask(&format!(
             "Press Enter for {}, or type another folder:\n> ",
-            env.folder.display()
+            usual.display()
         ))?;
         let to = match t.strip_prefix("~/") {
-            _ if t.is_empty() => env.folder.clone(),
+            _ if t.is_empty() => usual.clone(),
             _ if is_back(&t) => return Ok(None),
             Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
             None => PathBuf::from(&t),
         };
-        if to.is_absolute() {
-            return Ok(Some(to));
+        if !to.is_absolute() {
+            io.say("Please type a full path, starting with / or ~/");
+            continue;
         }
-        io.say("Please type a full path, starting with / or ~/");
+        let v = call_with(env, &["place"], json!({ "folder": to }))
+            .map_err(|e| unreachable(&e))?;
+        if let Some(e) = v["error"].as_str() {
+            return Err(e.into());
+        }
+        let p: Place = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        if !p.trouble.is_empty() {
+            io.say(&p.trouble);
+            continue;
+        }
+        if !p.taken {
+            return Ok(Some(p));
+        }
+        io.say(&format!(
+            "\n{} already has {}.\n{}\n\n  1) Use this folder     keep its \
+                files and sync them\n  2) Use another folder  {}, or type one",
+            to.display(),
+            p.holds(),
+            meaning(two_way, email),
+            p.other.display()
+        ));
+        // Enter chooses nothing: neither answer is harmless for everybody.
+        loop {
+            match io.ask("> ")?.as_str() {
+                "1" => return Ok(Some(p)),
+                "2" => break,
+                t if is_back(t) => return Ok(None),
+                _ => io.say("Please type 1 or 2."),
+            }
+        }
+        usual = p.other
     }
 }
 
@@ -944,6 +998,57 @@ mod tests {
             "{text}"
         );
         assert!(!env.load_settings().ready && !env.folder.exists());
+
+        // There are files already: Enter decides nothing, and "back" goes back.
+        std::fs::create_dir(&env.folder).unwrap();
+        std::fs::write(env.folder.join("mine.txt"), "mine").unwrap();
+        let (code, text) = go(
+            env,
+            &["setup"],
+            &[
+                "2",
+                "all",
+                "",
+                "",
+                "yes",
+                "back",
+                "all",
+                "",
+                "2",
+                "",
+                "1",
+                "1",
+                "1",
+                "",
+                "1",
+                "1",
+                "3",
+                env.folder.to_str().unwrap(),
+                "1",
+                "quit",
+            ],
+        );
+        assert!(
+            code == 1
+                && text.contains("Google Drive already has 1 file (0 KB).")
+                && text.contains("Files that are only here stay here.")
+                && text.contains("will be uploaded to test@example.com")
+                && text.contains("(already has 1 file)")
+                && text.matches("Please type 1 or 2.").count() == 2,
+            "{text}"
+        );
+        // and nobody gets around the question
+        let mut with = json!(Settings {
+            folder: env.folder.clone(),
+            ..Default::default()
+        });
+        let v = call_with(env, &["begin"], with.clone()).unwrap();
+        assert!(v["error"].as_str().unwrap().contains("already has files"));
+        with["folder"] = json!("Google Drive");
+        with["keep"] = json!(true);
+        assert!(call_with(env, &["begin"], with).unwrap()["error"].is_string());
+        assert!(!env.load_settings().ready);
+        std::fs::remove_dir_all(&env.folder).unwrap();
         let (code, text) = go(
             env,
             &["setup"],

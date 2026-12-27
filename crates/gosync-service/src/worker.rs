@@ -6,6 +6,7 @@
 #[cfg(any(test, feature = "pretend", debug_assertions))]
 use crate::demo::{self, DemoOp};
 use crate::drives::Drive;
+use crate::place::{self, Place};
 use crate::settings::{Env, Settings, SignedIn};
 #[cfg(any(test, feature = "pretend", debug_assertions))]
 use gosync_core::pretend::Fake;
@@ -58,7 +59,12 @@ pub enum Cmd {
         folder: PathBuf,
         two_way: bool,
         rules: Rules,
+        /// The folder may have files in it already.
+        #[serde(default)]
+        keep: bool,
     },
+    /// First run: what is in this folder?
+    Place(PathBuf),
     /// Download only, or both ways.
     Mode(Mode),
     /// Stop syncing, or go on.
@@ -291,6 +297,8 @@ pub struct View {
     pub pace: Pace,
     pub folder: PathBuf,
     pub ready: bool,
+    /// The folder that was looked into last, before the first sync.
+    pub place: Option<Place>,
     /// Files on Drive that are in the chosen folders and the others.
     pub files: usize,
     pub about: About,
@@ -797,6 +805,10 @@ impl Loop {
                 match c {
                     Cmd::Sync => {}
                     Cmd::Deletes(d) => engine.options.deletes = d,
+                    Cmd::Place(at) => {
+                        let found = place::look(&at);
+                        self.set(|v| v.place = Some(found))
+                    }
                     Cmd::Mode(m) => {
                         engine.options.mode = m;
                         self.set(|v| v.two_way = m == Mode::TwoWay);
@@ -814,6 +826,7 @@ impl Loop {
                         folder,
                         two_way,
                         rules,
+                        keep,
                     } => {
                         // Made only here: a folder that vanishes later must not
                         // come back empty.
@@ -822,14 +835,18 @@ impl Loop {
                             let v = self.view.lock().unwrap();
                             v.ready && v.folder == folder
                         };
-                        let made = if known {
-                            Ok(())
-                        } else {
-                            std::fs::create_dir_all(&folder)
+                        let make = || {
+                            place::check(&folder, keep)?;
+                            std::fs::create_dir_all(&folder).map_err(|e| {
+                                format!("{}: {e}", folder.display())
+                            })
                         };
-                        if let Err(e) = made {
-                            let why = format!("{}: {e}", folder.display());
-                            self.set(|v| v.error = why);
+                        let made = if known { Ok(()) } else { make() };
+                        if let Err(why) = made {
+                            let found = place::look(&folder);
+                            self.set(|v| {
+                                (v.error, v.place) = (why, Some(found))
+                            });
                             due = planned; // or the error would be gone at once
                             continue;
                         }
