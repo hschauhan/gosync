@@ -1,8 +1,12 @@
 #!/bin/sh
 # Makes a package of GoSync: for FreeBSD on FreeBSD, for Debian and Fedora on
 # Linux. Build it first: cargo build --release
+#
+# With "server", it makes gosync-server: the same program for computers without
+# a screen. It needs none of the libraries of the window, and has no menu entry.
+# Only one of the two can be installed.
 set -eu
-usage="usage: packages/make.sh pkg | deb | rpm"
+usage="usage: packages/make.sh pkg | deb | rpm [server]"
 cd "$(dirname "$0")/.."
 top=$PWD
 built=${CARGO_TARGET_DIR:-target}/release/gosync
@@ -18,7 +22,17 @@ fail() {
     exit 1
 }
 
-[ $# = 1 ] || fail "$usage"
+case $#,${2:-} in
+1,) name=gosync other=gosync-server ;;
+2,server)
+    name=gosync-server other=gosync
+    short="Keeps Google Drive in sync with this server"
+    long="GoSync syncs both ways or only downloads, and you choose the \
+folders. This package is for computers without a screen: you use it in the \
+terminal, for example over ssh. The package gosync also has a window."
+    ;;
+*) fail "$usage" ;;
+esac
 [ -x "$built" ] || fail "Build it first: cargo build --release"
 
 # 1.0.0-alpha.1 has to count as older than 1.0.0. Every system writes that in
@@ -33,9 +47,13 @@ mkdir -p "$out"
 # licenses there.
 files() {
     p=$root$1
-    install -d "$p/bin" "$p/share/applications" "$p/$2"
+    install -d "$p/bin" "$p/$2"
     install -m 755 "$built" "$p/bin/gosync"
     strip "$p/bin/gosync"
+    install -m 644 LICENSE-MIT LICENSE-APACHE "$p/$2/"
+    install -m 644 assets/fonts/OFL.txt "$p/$2/LICENSE-FONTS"
+    [ $name = gosync ] || return 0
+    install -d "$p/share/applications"
     install -m 644 assets/gosync.desktop "$p/share/applications/"
     for s in 16 32 64 512; do
         from=assets/GoSyncIcon-$s.png
@@ -45,8 +63,6 @@ files() {
     done
     install -d "$p/share/icons/hicolor/scalable/apps"
     install -m 644 assets/gosync.svg "$p/share/icons/hicolor/scalable/apps/"
-    install -m 644 LICENSE-MIT LICENSE-APACHE "$p/$2/"
-    install -m 644 assets/fonts/OFL.txt "$p/$2/LICENSE-FONTS"
 }
 
 # The oldest glibc that has all GoSync needs.
@@ -56,12 +72,12 @@ glibc() {
 }
 
 freebsd() {
-    files /usr/local share/licenses/gosync
+    files /usr/local share/licenses/$name
     meta=$root/meta
     mkdir "$meta"
     {
-        echo "name: gosync"
-        echo "origin: net/gosync"
+        echo "name: $name"
+        echo "origin: net/$name"
         echo "version: \"$(echo "$version" | sed 's/-alpha\./.a/;s/-beta\./.b/')\""
         echo "comment: \"$short\""
         echo "desc: \"$long\""
@@ -71,14 +87,22 @@ freebsd() {
         echo "categories: [net]"
         echo "licenselogic: or"
         echo "licenses: [MIT, APACHE20]"
-        echo "deps: {"
-        for d in libX11 libXcursor libXi libXrender libxcb libxkbcommon \
-            libglvnd mesa-dri wayland; do
-            pkg query '  "%n": {origin: "%o", version: "%v"}' "$d" ||
-                fail "Please install $d first."
-        done
-        echo "}"
-        cat <<'END'
+        [ $name != gosync ] || window_on_freebsd
+    } > "$meta/+MANIFEST"
+    (cd "$root" && find usr -type f | sed 's,^,/,') > "$root/plist"
+    pkg create -q -m "$meta" -r "$root" -p "$root/plist" -o "$out"
+}
+
+# What only the package with the window needs.
+window_on_freebsd() {
+    echo "deps: {"
+    for d in libX11 libXcursor libXi libXrender libxcb libxkbcommon \
+        libglvnd mesa-dri wayland; do
+        pkg query '  "%n": {origin: "%o", version: "%v"}' "$d" ||
+            fail "Please install $d first."
+    done
+    echo "}"
+    cat <<'END'
 scripts: {
   post-install: <<EOS
 for c in "update-desktop-database -q /usr/local/share/applications" \
@@ -94,33 +118,34 @@ done
 EOS
 }
 END
-    } > "$meta/+MANIFEST"
-    (cd "$root" && find usr -type f | sed 's,^,/,') > "$root/plist"
-    pkg create -q -m "$meta" -r "$root" -p "$root/plist" -o "$out"
 }
 
 debian() {
-    files /usr share/doc/gosync
+    files /usr share/doc/$name
     mkdir "$root/DEBIAN"
     v=$(echo "$version" | sed 's/-/~/')-1
-    cat > "$root/usr/share/doc/gosync/copyright" <<END
+    cat > "$root/usr/share/doc/$name/copyright" <<END
 GoSync, $site
 Copyright (c) 2026 Himanshu Chauhan
 License: MIT or Apache-2.0, see LICENSE-MIT and LICENSE-APACHE here.
 The fonts inside the program are under the SIL Open Font License, see
 LICENSE-FONTS here.
 END
+    needs="libc6 (>= $(glibc)), libgcc-s1"
     # The libraries are loaded when the window opens. No tool finds them.
+    [ $name != gosync ] || needs="$needs, libx11-6, libx11-xcb1, libxcb1,
+ libxcursor1, libxi6, libxrender1, libxkbcommon0, libxkbcommon-x11-0,
+ libwayland-client0, libwayland-egl1, libegl1, libgl1
+Recommends: xdg-utils"
     cat > "$root/DEBIAN/control" <<END
-Package: gosync
+Package: $name
 Version: $v
 Architecture: $(dpkg --print-architecture)
 Maintainer: $who
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
-Depends: libc6 (>= $(glibc)), libgcc-s1, libx11-6, libx11-xcb1, libxcb1,
- libxcursor1, libxi6, libxrender1, libxkbcommon0, libxkbcommon-x11-0,
- libwayland-client0, libwayland-egl1, libegl1, libgl1
-Recommends: xdg-utils
+Depends: $needs
+Conflicts: $other
+Replaces: $other
 Section: net
 Priority: optional
 Homepage: $site
@@ -132,23 +157,30 @@ END
 }
 
 fedora() {
-    files /usr share/licenses/gosync
+    files /usr share/licenses/$name
     v=$(echo "$version" | sed 's/-/~/')
+    needs= more=
     # Fedora and openSUSE name packages differently, but not the files in them.
-    cat > "$root.spec" <<END
-Name: gosync
-Version: $v
-Release: 1
-Summary: $short
-License: (MIT OR Apache-2.0) AND OFL-1.1
-URL: $site
-Requires: libX11.so.6()(64bit) libX11-xcb.so.1()(64bit)
+    [ $name != gosync ] || {
+        needs="Requires: libX11.so.6()(64bit) libX11-xcb.so.1()(64bit)
 Requires: libxcb.so.1()(64bit) libXcursor.so.1()(64bit)
 Requires: libXi.so.6()(64bit) libXrender.so.1()(64bit)
 Requires: libxkbcommon.so.0()(64bit) libxkbcommon-x11.so.0()(64bit)
 Requires: libwayland-client.so.0()(64bit) libwayland-egl.so.1()(64bit)
 Requires: libEGL.so.1()(64bit) libGL.so.1()(64bit)
-Recommends: xdg-utils
+Recommends: xdg-utils"
+        more="/usr/share/applications/gosync.desktop
+/usr/share/icons/hicolor/*/apps/gosync.*"
+    }
+    cat > "$root.spec" <<END
+Name: $name
+Version: $v
+Release: 1
+Summary: $short
+License: (MIT OR Apache-2.0) AND OFL-1.1
+URL: $site
+Conflicts: $other
+$needs
 
 %description
 $long
@@ -158,10 +190,9 @@ mkdir -p %{buildroot}
 cp -a $root/usr %{buildroot}/
 
 %files
-%license /usr/share/licenses/gosync
+%license /usr/share/licenses/$name
 /usr/bin/gosync
-/usr/share/applications/gosync.desktop
-/usr/share/icons/hicolor/*/apps/gosync.*
+$more
 END
     rpmbuild -bb --quiet --buildroot "$root/build" \
         --define "_rpmdir $out" --define "_build_id_links none" \
