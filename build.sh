@@ -87,6 +87,33 @@ check_window() {
     esac
 }
 
+# The menu knows the whole path, but a terminal may not look in ~/.local/bin.
+# Only says so: the files of the shell belong to the user.
+check_path() {
+    case :$PATH: in
+    *":$bin:"* | *":$bin/:"*) return 0 ;;
+    esac
+    # Not expanded here: the shell does it each time it starts.
+    line='export PATH="$PATH:$HOME/.local/bin"'
+    then="open a new terminal"
+    shell=${SHELL:-sh}
+    case ${shell##*/} in
+    bash) file='~/.bashrc' ;;
+    zsh) file='~/.zshrc' ;;
+    csh | tcsh) file='~/.cshrc' line='set path = ($path ~/.local/bin)' ;;
+    fish) file= line='fish_add_path ~/.local/bin' ;;
+    *) file='~/.profile' then="sign in again" ;;
+    esac
+    echo
+    echo "Your terminal does not find the command gosync yet."
+    if [ -n "$file" ]; then
+        echo "Add this line to $file, and $then:"
+    else
+        echo "Run this once:"
+    fi
+    echo "  $line"
+}
+
 # Desktops keep lists of programs and icons, and miss new ones without this.
 refresh() {
     if have update-desktop-database; then
@@ -186,6 +213,7 @@ case ${1:-} in
         install_files
         echo "GoSync is installed. You find it in the menu, under Internet."
         start_new
+        check_path
     fi
     check_window
     ;;
