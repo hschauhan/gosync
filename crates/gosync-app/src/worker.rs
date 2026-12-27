@@ -652,6 +652,7 @@ impl Loop {
                 Err(RecvTimeoutError::Disconnected) => return,
             };
             for c in std::iter::once(first).chain(recv.try_iter()) {
+                let planned = due;
                 due = Instant::now();
                 if !matches!(c, Cmd::Sync) {
                     self.waiting.fetch_sub(1, Relaxed);
@@ -682,6 +683,7 @@ impl Loop {
                         if let Err(e) = std::fs::create_dir_all(&folder) {
                             let why = format!("{}: {e}", folder.display());
                             self.set(|v| v.error = why);
+                            due = planned; // or the error would be gone at once
                             continue;
                         }
                         engine.options.picks = picks.clone();
