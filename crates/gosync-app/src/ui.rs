@@ -107,8 +107,8 @@ pub struct Gui {
     pub control: Option<Arc<crate::control::Control>>,
     /// Ticks that have been changed but not applied yet.
     pub draft: Option<gosync_core::Picks>,
-    /// What was answered before the first sync.
-    pub answers: crate::welcome::Answers,
+    /// The questions before the first sync.
+    pub wizard: crate::wizard::Wizard,
     /// Closing the window now really ends the program.
     quitting: bool,
     /// Frames left in which to hide the window: eframe always shows it after
@@ -270,7 +270,7 @@ impl Gui {
             look: None,
             logo: None,
             draft: None,
-            answers: Default::default(),
+            wizard: Default::default(),
             speed: Speed::default(),
             speeds: Default::default(),
             portrait: None,
@@ -326,7 +326,7 @@ impl Gui {
         let _ = env.save_settings(&env.load_settings().without_account());
         self.saved = None;
         self.draft = None;
-        self.answers = Default::default();
+        self.wizard = Default::default();
         self.where_to.clear();
         self.page = Page::Status;
         let wake = self.wake.clone();
@@ -409,7 +409,16 @@ impl Gui {
         self.poll_sign_in(ui.ctx());
         let p = pal(ui);
         let ready = self.worker.as_ref().map(|w| w.view().ready);
-        if ready != Some(true) || self.own_key {
+        if ready == Some(false) && !self.own_key {
+            CentralPanel::default()
+                .frame(Frame::new().fill(p.back))
+                .show(ui, |ui| self.wizard(ui));
+            return;
+        }
+        if ready == Some(true) {
+            self.end_wizard()
+        }
+        if ready.is_none() || self.own_key {
             CentralPanel::default()
                 .frame(Frame::new().fill(p.back))
                 .show(ui, |ui| {
@@ -425,10 +434,8 @@ impl Gui {
                                     ui.set_width(ui.available_width());
                                     if self.own_key {
                                         self.own_key_page(ui)
-                                    } else if ready.is_none() {
-                                        self.welcome(ui)
                                     } else {
-                                        self.setup(ui)
+                                        self.welcome(ui)
                                     }
                                 });
                         });
@@ -1817,26 +1824,34 @@ mod tests {
     }
 
     impl App {
-        /// The questions before the first sync; Start waits for all of them.
-        fn answer(&mut self, direction: &str) {
-            for text in [
-                direction,
-                "Keep both versions",
-                "Delete it on Drive too",
-                "Delete it here too",
-            ] {
-                assert!(
-                    self.sees("Please answer the questions above"),
-                    "{text}"
-                );
-                self.click("Start");
-                assert!(
-                    !self.h.state().w().view().ready,
-                    "started without an answer"
-                );
-                self.click(text);
+        /// One question: there is no way on without an answer.
+        fn step(&mut self, question: &str, answer: &str) {
+            assert!(self.sees(question), "{question}");
+            self.click("Next");
+            assert!(self.sees(question), "went on without an answer");
+            self.click(answer);
+            self.click("Next");
+            assert!(!self.sees(question), "{question}");
+        }
+
+        /// All questions before the first sync, up to the summary. `tick` are
+        /// clicks in the list of folders.
+        fn answer(&mut self, direction: &str, tick: &[&str]) {
+            self.step("How should GoSync work?", direction);
+            assert!(self.sees("Which folders?"));
+            for t in tick {
+                self.click(t)
             }
-            assert!(!self.sees("Please answer the questions above"));
+            self.click("Next");
+            assert!(self.sees("Where on this computer?"));
+            self.click("Next");
+            self.step("edited here and on Drive?", "Keep both versions");
+            if direction == "Both ways" {
+                self.step("delete a file on this", "Delete it on Drive too");
+            }
+            self.step("is deleted on Drive?", "Delete it here too");
+            assert!(self.sees("Ready to start"));
+            assert!(!self.h.state().w().view().ready, "started too early");
         }
 
         fn until(&mut self, what: &str, ok: impl Fn(&Gui) -> bool) {
@@ -1903,14 +1918,43 @@ mod tests {
         a.until("folders", |g| {
             g.worker.is_some() && !g.w().view().folders.is_empty()
         });
-        a.shows("test@example.com");
-        assert!(!e.folder.exists(), "nothing happens before Start");
-        a.shows("NO WARRANTY");
+        assert!(a.sees("test@example.com"));
         // only a folder inside an unticked one
-        a.click("Everything");
-        a.shows("Tick what you want to sync");
+        a.answer("Download only", &["Everything", "Inner"]);
+        assert!(a.sees("Step 6 of 6") && a.sees("NO WARRANTY"));
+        assert!(a.sees("Skip/Inner") && !a.sees("Deleted here"));
+        // nothing ticked: no way on
+        a.click("Change Folders");
         a.click("Inner");
-        a.answer("Download only");
+        assert!(a.sees("Tick what you want to sync"));
+        a.click("Done");
+        assert!(a.sees("Which folders?"));
+        a.click("Inner");
+        a.click("Done");
+        // both ways brings one more question, and back again
+        a.click("Change Works");
+        a.click("Both ways");
+        a.click("Done");
+        assert!(a.sees("If you delete a file on this computer?"));
+        a.click("Done");
+        assert!(a.sees("If you delete a file on this computer?"));
+        a.click("Bring it back");
+        a.click("Done");
+        assert!(a.sees("Step 7 of 7") && a.sees("Both ways"));
+        a.click("Back");
+        assert!(a.sees("If a file is deleted on Drive?"));
+        a.click("Next");
+        a.click("Change Works");
+        a.click("Download only");
+        a.click("Done");
+        assert!(!e.folder.exists(), "nothing happens before Start");
+        // a folder that cannot be made: the answers are still there
+        let bad = a.dir.path().join("Downloads/client_secret_1.json/in");
+        a.h.state_mut().where_to = bad.display().to_string();
+        a.click("Start");
+        a.until("the error", |g| !g.w().view().error.is_empty());
+        assert!(a.sees("Ready to start") && a.sees("Skip/Inner"));
+        a.h.state_mut().where_to = e.folder.display().to_string();
         a.click("Start");
         a.wait("sync", |v| v.synced_at.is_some());
         let names = |d: &std::path::Path| {
@@ -2145,7 +2189,7 @@ mod tests {
             g.worker.is_some() && !g.w().view().folders.is_empty()
         });
         last("Firefox ");
-        a.answer("Download only");
+        a.answer("Download only", &[]);
         a.click("Start");
         a.wait("sync", |v| v.synced_at.is_some());
 
@@ -2179,7 +2223,7 @@ mod tests {
         a.until("folders", |g| {
             g.worker.is_some() && !g.w().view().folders.is_empty()
         });
-        a.answer("Both ways");
+        a.answer("Both ways", &[]);
         a.click("Start");
         a.wait("sync", |v| v.synced_at.is_some() && v.two_way);
         s.state.lock().unwrap().revoked = true;

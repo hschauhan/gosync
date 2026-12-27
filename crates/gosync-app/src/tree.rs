@@ -71,6 +71,31 @@ impl Chosen {
         self.mark(0) == Mark::Off
     }
 
+    /// What is ticked, in a few words.
+    pub fn names(&self, rows: &[FolderRow]) -> String {
+        if self.mark(0) == Mark::On {
+            return "Everything".into();
+        }
+        let mut all: Vec<String> = (1..rows.len())
+            .filter(|&i| {
+                self.on[i] && (self.up[i] == 0 || !self.on[self.up[i]])
+            })
+            .map(|i| {
+                let part = if self.mixed[i] { " (in part)" } else { "" };
+                format!("{}{part}", rows[i].path)
+            })
+            .collect();
+        if self.on.first() == Some(&true) && rows[0].own_files > 0 {
+            all.push("files outside any folder".into())
+        }
+        let more = all.len().saturating_sub(3);
+        if more > 1 {
+            all.truncate(3);
+            all.push(format!("and {more} more"))
+        }
+        all.join(", ")
+    }
+
     /// The tick box of a row.
     pub fn mark(&self, i: usize) -> Mark {
         match (self.mixed.get(i), self.on.get(i)) {
