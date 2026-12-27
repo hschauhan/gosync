@@ -13,9 +13,14 @@ use eframe::egui::*;
 use gosync_core::Picks;
 #[cfg(debug_assertions)]
 use gosync_core::{BothChanged, OneSide};
+use gosync_service::place::{meaning, Place};
 pub use gosync_service::questions::*;
 use gosync_service::worker::{Cmd, FolderRow, Phase};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Nobody looks into a folder while its name is still being typed.
+const TYPING: Duration = Duration::from_millis(400);
 
 /// The wizard in the window.
 #[derive(Default)]
@@ -24,6 +29,12 @@ pub struct Wizard {
     pub step: Step,
     /// Opened from the summary, and goes back there.
     pub changing: bool,
+    /// What was typed last, and since when it is like that.
+    typed: (PathBuf, Option<Instant>),
+    /// The folder that gosyncd was asked about, and when.
+    asked: Option<(PathBuf, Instant)>,
+    /// The folder with files in it that the user has to decide about.
+    full: Option<Place>,
 }
 
 /// What the buttons at the bottom did.
@@ -47,11 +58,6 @@ fn ask<T: Copy + PartialEq>(
     }
 }
 
-/// The folder has something in it already.
-fn has_files(folder: &Path) -> bool {
-    std::fs::read_dir(folder).is_ok_and(|mut d| d.next().is_some())
-}
-
 impl Gui {
     /// Signed in for the first time: a dialog in the middle of the window.
     pub fn wizard(&mut self, ui: &mut Ui) {
@@ -69,6 +75,7 @@ impl Gui {
         if self.where_to.is_empty() {
             self.where_to = folder.display().to_string()
         }
+        self.look_inside(ui);
         let steps = self.wizard.answers.steps();
         let step = self.wizard.step;
         let at = steps.iter().position(|s| *s == step).unwrap_or(0);
@@ -140,6 +147,55 @@ impl Gui {
             }
             None => {}
         }
+        if step != Step::Place && self.wizard.step == Step::Place {
+            self.wizard.asked = None // it may have changed since
+        }
+    }
+
+    /// Asks gosyncd what is in the folder that was typed, and takes note of
+    /// the answer.
+    fn look_inside(&mut self, ui: &Ui) {
+        let to = PathBuf::from(self.where_to.trim());
+        let w = &mut self.wizard;
+        if w.typed.0 != to {
+            // Whoever agreed did so for the folder before.
+            let first = w.typed.0.as_os_str().is_empty();
+            w.typed = (to.clone(), (!first).then(Instant::now));
+            w.answers.keep = None
+        }
+        let still = w.typed.1.map_or(TYPING, |t| t.elapsed());
+        // Without an answer for so long, gosyncd has been started again.
+        let asked = w.asked.as_ref().is_some_and(|(p, t)| {
+            *p == to && t.elapsed() < Duration::from_secs(6)
+        });
+        let found = self.found();
+        let w = &mut self.wizard;
+        w.answers.taken = found.as_ref().is_some_and(|p| p.taken);
+        let again = w.asked.is_none();
+        if let Some(p) = found {
+            if p.taken {
+                w.full = Some(p)
+            }
+            if !again {
+                return;
+            }
+        }
+        if !to.is_absolute() || asked {
+            return;
+        }
+        if still < TYPING {
+            ui.ctx().request_repaint_after(TYPING - still);
+            return;
+        }
+        w.asked = Some((to.clone(), Instant::now()));
+        self.w().send(Cmd::Place(to));
+        ui.ctx().request_repaint_after(Duration::from_secs(7))
+    }
+
+    /// What is in the folder that was typed. None: not known yet.
+    pub fn found(&self) -> Option<Place> {
+        let to = Path::new(self.where_to.trim());
+        self.w().view().place.clone().filter(|p| p.folder == to)
     }
 
     /// Back on the left of Next, both at the right.
@@ -224,7 +280,10 @@ impl Gui {
         let folders = || !rows.is_empty() && !self.ticked(rows).nothing();
         let place = || {
             let to = PathBuf::from(self.where_to.trim());
-            to.is_absolute() && fits(self.ticked(rows).total(), free_space(&to))
+            to.is_absolute()
+                && self.found().is_some()
+                && self.wizard.answers.has(Step::Place)
+                && fits(self.ticked(rows).total(), free_space(&to))
         };
         match step {
             Step::Folders => folders(),
@@ -315,13 +374,42 @@ impl Gui {
             return;
         }
         self.how_much(ui, rows);
-        if has_files(&to) {
-            dim(
-                ui,
-                "This folder already has files in it. If one differs from \
-                    Drive, it counts as edited on both, and your answer to \
-                    that question decides.",
-            );
+        // Both choices stay, so that a wrong click can be taken back.
+        let full = self.wizard.full.clone();
+        if let Some(p) = full.filter(|p| p.folder == to || p.other == to) {
+            self.already(ui, &p, to == p.other)
+        }
+    }
+
+    /// There are files in the folder: keep them, or go somewhere else?
+    fn already(&mut self, ui: &mut Ui, full: &Place, elsewhere: bool) {
+        let email = self.w().view().about.email.clone();
+        let a = &mut self.wizard.answers;
+        let two_way = a.two_way == Some(true);
+        let mut to = None;
+        card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                badge(ui, Icon::Warn, pal(ui).amber, 34.0);
+                let holds = full.holds();
+                heading(ui, &format!("This folder already has {holds}"))
+            });
+            dim(ui, meaning(two_way, &email));
+            let here = full.folder.display().to_string();
+            let name = "Use this folder and keep its files";
+            if option(ui, a.keeps(), name, &here).clicked() {
+                to = Some((full.folder.clone(), Some(two_way)))
+            }
+            let other = full.other.display().to_string();
+            if option(ui, elsewhere, "Use a new folder", &other).clicked() {
+                to = Some((full.other.clone(), None))
+            }
+        });
+        if let Some((folder, keep)) = to {
+            self.where_to = folder.display().to_string();
+            // Chosen, not typed: nothing to wait for.
+            self.wizard.typed = (folder, None);
+            self.wizard.answers.keep = keep
         }
     }
 
@@ -333,7 +421,13 @@ impl Gui {
             let text = match s {
                 Step::Summary => continue,
                 Step::Folders => self.ticked(rows).names(rows),
-                Step::Place => self.where_to.trim().into(),
+                Step::Place => match self.found().filter(|p| p.taken) {
+                    Some(p) => {
+                        let to = p.folder.display();
+                        format!("{to} (already has {})", p.number())
+                    }
+                    None => self.where_to.trim().into(),
+                },
                 s => answers.told(s),
             };
             ui.horizontal(|ui| {
@@ -390,6 +484,7 @@ impl Gui {
             folder: PathBuf::from(self.where_to.trim()),
             two_way,
             rules,
+            keep: self.wizard.answers.keeps(),
         });
     }
 
@@ -411,6 +506,7 @@ impl Gui {
             edited: Some(BothChanged::KeepBoth),
             deleted_here: Some(OneSide::DeleteToo),
             deleted_on_drive: Some(OneSide::DeleteToo),
+            ..Default::default()
         };
         let steps = self.wizard.answers.steps();
         self.wizard.step = steps[n.clamp(1, steps.len()) - 1];

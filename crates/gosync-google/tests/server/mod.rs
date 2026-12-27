@@ -338,6 +338,9 @@ impl Server {
         if let Some(id) = r.path.strip_prefix("/session/") {
             return self.piece(st, r, id, partial);
         }
+        if r.method != "GET" {
+            self.drive.d().writes += 1
+        }
         let known = |id: &str| self.drive.d().items.contains_key(id);
         if let Some(rest) = r.path.strip_prefix("/upload/drive/v3/files") {
             let meta: Value = serde_json::from_slice(&r.body).unwrap();

@@ -23,6 +23,7 @@ pub mod link;
 pub mod master;
 #[cfg(unix)]
 pub mod mirror;
+pub mod place;
 pub mod questions;
 #[cfg(debug_assertions)]
 pub mod scene;

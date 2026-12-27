@@ -7,6 +7,7 @@ use crate::autostart;
 use crate::daemon::{Daemon, CALM};
 use crate::link::{read, socket, PROTOCOL};
 use crate::mirror::Teller;
+use crate::place;
 use crate::settings::{Env, Settings, MOST_LANES};
 use crate::transfer::{
     limit_words, overall, parse_limit, percent, summary, Speed,
@@ -77,7 +78,7 @@ pub struct Choices {
 }
 
 /// Starts to sync with these choices, or goes on with them.
-fn begin(w: &Handle, s: Settings) -> Result<(), String> {
+fn begin(w: &Handle, s: Settings, keep: bool) -> Result<(), String> {
     if !s.folder.is_absolute() {
         return Err("Please give a full path.".into());
     }
@@ -89,6 +90,7 @@ fn begin(w: &Handle, s: Settings) -> Result<(), String> {
         v.ready
     };
     if !known {
+        place::check(&s.folder, keep)?;
         std::fs::create_dir_all(&s.folder)
             .map_err(|e| format!("{}: {e}", s.folder.display()))?;
     }
@@ -101,6 +103,7 @@ fn begin(w: &Handle, s: Settings) -> Result<(), String> {
         folder: s.folder,
         two_way: s.two_way,
         rules: s.rules,
+        keep,
     });
     // It answers at once, unless it has to break off a transfer first.
     for _ in 0..500 {
@@ -302,6 +305,11 @@ impl Control {
                 }
                 w.sync_now()
             }
+            // The worker may be busy with the list of files.
+            Cmd::Place(at) => {
+                let found = place::look(&at);
+                w.view().place = Some(found)
+            }
             Cmd::Start { ref folder, .. } => {
                 {
                     let mut v = w.view();
@@ -425,11 +433,19 @@ impl Control {
                     },
                 })
             }
+            // Asked by a front end before it lets the user choose a folder.
+            ["place"] => {
+                let at = PathBuf::from(with["folder"].as_str().unwrap_or(""));
+                if !at.is_absolute() {
+                    return Err("Please give a full path.".into());
+                }
+                json!(place::look(&at))
+            }
             // The answers to them. Only now something is synced.
             ["begin"] => {
                 let s: Settings = serde_json::from_value(with.clone())
                     .map_err(|e| e.to_string())?;
-                begin(&w, s)?;
+                begin(&w, s, with["keep"] == true)?;
                 self.hold(&w, false)?;
                 let on = self.daemon.switch().autostart;
                 json!(on

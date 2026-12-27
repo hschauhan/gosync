@@ -112,6 +112,11 @@ pub struct Answers {
     pub edited: Option<BothChanged>,
     pub deleted_here: Option<OneSide>,
     pub deleted_on_drive: Option<OneSide>,
+    /// The folder on this computer has files in it already.
+    pub taken: bool,
+    /// The user wants to keep them, and has agreed to what that means for this
+    /// way. With another way it means something else.
+    pub keep: Option<bool>,
 }
 
 /// The name of the answer that was given.
@@ -140,16 +145,25 @@ impl Answers {
         all
     }
 
-    /// Whether this question has an answer. The folders and the place are not
-    /// kept here.
+    /// Whether this question has an answer. The folders and the path of the
+    /// place are not kept here.
     pub fn has(&self, s: Step) -> bool {
         match s {
             Step::Way => self.two_way.is_some(),
             Step::Edited => self.edited.is_some(),
             Step::DeletedHere => self.deleted_here.is_some(),
             Step::DeletedOnDrive => self.deleted_on_drive.is_some(),
-            Step::Folders | Step::Place | Step::Summary => true,
+            Step::Place => {
+                !self.taken
+                    || (self.keep.is_some() && self.keep == self.two_way)
+            }
+            Step::Folders | Step::Summary => true,
         }
+    }
+
+    /// The user has agreed to keep the files that are there already.
+    pub fn keeps(&self) -> bool {
+        self.taken && self.has(Step::Place)
     }
 
     /// Where to go after a change that was made from the summary: a new way
@@ -236,5 +250,24 @@ mod tests {
         // And an answer from before does not count for "Download only".
         a.two_way = Some(false);
         assert_eq!(a.all().unwrap().1.deleted_here, OneSide::BringBack);
+    }
+
+    #[test]
+    fn whoever_agreed_to_download_only_is_asked_again() {
+        let mut a = Answers {
+            two_way: Some(false),
+            edited: Some(BothChanged::KeepBoth),
+            deleted_here: Some(OneSide::BringBack),
+            deleted_on_drive: Some(OneSide::DeleteToo),
+            ..Default::default()
+        };
+        assert!(a.has(Step::Place) && !a.keeps());
+        a.taken = true;
+        assert_eq!(a.after_change(), Step::Place);
+        a.keep = a.two_way;
+        assert!(a.after_change() == Step::Summary && a.keeps());
+        // now the files would go up
+        a.two_way = Some(true);
+        assert!(a.after_change() == Step::Place && !a.keeps());
     }
 }
