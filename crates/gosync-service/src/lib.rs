@@ -5,6 +5,8 @@
 //! settings, and the commands for a terminal.
 
 pub mod account;
+#[cfg(unix)]
+pub mod autostart;
 pub mod browser;
 #[cfg(unix)]
 pub mod commands;
@@ -45,4 +47,5 @@ without a window:
   gosync limit files NUMBER             downloads at the same time, 1 to 10
   gosync deletions [allow | restore]    a large deletion that waits for you
   gosync log                            the latest changes
+  gosync autostart [on | off]           start with this computer
   gosync logout                         sign out; synced files stay";
