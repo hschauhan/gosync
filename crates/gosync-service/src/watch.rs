@@ -8,7 +8,7 @@
 //! It only ever means "look now". What has changed is always found out by
 //! looking, and the regular passes find what was not reported.
 
-use gosync_core::local::{ignored, OWN_DIR};
+use gosync_core::local::{disk, ignored, OWN_DIR};
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
 use std::io;
@@ -123,6 +123,9 @@ impl List {
     fn add(&mut self, dir: &Path) -> io::Result<()> {
         let mut todo = vec![dir.to_path_buf()];
         while let Some(dir) = todo.pop() {
+            if dir != self.root && self.other_disk(&dir) {
+                continue;
+            }
             // First watch, then look inside: what comes in between is seen
             // twice, and never missed.
             match sys::add(&self.queue, &dir, WANTED) {
@@ -141,6 +144,13 @@ impl List {
             }
         }
         Ok(())
+    }
+
+    /// Another drive that is mounted here. It is not synced, and may have more
+    /// folders than the system can watch.
+    fn other_disk(&self, dir: &Path) -> bool {
+        let of = |d: &Path| std::fs::symlink_metadata(d).map(|m| disk(d, &m));
+        matches!((of(dir), of(&self.root)), (Ok(a), Ok(b)) if a != b)
     }
 
     /// GoSync's own folder, and names that are never synced.
@@ -668,6 +678,31 @@ mod tests {
         fs::create_dir(root.join("closed/new")).unwrap();
         catch_up(&mut l);
         assert!(has(&l, "closed") && has(&l, "closed/new"));
+    }
+
+    /// Another drive below the folder is not synced, so nobody watches it.
+    #[test]
+    fn other_drives_are_not_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sync");
+        fs::create_dir_all(root.join("a/drive/films")).unwrap();
+        fs::create_dir_all(root.join("a/own")).unwrap();
+        let plugged = vec![root.join("a/drive"), root.join("late")];
+        gosync_core::local::PLUGGED.set(plugged);
+        let l = list(&root);
+        if let Some(mut l) = l {
+            fs::create_dir_all(root.join("late/in")).unwrap();
+            fs::create_dir(root.join("b")).unwrap();
+            catch_up(&mut l);
+            let mut have: Vec<_> = l.dirs.values().cloned().collect();
+            have.sort();
+            let own = ["", "a", "a/own", "b"].map(|p| match p {
+                "" => root.clone(),
+                p => root.join(p),
+            });
+            assert_eq!(have, own);
+        }
+        gosync_core::local::PLUGGED.set(vec![]);
     }
 
     /// A folder that is not there, or a file, is an error and no panic.

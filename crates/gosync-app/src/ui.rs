@@ -1312,7 +1312,7 @@ impl Gui {
             );
         });
         card(ui, |ui| {
-            heading(ui, &format!("GoSync {}", crate::VERSION));
+            heading(ui, &format!("GoSync {}", gosync_service::VERSION));
             dim(ui, "By Himanshu Chauhan. Free software: MIT or Apache 2.0.");
             ui.hyperlink_to(
                 RichText::new("GoSync on GitHub").color(p.accent),
@@ -1592,26 +1592,13 @@ mod tests {
 
         /// Clicks on it as soon as it is there.
         fn click(&mut self, label: &str) {
-            // Some buttons are not there during a pass.
-            let start = Instant::now();
-            while self.h.query_by_label(label).is_none()
-                && start.elapsed().as_secs() < 20
-            {
-                std::thread::sleep(Duration::from_millis(5));
-                self.h.run_steps(1);
-            }
+            self.draw_until(label, |a| a.h.query_by_label(label).is_some());
             self.h.get_by_label(label).click();
             self.h.run_steps(3);
         }
 
-        /// It is there, or comes in a moment: a pass may just be running.
         fn shows(&mut self, label: &str) {
-            let start = Instant::now();
-            while !self.sees(label) {
-                assert!(start.elapsed().as_secs() < 20, "not shown: {label}");
-                std::thread::sleep(Duration::from_millis(5));
-                self.h.run_steps(1);
-            }
+            self.draw_until(label, |a| a.sees(label))
         }
 
         fn sees(&self, label: &str) -> bool {
@@ -1697,7 +1684,7 @@ mod tests {
     fn resume_in_the_middle_of_a_sync_keeps_the_state() {
         let mut a = app();
         let slow = gosync_service::demo::quick();
-        slow.d().delay = Duration::from_millis(150);
+        slow.d().delay = Duration::from_millis(500);
         let home = a.dir.path().join("slow");
         a.h.state_mut().worker =
             Some(Worker::demo(slow.clone(), home, Arc::new(|| {})));
@@ -1718,8 +1705,14 @@ mod tests {
         a.h.state().w().pause(false);
         assert!(a.h.state().w().view().phase == Phase::Syncing);
 
-        a.wait("the end", |v| v.synced_at.is_some());
-        a.shows("Everything is up to date");
+        // "Resume" also asks for one more pass, which may just be running when
+        // the window is drawn.
+        slow.d().delay = Duration::from_millis(1);
+        let start = Instant::now();
+        while !a.sees("Everything is up to date") {
+            assert!(start.elapsed().as_secs() < 20, "waited too long");
+            a.wait("the end", |v| v.synced_at.is_some());
+        }
     }
 
     #[test]
@@ -1737,6 +1730,7 @@ mod tests {
         a.shows("No connection");
         a.click("Reconnect");
         a.wait("online", |v| v.phase == Phase::Idle);
+        a.h.run_steps(1);
         std::thread::sleep(STEADY);
         a.click("Stop syncing");
         a.shows("Nothing is synced until you start it");
@@ -1794,7 +1788,7 @@ mod tests {
     }
 
     /// A sync starts by itself just when somebody clicks on "Sync now", and
-    /// another button is there now. That click must not stop anything.
+    /// another button is there now. That click must not stop anything (#78).
     #[test]
     fn a_button_that_moves_away_stops_nothing() {
         let mut a = app();
@@ -1805,9 +1799,12 @@ mod tests {
         a.h.state().w().view().phase = Phase::Idle;
         a.h.run_steps(1);
         let at = a.h.get_by_label("Sync now").rect().center();
+        // True: the other button was there all the time. A sync of its own may
+        // end just now, and then this was no test.
         let press = |a: &mut App| {
             a.h.state().w().view().phase = Phase::Syncing;
             a.h.run_steps(1);
+            let mut hit = true;
             for pressed in [true, false] {
                 a.h.event(Event::PointerMoved(at));
                 a.h.event(Event::PointerButton {
@@ -1816,8 +1813,11 @@ mod tests {
                     pressed,
                     modifiers: Modifiers::NONE,
                 });
+                a.h.state().w().view().phase = Phase::Syncing;
                 a.h.run_steps(1);
+                hit &= a.h.state().syncing.0;
             }
+            hit
         };
         assert!(!a.sees("Start syncing"));
         // On a busy computer the click may come later than it should.
@@ -1825,9 +1825,11 @@ mod tests {
             a.h.state().w().pause(false);
             a.h.state().w().view().phase = Phase::Idle;
             a.h.run_steps(1);
+            if a.h.state().syncing.0 {
+                return false; // a real sync came in between
+            }
             let begin = Instant::now();
-            press(&mut a);
-            begin.elapsed() < STEADY
+            press(&mut a) && begin.elapsed() < STEADY
         });
         assert!(quick, "this computer is too slow for the test");
         assert!(!a.h.state().w().paused(), "stopped by accident");
