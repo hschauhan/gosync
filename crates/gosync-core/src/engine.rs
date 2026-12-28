@@ -7,9 +7,10 @@
 use crate::local::{
     self, full, join, name, parent, Local, LocalEntry, OWN_DIR,
 };
-use crate::plan::{plan, Action, NameRules, OneSide, Picks, RemoteView, Rules};
+use crate::plan::{plan, Action, NameRules, Picks, RemoteView, Rules};
 use crate::remote::{Remote, RemoteError, RemoteFile, Transfer};
 use crate::store::{Base, BaseEntry, Store};
+use crate::unsent::{Paper, Unsent};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -954,19 +955,7 @@ impl<R: Remote> Engine<R> {
                     {
                         Action::Forget { id, path }
                     }
-                    Action::TrashLocal { id, path }
-                        if self.options.rules.deleted_on_drive
-                            == OneSide::BringBack =>
-                    {
-                        Action::Forget { id, path }
-                    }
-                    Action::TrashRemote { id, path }
-                        if self.options.rules.deleted_here
-                            == OneSide::BringBack =>
-                    {
-                        Action::Forget { id, path }
-                    }
-                    a => a,
+                    a => a.as_chosen(&self.options.rules),
                 };
                 // Not now: count it, hold it back, or leave it for later.
                 if a.changes_remote() && self.options.mode == Mode::DownloadOnly
@@ -1195,6 +1184,31 @@ impl<R: Remote> Engine<R> {
             }
         }
         Ok(self.store.replace_remote(&all, &token)?)
+    }
+
+    /// What would go to Drive if the changes from here were sent too. Changes
+    /// nothing on either side.
+    pub fn unsent(&mut self) -> Result<Vec<Unsent>> {
+        self.check_folder()?;
+        self.finish_rename()?;
+        // Without a connection: compared with Drive as it was last seen.
+        match self.fetch() {
+            Ok(_) | Err(SyncError::Remote(_) | SyncError::Stopped) => {}
+            Err(e) => return Err(e),
+        }
+        let now = self.look()?;
+        let paper = Paper {
+            base: now.base,
+            mirror: now.mirror,
+            local: now.local,
+            root: &self.root_id,
+            names: self.options.names,
+            picks: &self.options.picks,
+            rules: self.options.rules,
+            renamed: HashMap::new(),
+        };
+        let no_end = io::Error::other("the changes could not be listed");
+        paper.list().ok_or(SyncError::Io(no_end))
     }
 
     /// Reads the record and scans the local folder.

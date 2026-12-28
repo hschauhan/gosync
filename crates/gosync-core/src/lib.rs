@@ -14,6 +14,7 @@ pub mod plan;
 pub mod pretend;
 pub mod remote;
 pub mod store;
+pub mod unsent;
 
 pub use engine::{
     Active, Deletes, Engine, FolderInfo, Lanes, Mode, Options, Progress,
@@ -22,3 +23,4 @@ pub use engine::{
 pub use local::{Look, Looking};
 pub use plan::{Action, BothChanged, NameRules, OneSide, Picks, Rules};
 pub use remote::{Changes, Kind, Remote, RemoteError, RemoteFile, Transfer};
+pub use unsent::{Sends, Unsent};
