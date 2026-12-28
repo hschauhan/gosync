@@ -9,13 +9,14 @@ use crate::link::{read, socket, PROTOCOL};
 use crate::mirror::Teller;
 use crate::place;
 use crate::settings::{Env, Settings, MOST_LANES};
+use crate::to_send::ToSend;
 use crate::transfer::{
     limit_words, overall, parse_limit, percent, summary, Speed,
 };
 use crate::tree::{pick, Chosen, Mark};
 use crate::words::{ago, headline};
 use crate::worker::{describe, Cmd, FolderRow, Handle, Phase};
-use gosync_core::{Deletes, Picks};
+use gosync_core::{Deletes, Mode, Picks};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufReader, Write};
@@ -85,7 +86,11 @@ pub struct Choices {
 }
 
 /// Starts to sync with these choices, or goes on with them.
-fn begin(w: &Handle, s: Settings, keep: bool) -> Result<(), String> {
+fn begin(
+    w: &Handle,
+    s: Settings,
+    keep: bool,
+) -> Result<Option<ToSend>, String> {
     if !s.folder.is_absolute() {
         return Err("Please give a full path.".into());
     }
@@ -105,6 +110,7 @@ fn begin(w: &Handle, s: Settings, keep: bool) -> Result<(), String> {
         off: s.excluded,
         on: s.included,
     };
+    w.view().to_send = None;
     w.send(Cmd::Start {
         picks: picks.clone(),
         folder: s.folder,
@@ -113,17 +119,21 @@ fn begin(w: &Handle, s: Settings, keep: bool) -> Result<(), String> {
         keep,
     });
     // It answers at once, unless it has to break off a transfer first.
-    for _ in 0..500 {
+    for _ in 0..PATIENCE {
         let v = w.view();
-        let now = (v.two_way, v.rules);
-        if v.ready && v.picks == picks && now == (s.two_way, s.rules) {
-            return Ok(());
+        if v.ready && v.picks == picks && v.rules == s.rules {
+            if v.to_send.is_some() || v.two_way == s.two_way {
+                return Ok(v.to_send.clone());
+            }
         }
         drop(v);
         std::thread::sleep(Duration::from_millis(20));
     }
     Err("GoSync does not answer.".into())
 }
+
+/// How often to look for an answer. A large folder takes a while.
+const PATIENCE: usize = 3000;
 
 const LOGIN: &str = "Run: gosync login";
 const SETUP: &str = "Run: gosync setup";
@@ -452,12 +462,37 @@ impl Control {
             ["begin"] => {
                 let s: Settings = serde_json::from_value(with.clone())
                     .map_err(|e| e.to_string())?;
-                begin(&w, s, with["keep"] == true)?;
+                let question = begin(&w, s, with["keep"] == true)?;
                 self.hold(&w, false)?;
+                if let Some(q) = question {
+                    return Ok(json!({ "to_send": q }));
+                }
                 let on = self.daemon.switch().autostart;
                 json!(on
                     .then(autostart::arrange)
                     .and_then(|_| { autostart::after_setup() }))
+            }
+            // The answer to what `begin` asked. Without it nothing is sent.
+            ["send"] => {
+                let seen = with["seen"].as_u64().ok_or("Send what?")?;
+                w.view().to_send = None;
+                w.send(Cmd::Send(seen));
+                for _ in 0..PATIENCE {
+                    let v = w.view();
+                    if v.two_way {
+                        return Ok(Value::Null);
+                    }
+                    if let Some(q) = &v.to_send {
+                        return Ok(json!({ "to_send": q }));
+                    }
+                    drop(v);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                return Err("GoSync does not answer.".into());
+            }
+            ["keep"] => {
+                w.send(Cmd::Mode(Mode::DownloadOnly));
+                Value::Null
             }
             ["start" | "stop" | "pause" | "resume" | "sync"] if !ready => {
                 return Err(

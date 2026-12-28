@@ -492,6 +492,18 @@ fn switch(seed: u64) -> usize {
             })
             .collect();
     }
+    // Sometimes it is killed in the middle of sending.
+    if r.one_in(2) {
+        let mut left = r.below(12);
+        let mut e = w.engine();
+        e.options.deletes = Deletes::Allow;
+        (e.options.rules, e.options.picks) = (rules, picks.clone());
+        e.crash = Some(Box::new(move || {
+            left = left.saturating_sub(1);
+            left == 0
+        }));
+        story.push(format!("KILLED {:?}", e.sync()));
+    }
     calm(Mode::TwoWay, &w, &mut story);
     let got = w.drive.d().tree();
     for u in &list {

@@ -21,6 +21,7 @@ mod note;
 #[path = "../../gosync-google/tests/server/mod.rs"]
 mod server;
 mod theme;
+mod to_send;
 mod transfer;
 mod tray;
 mod tree;

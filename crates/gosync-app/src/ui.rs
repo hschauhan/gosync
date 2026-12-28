@@ -6,6 +6,7 @@
 use crate::art::Cloud;
 use crate::icons::{self, Icon};
 use crate::theme::*;
+use crate::to_send::{self, Answer};
 use crate::transfer::{
     self, activity_row, current_row, limit_words, overall, sign_colour,
     summary, Speed,
@@ -309,6 +310,7 @@ impl Gui {
     /// page.
     pub fn draw(&mut self, ui: &mut Ui) {
         self.pages(ui);
+        self.ask_to_send(ui.ctx());
         // eframe leaves links alone unless it brings its own way to open them.
         ui.ctx().output_mut(|o| {
             o.commands.retain(|c| match c {
@@ -1394,6 +1396,23 @@ impl eframe::App for Gui {
     }
 }
 
+impl Gui {
+    /// The question before changes from here are sent, while it is open.
+    fn ask_to_send(&mut self, ctx: &Context) {
+        let Some(w) = &self.worker else { return };
+        let Some(q) = w.view().to_send.clone() else {
+            return;
+        };
+        match to_send::show(ctx, &q) {
+            Answer::Open => return,
+            Answer::Stay => w.send(Cmd::Mode(Mode::DownloadOnly)),
+            Answer::Send => w.send(Cmd::Send(q.seen)),
+        }
+        // Answered. If something else has come up, it is asked again.
+        w.view().to_send = None;
+    }
+}
+
 impl Drop for Gui {
     /// Waits until a transfer has been broken off properly.
     fn drop(&mut self) {
@@ -1423,13 +1442,16 @@ mod tests {
 
     /// The real window contents, worker and demo Drive, without a screen.
     fn app() -> App {
+        app_with(gosync_service::demo::quick())
+    }
+
+    fn app_with(drive: gosync_core::pretend::Fake) -> App {
         let dir = tempfile::tempdir().unwrap();
         let mut gui = Gui::new(
             env(dir.path(), Default::default()),
             Arc::new(|| {}),
             std::sync::mpsc::channel().1,
         );
-        let drive = gosync_service::demo::quick();
         gui.worker = Some(Worker::demo(
             drive,
             dir.path().join("demo"),
@@ -1789,6 +1811,97 @@ mod tests {
         assert_eq!(a.h.state().w().view().files, 24);
     }
 
+    /// Changes from here, made while it only downloads, are not sent without a
+    /// clear yes to exactly these.
+    #[test]
+    fn both_ways_asks_before_it_sends() {
+        let drive = gosync_service::demo::quick();
+        let mut a = app_with(drive.clone());
+        let folder = a.h.state().w().view().folder.clone();
+        let tree = || drive.d().tree();
+        let writes = || drive.d().writes;
+        let files: Vec<String> = tree()
+            .into_iter()
+            .filter(|(p, text)| text.is_some() && folder.join(p).is_file())
+            .map(|(p, _)| p)
+            .collect();
+        let (edited, deleted) = (&files[0], &files[1]);
+        a.click("Settings");
+        a.click("Download only");
+        a.wait("download only", |v| !v.two_way);
+        // Nothing to send: no question.
+        a.click("Both ways");
+        a.wait("no question", |v| v.two_way && v.to_send.is_none());
+        a.click("Download only");
+        a.wait("download only", |v| !v.two_way);
+        let (before, sent) = (tree(), writes());
+
+        std::fs::create_dir_all(folder.join("New/Inner")).unwrap();
+        std::fs::write(folder.join("New/Inner/a.txt"), "mine").unwrap();
+        std::fs::write(folder.join(edited), "edited here").unwrap();
+        std::fs::remove_file(folder.join(deleted)).unwrap();
+        let ask = |a: &mut App| {
+            a.click("Both ways");
+            a.wait("the question", |v| v.to_send.is_some());
+            a.h.run_steps(3);
+            assert!(a.sees("Change to both ways?"));
+        };
+        // Enter, Escape and the button all leave everything as it is.
+        for way in ["Enter", "Escape", "button"] {
+            ask(&mut a);
+            assert!(
+                a.sees("1 new file")
+                    && a.sees("1 changed file")
+                    && a.sees("1 deleted here"),
+                "{way}"
+            );
+            match way {
+                "Enter" => a.h.key_press(Key::Enter),
+                "Escape" => a.h.key_press(Key::Escape),
+                _ => a.h.get_by_label("Stay with Download only").click(),
+            }
+            a.h.run_steps(3);
+            a.wait(way, |v| v.to_send.is_none() && !v.two_way);
+            a.h.run_steps(3);
+            assert!(!a.sees("Change to both ways?"), "{way}");
+        }
+        a.h.state().w().sync_now();
+        a.wait("not sent", |v| v.not_sent > 0);
+        assert_eq!((tree(), writes()), (before.clone(), sent));
+
+        // The list opens, and names the files.
+        ask(&mut a);
+        a.click("Show the files");
+        a.h.run_steps(20);
+        assert!(a.sees("New/Inner/a.txt") && a.sees(deleted));
+        // Something else is written while the question is open. The old answer
+        // does not count for that.
+        let old = a.h.state().w().view().to_send.clone().unwrap().seen;
+        std::fs::write(folder.join("late.txt"), "late").unwrap();
+        a.h.state().w().send(Cmd::Send(old));
+        a.wait("asked again", |v| {
+            v.to_send
+                .as_ref()
+                .is_some_and(|q| q.changed && q.seen != old)
+        });
+        a.h.run_steps(3);
+        assert!(a.sees("Something has changed") && a.sees("2 new files"));
+        assert_eq!((tree(), writes()), (before.clone(), sent));
+
+        a.click("Send them");
+        a.wait("sent", |v| v.two_way && v.not_sent == 0 && !v.fresh);
+        a.until("on Drive", |_| tree().contains_key("late.txt"));
+        a.until("deleted", |_| !tree().contains_key(deleted));
+        let mut want = before;
+        want.remove(deleted);
+        want.insert(edited.clone(), Some("edited here".into()));
+        want.insert("New".into(), None);
+        want.insert("New/Inner".into(), None);
+        want.insert("New/Inner/a.txt".into(), Some("mine".into()));
+        want.insert("late.txt".into(), Some("late".into()));
+        a.until("exactly that", |_| tree() == want);
+    }
+
     /// A sign-in page that says yes at once.
     fn google() -> (server::Server, Arc<dyn Fn(&str) + Send + Sync>) {
         let s = server::Server::start();
@@ -2008,6 +2121,11 @@ mod tests {
         );
         a.click("Settings");
         a.click("Both ways");
+        a.wait("the question", |v| v.to_send.is_some());
+        a.h.run_steps(3);
+        assert!(a.sees("1 new file") && !a.sees("deleted here"));
+        assert_eq!(s.drive.d().writes, 0);
+        a.click("Send them");
         a.wait("both ways", |v| {
             v.two_way && v.not_sent == 0 && v.files == 4
         });
