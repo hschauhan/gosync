@@ -35,6 +35,7 @@ mod server;
 pub mod settings;
 #[cfg(unix)]
 pub mod switch;
+pub mod to_send;
 pub mod transfer;
 pub mod tree;
 pub mod usage;

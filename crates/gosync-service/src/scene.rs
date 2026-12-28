@@ -5,9 +5,10 @@
 //! does not exist. Only in debug builds, see
 //! docs/pictures.sh.
 
+use crate::to_send::ToSend;
 use crate::usage::Usage;
 use crate::worker::{Cmd, Event, FolderRow, Phase, Row, Step, View};
-use gosync_core::{Action, Progress, Whole};
+use gosync_core::{Action, Progress, Sends, Unsent, Whole};
 use gosync_google::About;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -42,6 +43,44 @@ pub enum Scene {
     Done,
     /// Many deletions at once, which wait for an answer.
     Asking,
+    /// The change to both ways, with something to send.
+    Sending,
+}
+
+/// Changes of every kind.
+fn to_send() -> Vec<Unsent> {
+    let one = |what, path: &str, size: u64, special: bool| Unsent {
+        what,
+        path: path.into(),
+        from: (what == Sends::Moved).then(|| "Music/Raga.flac".into()),
+        size,
+        md5: String::new(),
+        replaces: special && what == Sends::Changed,
+        conflict: special && what == Sends::New,
+    };
+    let mut all = vec![
+        one(Sends::Deleted, "Documents/Old list.txt", 4000, false),
+        one(Sends::Deleted, "Photos/Blurred.jpg", 3 * MB, false),
+        one(Sends::Changed, "Documents/Budget.ods", MB, true),
+        one(
+            Sends::New,
+            "Documents/Letter (conflict 2026-12-20).odt",
+            MB,
+            true,
+        ),
+        one(
+            Sends::Changed,
+            "Projects/Website/index.html",
+            200_000,
+            false,
+        ),
+        one(Sends::Moved, "Music/Evening raga.flac", 74 * MB, false),
+    ];
+    all.extend((1..=11).map(|i| {
+        let path = format!("Photos/2026 Garden/Marigold {i}.jpg");
+        one(Sends::New, &path, 4 * MB, false)
+    }));
+    all
 }
 
 impl Scene {
@@ -51,6 +90,7 @@ impl Scene {
             "uploading" => Scene::Uploading,
             "done" => Scene::Done,
             "asking" => Scene::Asking,
+            "sending" => Scene::Sending,
             _ => return None,
         })
     }
@@ -84,6 +124,11 @@ impl Scene {
         match self {
             Scene::Done => {
                 view.synced_at = Some(ago(40));
+            }
+            Scene::Sending => {
+                view.synced_at = Some(ago(40));
+                view.two_way = false;
+                view.to_send = Some(ToSend::new(&to_send(), false));
             }
             Scene::Asking => {
                 view.synced_at = Some(ago(40));

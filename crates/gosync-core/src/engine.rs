@@ -955,7 +955,7 @@ impl<R: Remote> Engine<R> {
                     {
                         Action::Forget { id, path }
                     }
-                    a => a.as_chosen(&self.options.rules),
+                    a => a.chosen(&self.options.rules),
                 };
                 // Not now: count it, hold it back, or leave it for later.
                 if a.changes_remote() && self.options.mode == Mode::DownloadOnly

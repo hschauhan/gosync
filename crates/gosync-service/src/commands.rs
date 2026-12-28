@@ -10,6 +10,7 @@ use crate::link::{call, call_with, stop_old, Link};
 use crate::place::{meaning, Place};
 use crate::questions::{self, Answers, Choice, Step, WAYS};
 use crate::settings::{Env, Settings};
+use crate::to_send::ToSend;
 use crate::tree::{pick, Chosen};
 use crate::words::size;
 use crate::worker::FolderRow;
@@ -658,6 +659,10 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
     if let Some(e) = v["error"].as_str() {
         return Err(e.into());
     }
+    let two_way = ask_to_send(env, io, &v["to_send"])?;
+    if !two_way {
+        io.say("Nothing is sent. It stays with \"Download only\".")
+    }
     io.say(
         "\nSaved. GoSync syncs in the background now, and you can close this \
             window.\n  gosync status --watch    see what it does\n  gosync \
@@ -667,6 +672,59 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
         io.say(&format!("\n{text}"))
     }
     Ok(())
+}
+
+/// Shows what would be sent, and asks. False: the user does not want that.
+fn ask_to_send(env: &Env, io: &Io, v: &Value) -> Result<bool, String> {
+    let mut v = v.clone();
+    while !v.is_null() {
+        let q: ToSend = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        if !q.trouble.is_empty() {
+            io.say(&format!("\nChanges here cannot be listed: {}", q.trouble));
+            tell(env, &["keep"], Value::Null)?;
+            return Ok(false);
+        }
+        io.say(if q.changed {
+            "\nSomething has changed since then. Now it is:"
+        } else {
+            "\nThese changes were made here while it only downloaded:"
+        });
+        for l in &q.lines {
+            let deep = if l.what.is_some() { "  " } else { "      " };
+            io.say(format!("{deep}{:24} {}", l.text, l.note).trim_end())
+        }
+        let yes = loop {
+            let text = "Send them to Drive now? [y/N, or \"show\"]\n> ";
+            // Whoever just presses Enter sends nothing. The same without an
+            // answer at all.
+            let answer = io.ask(text).unwrap_or_default().to_lowercase();
+            if answer == "show" {
+                for (what, path) in &q.paths {
+                    io.say(&format!("  {what}: {path}"))
+                }
+                if q.more > 0 {
+                    io.say(&format!("  and {} more", q.more))
+                }
+                continue;
+            }
+            break matches!(answer.as_str(), "y" | "yes");
+        };
+        if !yes {
+            tell(env, &["keep"], Value::Null)?;
+            return Ok(false);
+        }
+        v = tell(env, &["send"], json!({ "seen": q.seen }))?["to_send"].take();
+    }
+    Ok(true)
+}
+
+/// An order to gosyncd, with its answer.
+fn tell(env: &Env, words: &[&str], with: Value) -> Result<Value, String> {
+    let v = call_with(env, words, with).map_err(|e| unreachable(&e))?;
+    match v["error"].as_str() {
+        Some(e) => Err(e.into()),
+        None => Ok(v),
+    }
 }
 
 /// What to do after the summary.
@@ -1119,8 +1177,10 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("refresh-"), "no tokens on the screen");
-        let (code, text) = go(env, &["status"], &[]);
-        assert!(code == 1 && text.contains("gosync setup"), "{text}");
+        until("the way to go on", || {
+            let (code, text) = go(env, &["status"], &[]);
+            code == 1 && text.contains("gosync setup")
+        });
 
         // no answer, no start
         let (code, text) = go(env, &["setup"], &["", "7"]);
@@ -1285,6 +1345,46 @@ mod tests {
                     && !text.contains("Where on this computer"),
                 "{text}"
             );
+            until("the saved way", || !e.load_settings().two_way);
+            // Both ways again: what was changed meanwhile is asked about, and
+            // whoever just presses Enter sends nothing.
+            let keep = |p: &str| e.folder.join("Keep").join(p);
+            std::fs::write(keep("mine.txt"), "mine").unwrap();
+            std::fs::remove_file(keep("a13.txt")).unwrap();
+            let tree = s.drive.d().tree();
+            let writes = s.drive.d().writes;
+            let again = ["1", "1, skip/inner", "1", "1", "1", "save"];
+            for no in [&["", ""][..], &["show", "n"], &["maybe"], &[]] {
+                let lines = [&again[..], no].concat();
+                let (code, text) = go(e, &["setup"], &lines);
+                assert!(
+                    code == 0
+                        && text.contains("1 new file")
+                        && text.contains("1 deleted here")
+                        && text.contains("Nothing is sent"),
+                    "{no:?} {text}"
+                );
+                assert_eq!(
+                    text.contains("deleted here: Keep/a13.txt"),
+                    no.contains(&"show")
+                );
+                go(e, &["sync"], &[]);
+                until("idle", || go(e, &["status"], &[]).0 == 0);
+                assert!(!e.load_settings().two_way);
+                assert_eq!(s.drive.d().tree(), tree);
+                assert_eq!(s.drive.d().writes, writes);
+            }
+            let (code, text) =
+                go(e, &["setup"], &[&again[..], &["y"]].concat());
+            assert!(code == 0 && !text.contains("Nothing is sent"), "{text}");
+            until("sent", || {
+                let t = s.drive.d().tree();
+                t.contains_key("Keep/mine.txt")
+                    && !t.contains_key("Keep/a13.txt")
+            });
+            let (code, _) =
+                go(e, &["setup"], &["2", "1, skip/inner", "2", "1", "save"]);
+            assert_eq!(code, 0);
             until("the saved way", || !e.load_settings().two_way);
             let mut to = e.load_settings();
             to.folder = dir_beside(e);

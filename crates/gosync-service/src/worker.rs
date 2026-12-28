@@ -8,6 +8,7 @@ use crate::demo::{self, DemoOp};
 use crate::drives::Drive;
 use crate::place::{self, Place};
 use crate::settings::{Env, Settings, SignedIn};
+use crate::to_send::ToSend;
 #[cfg(any(test, feature = "pretend", debug_assertions))]
 use gosync_core::pretend::Fake;
 use gosync_core::{
@@ -65,8 +66,11 @@ pub enum Cmd {
     },
     /// First run: what is in this folder?
     Place(PathBuf),
-    /// Download only, or both ways.
+    /// Download only, or both ways. If there is something to send, that is
+    /// asked about first.
     Mode(Mode),
+    /// The answer: send the changes in the list with this number.
+    Send(u64),
     /// Stop syncing, or go on.
     Pause(bool),
     /// Minutes between two passes.
@@ -284,6 +288,8 @@ pub struct View {
     pub held: Vec<Action>,
     /// Changes that stay here because of "Download only".
     pub not_sent: usize,
+    /// The question before the change to both ways, while it is open.
+    pub to_send: Option<ToSend>,
     /// Something was being edited just now, and goes up in a moment.
     pub fresh: bool,
     pub synced_at: Option<Instant>,
@@ -810,9 +816,14 @@ impl Loop {
                         self.set(|v| v.place = Some(found))
                     }
                     Cmd::Mode(m) => {
-                        engine.options.mode = m;
-                        self.set(|v| v.two_way = m == Mode::TwoWay);
+                        if m == Mode::TwoWay {
+                            self.both_ways(&mut engine, None)
+                        } else {
+                            engine.options.mode = m;
+                            self.set(|v| (v.two_way, v.to_send) = (false, None))
+                        }
                     }
+                    Cmd::Send(seen) => self.both_ways(&mut engine, Some(seen)),
                     Cmd::Rules(r) => {
                         engine.options.rules = r;
                         self.set(|v| v.rules = r);
@@ -851,7 +862,13 @@ impl Loop {
                             continue;
                         }
                         engine.options.picks = picks.clone();
-                        engine.options.mode = if two_way {
+                        // What was changed here until now is not sent without
+                        // a question.
+                        let ask = known
+                            && two_way
+                            && engine.options.mode == Mode::DownloadOnly;
+                        let now = two_way && !ask;
+                        engine.options.mode = if now {
                             Mode::TwoWay
                         } else {
                             Mode::DownloadOnly
@@ -861,10 +878,14 @@ impl Loop {
                             engine.set_folder(&folder);
                         }
                         self.set(|v| {
-                            (v.two_way, v.rules) = (two_way, rules);
+                            (v.two_way, v.rules) = (now, rules);
                             (v.picks, v.folder, v.ready, v.phase) =
                                 (picks, folder, true, Phase::Idle);
+                            v.to_send = None;
                         });
+                        if ask {
+                            self.both_ways(&mut engine, None)
+                        }
                     }
                     #[cfg(any(test, feature = "pretend", debug_assertions))]
                     Cmd::Demo(op) => {
@@ -889,6 +910,40 @@ impl Loop {
                 }
             }
         }
+    }
+
+    /// Changes to both ways if there is nothing to send, or if the user has
+    /// seen exactly what there is. Otherwise it asks.
+    fn both_ways(&self, engine: &mut Engine<Drive>, seen: Option<u64>) {
+        if engine.options.mode == Mode::TwoWay {
+            return;
+        }
+        let question = match engine.unsent() {
+            Ok(list) => {
+                let q = ToSend::new(&list, seen.is_some());
+                (!list.is_empty() && seen != Some(q.seen)).then_some(q)
+            }
+            Err(e) => Some(ToSend::failed(e.to_string())),
+        };
+        if question.is_none() {
+            engine.options.mode = Mode::TwoWay
+        }
+        self.set(|v| {
+            v.two_way = question.is_none();
+            v.to_send = question
+        });
+    }
+
+    /// While the question is open, it always shows what there is now.
+    fn ask_again(&self, engine: &mut Engine<Drive>) {
+        let Some(old) = self.view.lock().unwrap().to_send.clone() else {
+            return;
+        };
+        let new = match engine.unsent() {
+            Ok(list) => ToSend::new(&list, old.changed),
+            Err(e) => ToSend::failed(e.to_string()),
+        };
+        self.set(|v| v.to_send = Some(new));
     }
 
     /// Lists the Drive, so that the user can choose what to sync.
@@ -1099,6 +1154,7 @@ impl Loop {
         // about again.
         if ok {
             engine.options.deletes = Deletes::Ask;
+            self.ask_again(engine);
         }
     }
 }

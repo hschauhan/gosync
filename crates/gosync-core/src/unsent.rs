@@ -117,7 +117,7 @@ impl Paper<'_> {
                 return Some(sorted(out));
             };
             for a in stage {
-                out.extend(self.carry_out(a.as_chosen(&self.rules)))
+                out.extend(self.carry_out(a.chosen(&self.rules)))
             }
         }
         None
@@ -343,7 +343,7 @@ fn sorted(mut all: Vec<Unsent>) -> Vec<Unsent> {
 
 impl Action {
     /// With the user's choice for what was deleted on one side only.
-    pub(crate) fn as_chosen(self, rules: &Rules) -> Action {
+    pub(crate) fn chosen(self, rules: &Rules) -> Action {
         use OneSide::BringBack;
         match self {
             Action::TrashLocal { id, path }
