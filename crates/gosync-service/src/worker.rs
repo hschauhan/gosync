@@ -12,6 +12,7 @@ use crate::to_send::ToSend;
 use crate::watch::Watch;
 #[cfg(any(test, feature = "pretend", debug_assertions))]
 use gosync_core::pretend::Fake;
+use gosync_core::store::Store;
 use gosync_core::{
     Action, Deletes, Engine, Lanes, Mode, Options, Picks, RemoteError, Rules,
     SyncError,
@@ -238,6 +239,14 @@ const SOON: Duration =
 
 /// A look without a report, in case that one was lost.
 const SURELY: Duration = Duration::from_secs(300);
+
+/// How long until the next try, if something stopped the sync.
+const AGAIN: Duration =
+    Duration::from_millis(if cfg!(any(test, feature = "pretend")) {
+        50
+    } else {
+        30_000
+    });
 
 /// How long a file must rest before it is uploaded.
 const CALM: Duration =
@@ -779,7 +788,7 @@ impl Loop {
     }
 
     /// Opens the record with the settings from the view.
-    fn open(&self, drive: Drive) -> Result<Engine<Drive>, SyncError> {
+    fn open(&self, drive: Drive, store: Store) -> Engine<Drive> {
         let v = self.view.lock().unwrap();
         let options = Options {
             mode: if v.two_way {
@@ -793,26 +802,57 @@ impl Loop {
             calm: CALM,
             ..Default::default()
         };
+        Engine::with(drive, store, &v.folder, options)
+    }
+
+    fn record(&self) -> Result<Store, SyncError> {
         #[cfg(any(test, feature = "pretend", debug_assertions))]
         if self.play.is_some() {
-            std::fs::create_dir_all(&v.folder)?
+            std::fs::create_dir_all(&self.view.lock().unwrap().folder)?
         }
         if let Some(d) = self.record.parent() {
             std::fs::create_dir_all(d)?
         }
-        Engine::new(drive, &self.record, &v.folder, options)
+        Ok(Store::open(&self.record)?)
+    }
+
+    /// Tries until the record can be opened. The disk may just be full, and
+    /// that must not end the sync for good. None: it is over.
+    fn patiently(&self, recv: &Receiver<Cmd>) -> Option<Store> {
+        let before = self.view.lock().unwrap().phase;
+        let mut later = vec![];
+        let store = loop {
+            let e = match self.record() {
+                Ok(s) => break s,
+                Err(e) => e.to_string(),
+            };
+            self.set(|v| (v.phase, v.error) = (Phase::Stuck, e));
+            match recv.recv_timeout(AGAIN) {
+                Ok(Cmd::Sync) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                    return None
+                }
+                Ok(c) => later.push(c),
+            }
+        };
+        self.set(|v| {
+            if v.phase == Phase::Stuck {
+                (v.phase, v.error) = (before, String::new())
+            }
+        });
+        // What was asked for meanwhile is done now.
+        for c in later {
+            let _ = self.send.send(c);
+        }
+        Some(store)
     }
 
     /// The life of the thread: a pass when one is due, and commands in between.
     fn run(self, drive: Drive, recv: Receiver<Cmd>) {
-        let mut engine = match self.open(drive) {
-            Ok(e) => e,
-            Err(e) => {
-                return self.set(|v| {
-                    (v.phase, v.error) = (Phase::Stuck, e.to_string())
-                })
-            }
+        let Some(store) = self.patiently(&recv) else {
+            return;
         };
+        let mut engine = self.open(drive, store);
         let mut due = Instant::now();
         let (mut seen, mut look_at) = (0, Instant::now());
         // Looking at very many files takes a while, so there is a rest between.
@@ -835,7 +875,8 @@ impl Loop {
                 }
                 let v = self.view.lock().unwrap();
                 // Seconds until the next pass. Offline: soon. A limit at
-                // Google: later.
+                // Google: later. Stopped by something else, such as a full
+                // disk: soon, for that may be over.
                 let wait = if v.phase == Phase::Offline {
                     if v.error.is_empty() {
                         30
@@ -845,7 +886,9 @@ impl Loop {
                 } else {
                     v.every_min.max(1) * 60
                 };
-                let wait = if v.fresh {
+                let wait = if v.phase == Phase::Stuck {
+                    AGAIN
+                } else if v.fresh {
                     CALM + CALM / 4
                 } else {
                     Duration::from_secs(wait)
@@ -1265,4 +1308,65 @@ impl Loop {
 pub enum Note {
     Deletion,
     Conflict,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn until(w: &Worker, what: &str, ok: impl Fn(&View) -> bool) {
+        let begin = Instant::now();
+        while !ok(&w.view()) {
+            assert!(begin.elapsed().as_secs() < 20, "waited too long: {what}");
+            std::thread::sleep(Duration::from_millis(5))
+        }
+    }
+
+    /// The record cannot be opened at the start, for example because the disk
+    /// is full. As soon as it can be, everything goes on by itself, also what
+    /// the user has asked for meanwhile.
+    #[test]
+    fn a_record_that_cannot_be_opened_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::write(&home, "in the way").unwrap();
+        let start = || {
+            Worker::demo(crate::demo::quick(), home.clone(), Arc::new(|| {}))
+        };
+        let w = start();
+        until(&w, "it says so", |v| v.phase == Phase::Stuck);
+        assert!(!w.view().error.is_empty());
+        let begin = Instant::now();
+        drop(w); // it can be ended
+        assert!(begin.elapsed().as_secs() < 5);
+
+        let w = start();
+        until(&w, "it says so", |v| v.phase == Phase::Stuck);
+        w.send(Cmd::Mode(Mode::DownloadOnly));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(w.view().phase == Phase::Stuck);
+        std::fs::remove_file(&home).unwrap();
+        until(&w, "the sync", |v| {
+            v.phase == Phase::Idle && v.synced_at.is_some() && !v.two_way
+        });
+        assert_eq!(w.view().error, "");
+    }
+    /// Something stops a sync, for example a full disk. When that is over, it
+    /// goes on soon, and not only when the next sync is due.
+    #[test]
+    fn a_sync_that_was_stopped_goes_on_soon() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let w = Worker::demo(crate::demo::quick(), home, Arc::new(|| {}));
+        until(&w, "the first sync", |v| {
+            v.phase == Phase::Idle && v.synced_at.is_some()
+        });
+        assert!(w.view().every_min >= 5);
+        let (at, away) = (w.view().folder.clone(), dir.path().join("away"));
+        std::fs::rename(&at, &away).unwrap();
+        w.send(Cmd::Sync);
+        until(&w, "it says so", |v| v.phase == Phase::Stuck);
+        std::fs::rename(&away, &at).unwrap();
+        until(&w, "it goes on", |v| v.phase == Phase::Idle);
+    }
 }
