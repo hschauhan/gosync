@@ -14,6 +14,8 @@ Nothing so far.
   on Google Drive. Folders on another drive are not synced any more, and GoSync
   tells you so (#79). If you have such a folder, plug the drive in before you
   start this version for the first time.
+- A click on "Sync now" could pause GoSync by accident, because another button
+  moved into its place when a sync started by itself (#78).
 
 ## 1.0.0-alpha.2 (2026-12-27)
 
