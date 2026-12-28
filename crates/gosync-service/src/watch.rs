@@ -211,6 +211,16 @@ impl List {
             let end = (HEAD + len).min(rest.len());
             let name = rest[HEAD..end].split(|b| *b == 0).next();
             let name = OsStr::from_bytes(name.unwrap_or_default());
+            if what & OVERFLOW != 0 {
+                // Some are lost, maybe also those of folders that are new or
+                // were moved. So everything begins anew, and what is left of
+                // the old queue means nothing any more.
+                self.queue = sys::init()?;
+                self.dirs.clear();
+                let root = self.root.clone();
+                self.add(&root)?;
+                return Ok(true);
+            }
             news |= self.one(id, what, name)?;
             rest = &rest[end..];
         }
@@ -219,13 +229,6 @@ impl List {
 
     /// One report.
     fn one(&mut self, id: i32, what: u32, name: &OsStr) -> io::Result<bool> {
-        if what & OVERFLOW != 0 {
-            // Some are lost, maybe also of new folders. Adding one again does
-            // no harm.
-            let root = self.root.clone();
-            self.add(&root)?;
-            return Ok(true);
-        }
         let Some(dir) = self.dirs.get(&id).cloned() else {
             return Ok(false);
         };
@@ -246,7 +249,10 @@ impl List {
             if what & MOVED_FROM != 0 {
                 self.drop_below(&at)
             }
-            if what & (CREATE | MOVED_TO) != 0 {
+            // Or it could not be read until now.
+            let opened =
+                what & ATTRIB != 0 && !self.dirs.values().any(|d| *d == at);
+            if what & (CREATE | MOVED_TO) != 0 || opened {
                 self.add(&at)?
             }
         }
@@ -490,5 +496,186 @@ mod tests {
         h.calm();
         assert!(!w.works());
         drop(w); // and the thread ends
+    }
+
+    /// Reads everything that has come.
+    fn catch_up(list: &mut List) {
+        let mut quiet = 0;
+        while quiet < 3 {
+            match list.read() {
+                Ok(true) => quiet = 0,
+                Ok(false) => {
+                    quiet += 1;
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// Exactly the folders that are there are watched, each under the path
+    /// that it has now.
+    fn complete(list: &mut List, story: &[String]) {
+        fn walk(dir: &Path, top: bool, out: &mut Vec<PathBuf>) {
+            out.push(dir.into());
+            for e in fs::read_dir(dir).unwrap().flatten() {
+                let own = top && e.file_name() == OWN_DIR;
+                if e.file_type().unwrap().is_dir() && !own {
+                    walk(&e.path(), false, out)
+                }
+            }
+        }
+        let mut there = vec![];
+        walk(&list.root, true, &mut there);
+        let mut have: Vec<_> = list.dirs.values().cloned().collect();
+        there.sort();
+        have.sort();
+        assert_eq!(have, there, "{story:#?}");
+        // And the system means the same: one that is watched already keeps its
+        // number.
+        for d in there {
+            let n = sys::add(&list.queue, &d, WANTED).unwrap();
+            assert_eq!(list.dirs.get(&n), Some(&d), "{story:#?}");
+        }
+    }
+
+    fn list(root: &Path) -> Option<List> {
+        let mut l = List {
+            queue: sys::init().ok()?,
+            root: root.into(),
+            dirs: HashMap::new(),
+        };
+        l.add(root).unwrap();
+        Some(l)
+    }
+
+    /// Folders are made, moved, swapped and deleted at random, and reports are
+    /// read in between, or much later.
+    #[test]
+    fn every_folder_is_watched_whatever_happens() {
+        for seed in 0..150u64 {
+            let mut state = seed;
+            let mut below = |n: usize| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as usize % n.max(1)
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let (root, out) = (dir.path().join("sync"), dir.path().join("o"));
+            fs::create_dir_all(root.join(OWN_DIR)).unwrap();
+            fs::create_dir(&out).unwrap();
+            let Some(mut l) = list(&root) else { return };
+            let mut story = vec![format!("seed {seed}")];
+            for step in 0..60 {
+                let mut all = vec![];
+                let mut todo = vec![root.clone()];
+                while let Some(d) = todo.pop() {
+                    for e in fs::read_dir(&d).unwrap().flatten() {
+                        if e.path().is_dir() && e.file_name() != OWN_DIR {
+                            todo.push(e.path())
+                        }
+                    }
+                    all.push(d)
+                }
+                let a = all[below(all.len())].clone();
+                let b = all[below(all.len())].clone();
+                let name = format!("{}", below(4));
+                let to = b.join(&name);
+                match below(8) {
+                    0..=2 => {
+                        story.push(format!("make {}", to.display()));
+                        let _ = fs::create_dir_all(to.join("in/side"));
+                    }
+                    3 | 4 if a != root => {
+                        // Not into itself, or onto one with something in it.
+                        let r = fs::rename(&a, &to);
+                        story.push(format!(
+                            "move {} to {}: {r:?}",
+                            a.display(),
+                            to.display()
+                        ));
+                    }
+                    5 if a != root => {
+                        story.push(format!("delete {}", a.display()));
+                        fs::remove_dir_all(&a).unwrap()
+                    }
+                    6 if a != root => {
+                        story.push(format!("out and in {}", a.display()));
+                        let o = out.join(format!("{step}"));
+                        fs::rename(&a, &o).unwrap();
+                        if below(2) == 0 {
+                            catch_up(&mut l);
+                        }
+                        let _ = fs::rename(&o, root.join("back"));
+                    }
+                    _ => fs::write(a.join("file"), "x").unwrap(),
+                }
+                if below(3) == 0 {
+                    story.push("read".into());
+                    catch_up(&mut l)
+                }
+            }
+            catch_up(&mut l);
+            complete(&mut l, &story)
+        }
+    }
+
+    /// More at once than the system keeps. Some reports are lost then, also
+    /// those of new folders.
+    #[test]
+    fn a_flood_does_not_leave_a_folder_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sync");
+        fs::create_dir_all(root.join("old/inner")).unwrap();
+        let Some(mut l) = list(&root) else { return };
+        for i in 0..12_000 {
+            fs::write(root.join(format!("old/{i}")), "x").unwrap();
+        }
+        fs::rename(root.join("old"), root.join("moved")).unwrap();
+        fs::create_dir_all(root.join("late/and/deep")).unwrap();
+        fs::remove_dir(root.join("moved/inner")).unwrap();
+        catch_up(&mut l);
+        complete(&mut l, &["flood".into()])
+    }
+
+    #[test]
+    fn links_and_closed_folders_do_no_harm() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sync");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("closed")).unwrap();
+        fs::create_dir_all(dir.path().join("other/below")).unwrap();
+        symlink(dir.path().join("other"), root.join("link")).unwrap();
+        symlink(&root, root.join("a/round")).unwrap();
+        let mode = |m| {
+            let p = fs::Permissions::from_mode(m);
+            fs::set_permissions(root.join("closed"), p).unwrap()
+        };
+        mode(0o000);
+        let Some(mut l) = list(&root) else { return };
+        symlink(dir.path().join("other"), root.join("later")).unwrap();
+        fs::create_dir(root.join("b")).unwrap();
+        catch_up(&mut l);
+        mode(0o700);
+        let has =
+            |l: &List, p: &str| l.dirs.values().any(|d| *d == root.join(p));
+        assert!(has(&l, "a") && has(&l, "b"));
+        assert!(!has(&l, "link") && !has(&l, "later") && !has(&l, "a/round"));
+        // It is open again, and not forgotten.
+        catch_up(&mut l);
+        fs::create_dir(root.join("closed/new")).unwrap();
+        catch_up(&mut l);
+        assert!(has(&l, "closed") && has(&l, "closed/new"));
+    }
+
+    /// A folder that is not there, or a file, is an error and no panic.
+    #[test]
+    fn nothing_to_watch_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Watch::new(&dir.path().join("none"), || {}).is_err());
+        fs::write(dir.path().join("file"), "x").unwrap();
+        assert!(Watch::new(&dir.path().join("file"), || {}).is_err());
     }
 }
