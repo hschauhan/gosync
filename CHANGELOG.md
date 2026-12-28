@@ -6,7 +6,8 @@ Two things about each release: what's new, and what's fixed.
 
 ### What's new
 
-Nothing so far.
+- `gosync --version` and the settings show which version it is. If it isn't
+  released yet, they say so, and name the commit it was built from.
 
 ### What's fixed
 

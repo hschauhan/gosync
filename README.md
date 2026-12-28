@@ -21,7 +21,9 @@ tens of thousands of files, but hardly anybody has tried it yet. So please start
 with "Download only", and [report](https://github.com/hschauhan/gosync/issues)
 what goes wrong. There is [no warranty](#no-warranty-and-license).
 
-What's new and what's fixed in each version is in the [changelog](CHANGELOG.md).
+The newest release is **1.0.0-alpha.2**. `master` is the coming
+**1.0.0-alpha.3**, which is not released yet. What's new and what's fixed in each
+version is in the [changelog](CHANGELOG.md).
 
 ## Install it
 
@@ -223,7 +225,8 @@ licenses, whichever you prefer:
 The Noto Sans fonts in `assets/fonts` are under the SIL Open Font License, see
 `OFL.txt` there.
 
-**Contributions.** Unless you say otherwise, whatever you send for GoSync is
-under both licenses as well, without any further conditions.
+**Contributions** are welcome, see [CONTRIBUTING.md](CONTRIBUTING.md). Unless you
+say otherwise, whatever you send for GoSync is under both licenses as well,
+without any further conditions.
 
 Copyright (c) 2026 Himanshu Chauhan
