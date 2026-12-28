@@ -37,6 +37,8 @@ Two things about each release: what's new, and what's fixed.
   moved into its place when a sync started by itself (#78).
 - A file that you saved while many small files were being downloaded was only
   uploaded after the last of them (#80).
+- If the disk was full when GoSync started, the sync stopped for good. Now it
+  goes on by itself within half a minute when there is room again (#84).
 
 ## 1.0.0-alpha.2 (2026-12-27)
 

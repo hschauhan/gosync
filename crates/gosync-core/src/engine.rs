@@ -635,10 +635,21 @@ impl<R: Remote> Engine<R> {
         folder: &Path,
         options: Options,
     ) -> Result<Self> {
-        Ok(Engine {
+        let store = Store::open(record)?;
+        Ok(Self::with(remote, store, folder, options))
+    }
+
+    /// With a record that is open already.
+    pub fn with(
+        remote: R,
+        store: Store,
+        folder: &Path,
+        options: Options,
+    ) -> Self {
+        Engine {
             remote,
             options,
-            store: Store::open(record)?,
+            store,
             root: folder.to_path_buf(),
             root_id: String::new(),
             looked: 0,
@@ -648,7 +659,7 @@ impl<R: Remote> Engine<R> {
             progress: None,
             files: None,
             crash: None,
-        })
+        }
     }
 
     /// Before the first pass only: where the files go.
