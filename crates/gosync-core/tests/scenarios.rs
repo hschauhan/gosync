@@ -5,7 +5,7 @@
 
 mod common;
 use common::*;
-use gosync_core::{Action, Deletes, Kind, Mode, SyncError};
+use gosync_core::{Action, BothChanged, Deletes, Kind, Mode, SyncError};
 use std::fs;
 
 /// A folder and a drive that agree on: a.txt, docs/b.txt, docs/c.txt
@@ -211,6 +211,53 @@ fn download_only_never_changes_drive() {
         ("edited here".into(), "theirs".into())
     );
     assert!(w.tree().values().any(|t| t.as_deref() == Some("mine")));
+}
+
+/// Both sides changed the same file. Whatever the user chose for that, Drive
+/// stays as it is, and the version from here is not lost.
+#[test]
+fn download_only_when_both_sides_changed() {
+    use BothChanged::*;
+    for (rule, stays) in [
+        (KeepBoth, "theirs"),
+        (Drive, "theirs"),
+        (Here, "mine"),
+        (Newest, "mine"),
+    ] {
+        let w = synced();
+        let (z, a) = (w.id("z.txt"), w.id("a.txt"));
+        w.drive.d().edit(&z, b"theirs");
+        w.drive.d().trash_it(&a);
+        w.write("z.txt", "mine");
+        w.write("a.txt", "mine, deleted there");
+        let before = w.drive.d().writes;
+        let mut e = w.engine();
+        e.options.mode = Mode::DownloadOnly;
+        e.options.rules.both_changed = rule;
+        for _ in 0..3 {
+            let r = e.sync().unwrap();
+            assert!(r.failed.is_empty() && r.not_sent > 0, "{rule:?} {r:?}");
+        }
+        assert_eq!(w.drive.d().writes, before, "{rule:?}");
+        assert_eq!(w.read("z.txt"), stays, "{rule:?}");
+        assert_eq!(w.read("a.txt"), "mine, deleted there", "{rule:?}");
+        let kept = everything(&w.at(""));
+        assert!(kept.iter().any(|t| t == "mine"), "{rule:?} {kept:?}");
+    }
+}
+
+/// The content of every file, also of those in the trash.
+fn everything(dir: &std::path::Path) -> Vec<String> {
+    let mut all = vec![];
+    for e in fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            all.extend(everything(&p))
+        } else {
+            all.push(String::from_utf8_lossy(&fs::read(&p).unwrap()).into())
+        }
+    }
+    all
 }
 
 #[test] // GoSync issue 6, and Drive's own oddities
