@@ -1798,7 +1798,12 @@ mod tests {
     #[test]
     fn a_button_that_moves_away_stops_nothing() {
         let mut a = app();
-        a.shows("Sync now");
+        a.until("the button", |g| {
+            let v = g.w().view();
+            v.phase == Phase::Idle && v.synced_at.is_some()
+        });
+        a.h.state().w().view().phase = Phase::Idle;
+        a.h.run_steps(1);
         let at = a.h.get_by_label("Sync now").rect().center();
         let press = |a: &mut App| {
             a.h.state().w().view().phase = Phase::Syncing;
