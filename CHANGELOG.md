@@ -16,6 +16,8 @@ Nothing so far.
   start this version for the first time.
 - A click on "Sync now" could pause GoSync by accident, because another button
   moved into its place when a sync started by itself (#78).
+- A file that you saved while many small files were being downloaded was only
+  uploaded after the last of them (#80).
 
 ## 1.0.0-alpha.2 (2026-12-27)
 

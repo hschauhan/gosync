@@ -977,16 +977,55 @@ fn meddle(
     r.done
 }
 
-#[test]
-fn changes_go_up_while_a_long_download_runs() {
+/// Downloads many small files, and changes something here after the third one.
+/// Returns what was done, in order. Once the changes are on Drive, the rest of
+/// the files comes quickly: a busy computer has all the time it needs.
+fn save_meanwhile(
+    lanes: usize,
+    each: std::time::Duration,
+    show: std::time::Duration,
+) -> Vec<Action> {
     let w = synced();
-    let root = w.folder();
-    let done = meddle(&w, std::time::Duration::from_millis(10), move || {
-        fs::write(root.join("new.txt"), "brand new").unwrap();
-        fs::write(root.join("a.txt"), "edited meanwhile").unwrap();
-        fs::create_dir(root.join("Fresh")).unwrap();
-        fs::write(root.join("Fresh/in.txt"), "inside").unwrap();
-    });
+    for i in 0..500 {
+        w.drive.d().add("root", &format!("big{i:03}.bin"), "x");
+    }
+    w.drive.d().delay = each;
+    let mut e = w.engine();
+    e.options.lanes = lanes.into();
+    e.options.look_every = std::time::Duration::from_millis(10);
+    let (root, drive) = (w.folder(), w.drive.clone());
+    let (mut once, mut sent) = (false, 0);
+    // The break until the next look is 20 times as long as a look took. On a
+    // busy computer the files must come slower too, or all are there by then.
+    let (start, mut first) = (std::time::Instant::now(), None);
+    e.progress = Some(Box::new(move |p| {
+        let look = *first.get_or_insert_with(|| start.elapsed());
+        if p.done >= 3 && !once {
+            once = true;
+            fs::write(root.join("new.txt"), "brand new").unwrap();
+            fs::write(root.join("a.txt"), "edited meanwhile").unwrap();
+            fs::create_dir(root.join("Fresh")).unwrap();
+            fs::write(root.join("Fresh/in.txt"), "inside").unwrap();
+        }
+        let up = |a: &&Action| {
+            matches!(a, Action::UploadNew { .. } | Action::UploadEdit { .. })
+        };
+        sent += p.finished.iter().filter(up).count();
+        if sent < 3 {
+            std::thread::sleep(show.max(look / 3))
+        } else {
+            drive.d().delay = Default::default()
+        }
+        true
+    }));
+    let r = e.sync().unwrap();
+    w.drive.d().delay = Default::default();
+    assert!(r.failed.is_empty(), "{r:?}");
+    same(&w);
+    r.done
+}
+
+fn went_up_meanwhile(done: &[Action]) {
     let at = |f: &dyn Fn(&Action) -> bool| done.iter().position(f).unwrap();
     let last = done
         .iter()
@@ -1005,6 +1044,22 @@ fn changes_go_up_while_a_long_download_runs() {
         ) + 10
             < last
     );
+}
+
+#[test]
+fn changes_go_up_while_a_long_download_runs() {
+    let ms = std::time::Duration::from_millis;
+    went_up_meanwhile(&save_meanwhile(4, ms(25), ms(0)));
+}
+
+/// The next small file is always there before GoSync has shown the last one.
+/// What the user saves must not wait until all of them have arrived.
+#[test]
+fn changes_go_up_while_many_small_files_arrive() {
+    let ms = std::time::Duration::from_millis;
+    for lanes in [1, 4] {
+        went_up_meanwhile(&save_meanwhile(lanes, ms(0), ms(5)));
+    }
 }
 
 #[test]

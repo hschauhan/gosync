@@ -831,22 +831,22 @@ impl<R: Remote> Engine<R> {
                     }
                     pass.settle(r.action, r.size, result)?;
                 }
-                // The next start tells about it.
-                if !up.is_empty()
+                // The next start tells about it. But a look that is due comes
+                // first: with many small files there is always a next start,
+                // and what the user just saved would wait for all of them.
+                let more = !up.is_empty()
                     || !down.is_empty()
                     || !make.is_empty()
-                    || pool.active.is_empty()
-                {
+                    || pool.active.is_empty();
+                if more && Instant::now() < look_at {
                     continue;
                 }
             }
             let shown = pool.show();
-            self.tell(
-                &mut pass,
-                &shown[0].action.clone(),
-                shown[0].size,
-                shown,
-            )?;
+            if let Some(first) = shown.first() {
+                let (action, size) = (first.action.clone(), first.size);
+                self.tell(&mut pass, &action, size, shown)?;
+            }
             if Instant::now() >= look_at {
                 // The local folder is cheap to look at, Google is asked less
                 // often.
