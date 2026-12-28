@@ -9,6 +9,7 @@ use crate::drives::Drive;
 use crate::place::{self, Place};
 use crate::settings::{Env, Settings, SignedIn};
 use crate::to_send::ToSend;
+use crate::watch::Watch;
 #[cfg(any(test, feature = "pretend", debug_assertions))]
 use gosync_core::pretend::Fake;
 use gosync_core::{
@@ -92,6 +93,9 @@ pub enum Cmd {
     #[cfg(any(test, feature = "pretend", debug_assertions))]
     #[serde(skip)]
     Demo(DemoOp),
+    /// Something is different in the folder, says the system.
+    #[serde(skip)]
+    Changed,
     #[serde(skip)]
     Quit,
 }
@@ -215,13 +219,25 @@ pub struct Step {
     pub rows: Vec<Row>,
 }
 
-/// How often to look for changes in the folder between passes.
+/// How often to look for changes in the folder between passes, if the system
+/// does not report them. If it does, not more often than this.
 const LOOK: Duration =
     Duration::from_millis(if cfg!(any(test, feature = "pretend")) {
         50
     } else {
         2000
     });
+
+/// How long to wait after a report, because one is seldom alone.
+const SOON: Duration =
+    Duration::from_millis(if cfg!(any(test, feature = "pretend")) {
+        10
+    } else {
+        300
+    });
+
+/// A look without a report, in case that one was lost.
+const SURELY: Duration = Duration::from_secs(300);
 
 /// How long a file must rest before it is uploaded.
 const CALM: Duration =
@@ -543,6 +559,7 @@ impl Worker {
             far: false,
         };
         let waiting = handle.waiting.clone();
+        let send = handle.send.clone();
         let (paused, halt) = (handle.paused.clone(), handle.halt.clone());
         let thread = Some(std::thread::spawn(move || {
             Loop {
@@ -554,6 +571,7 @@ impl Worker {
                 halt,
                 waiting,
                 wake,
+                send,
             }
             .run(drive, recv)
         }));
@@ -704,6 +722,53 @@ struct Loop {
     halt: Arc<AtomicBool>,
     waiting: Arc<AtomicU64>,
     wake: Wake,
+    /// To itself, for what the system reports.
+    send: Sender<Cmd>,
+}
+
+/// Hears of changes in the folder, where that is possible.
+#[derive(Default)]
+struct Ears {
+    watch: Option<Watch>,
+    /// A report is on its way already.
+    told: Arc<AtomicBool>,
+    /// Why it does not work, as said in the log.
+    deaf: String,
+}
+
+impl Ears {
+    fn work(&self) -> bool {
+        self.watch.as_ref().is_some_and(Watch::works)
+    }
+
+    /// Listens, or tries it again.
+    fn open(&mut self, folder: &std::path::Path, send: &Sender<Cmd>) {
+        if self.work() {
+            return;
+        }
+        self.watch = None;
+        let (send, told) = (send.clone(), self.told.clone());
+        let watch = Watch::new(folder, move || {
+            if !told.swap(true, Relaxed) {
+                let _ = send.send(Cmd::Changed);
+            }
+        });
+        match watch {
+            Ok(w) => (self.watch, self.deaf) = (Some(w), String::new()),
+            Err(e) => {
+                let why = e.to_string();
+                if why != self.deaf {
+                    eprintln!(
+                        "Changes in {} are not reported by the system ({why}). \
+                            GoSync looks for them every {} seconds.",
+                        folder.display(),
+                        LOOK.as_secs()
+                    );
+                    self.deaf = why
+                }
+            }
+        }
+    }
 }
 
 impl Loop {
@@ -750,11 +815,19 @@ impl Loop {
         };
         let mut due = Instant::now();
         let (mut seen, mut look_at) = (0, Instant::now());
+        // Looking at very many files takes a while, so there is a rest between.
+        let (mut ears, mut rested) = (Ears::default(), Instant::now());
         loop {
             if Instant::now() >= due {
                 if !self.paused.load(Relaxed) {
-                    let ready = self.view.lock().unwrap().ready;
+                    let (ready, folder) = {
+                        let v = self.view.lock().unwrap();
+                        (v.ready, v.folder.clone())
+                    };
                     if ready {
+                        // Before the pass, or a change after it would be
+                        // missed.
+                        ears.open(&folder, &self.send);
                         self.pass(&mut engine)
                     } else {
                         self.prepare(&mut engine)
@@ -780,7 +853,8 @@ impl Loop {
                 due = Instant::now() + wait;
                 drop(v);
                 seen = engine.looked;
-                look_at = Instant::now() + LOOK;
+                look_at =
+                    Instant::now() + if ears.work() { SURELY } else { LOOK };
             }
             let first = match recv.recv_timeout(
                 due.min(look_at).saturating_duration_since(Instant::now()),
@@ -792,8 +866,13 @@ impl Loop {
                         // when the next pass is due.
                         let begin = Instant::now();
                         let now = engine.peek();
-                        look_at =
+                        rested =
                             Instant::now() + LOOK.max(begin.elapsed() * 50);
+                        look_at = if ears.work() {
+                            Instant::now() + SURELY
+                        } else {
+                            rested
+                        };
                         let v = self.view.lock().unwrap();
                         if now != seen && v.ready && v.phase == Phase::Idle {
                             due = Instant::now()
@@ -806,6 +885,12 @@ impl Loop {
             };
             for c in std::iter::once(first).chain(recv.try_iter()) {
                 let planned = due;
+                if matches!(c, Cmd::Changed) {
+                    ears.told.store(false, Relaxed);
+                    let soon = Instant::now() + SOON;
+                    look_at = look_at.min(soon.max(rested));
+                    continue;
+                }
                 due = Instant::now();
                 if !matches!(c, Cmd::Sync) {
                     self.waiting.fetch_sub(1, Relaxed);
@@ -903,8 +988,9 @@ impl Loop {
                         }
                     }
                     Cmd::Quit => return,
-                    // `Handle::send` has done these.
-                    Cmd::Pause(_)
+                    // `Handle::send` has done these, and the lines above.
+                    Cmd::Changed
+                    | Cmd::Pause(_)
                     | Cmd::Every(_)
                     | Cmd::Notify(_)
                     | Cmd::Pace { .. }

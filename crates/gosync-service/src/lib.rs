@@ -39,6 +39,7 @@ pub mod to_send;
 pub mod transfer;
 pub mod tree;
 pub mod usage;
+pub mod watch;
 pub mod words;
 pub mod worker;
 
