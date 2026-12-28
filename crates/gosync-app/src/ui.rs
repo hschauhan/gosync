@@ -1346,7 +1346,7 @@ impl Gui {
             );
         });
         card(ui, |ui| {
-            heading(ui, &format!("GoSync {}", env!("CARGO_PKG_VERSION")));
+            heading(ui, &format!("GoSync {}", crate::VERSION));
             dim(ui, "By Himanshu Chauhan. Free software: MIT or Apache 2.0.");
             ui.hyperlink_to(
                 RichText::new("GoSync on GitHub").color(p.accent),

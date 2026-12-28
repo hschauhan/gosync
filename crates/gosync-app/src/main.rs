@@ -43,6 +43,7 @@ use std::sync::{Arc, OnceLock};
 
 pub const USAGE: &str = "usage: gosync [--hidden]              the window
   --hidden    start in the tray
+  --version   which version this is
 
 without a window:
   gosync login [--key FILE]             sign in, with a browser on any computer
@@ -57,12 +58,20 @@ without a window:
   gosync log                            the latest changes
   gosync logout                         sign out; synced files stay";
 
+/// For example "1.0.0-alpha.3", or "1.0.0-alpha.3, not released, 1a2b3c4".
+/// See build.rs.
+pub const VERSION: &str = env!("GOSYNC_VERSION");
+
 /// The demo is for testing GoSync, so only debug builds have it.
 const DEMO: bool = cfg!(debug_assertions);
 
 /// Opens the window, or does what the command line says.
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!("GoSync {VERSION}");
+        return Ok(());
+    }
     #[cfg(unix)]
     if let Some(code) = headless::command(&args) {
         std::process::exit(code)
@@ -235,4 +244,37 @@ fn main() -> eframe::Result {
         std::process::exit(1);
     }
     end
+}
+
+#[cfg(test)]
+mod tests {
+    /// Whoever looks at the README, the changelog or the program must find the
+    /// same version. After a release, all three move on together.
+    #[test]
+    fn everything_names_the_same_version() {
+        let version = env!("CARGO_PKG_VERSION");
+        let readme = include_str!("../../../README.md").replace('\n', " ");
+        let log = include_str!("../../../CHANGELOG.md");
+        let mut heads = log.lines().filter_map(|l| l.strip_prefix("## "));
+        let first = heads.next().expect("the changelog is empty");
+        let (name, when) = first.split_once(" (").expect("a date");
+        assert_eq!(name, version, "the first entry of the changelog");
+
+        let coming = when == "not released yet)";
+        let newest = if coming {
+            let last = heads.next().expect("a released version");
+            assert!(!last.contains("not released"), "{last}");
+            last.split_once(" (").expect("a date").0
+        } else {
+            version
+        };
+        let newest = format!("The newest release is **{newest}**.");
+        assert!(readme.contains(&newest), "the README lacks: {newest}");
+        let next = format!("`master` is the coming **{version}**");
+        assert_eq!(readme.contains(&next), coming, "in the README: {next}");
+        assert_eq!(readme.contains("`master` is the coming"), coming);
+
+        assert!(super::VERSION.starts_with(version));
+        assert_eq!(super::VERSION.contains("not released"), coming);
+    }
 }
