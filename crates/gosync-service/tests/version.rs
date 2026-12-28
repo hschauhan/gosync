@@ -24,9 +24,39 @@ fn both_programs_tell_their_version() {
                 .unwrap();
             let text = String::from_utf8(out.stdout).unwrap();
             assert!(out.status.success(), "{name} {option}");
-            assert_eq!(text, format!("{name} {}\n", env!("CARGO_PKG_VERSION")));
+            assert_eq!(text, format!("{name} {}\n", gosync_service::VERSION));
         }
     }
     // no settings, no socket, no log
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+/// Whoever looks at the README, the changelog or the program must find the
+/// same version. After a release, all three move on together.
+#[test]
+fn everything_names_the_same_version() {
+    let version = env!("CARGO_PKG_VERSION");
+    let readme = include_str!("../../../README.md").replace('\n', " ");
+    let log = include_str!("../../../CHANGELOG.md");
+    let mut heads = log.lines().filter_map(|l| l.strip_prefix("## "));
+    let first = heads.next().expect("the changelog is empty");
+    let (name, when) = first.split_once(" (").expect("a date");
+    assert_eq!(name, version, "the first entry of the changelog");
+
+    let coming = when == "not released yet)";
+    let newest = if coming {
+        let last = heads.next().expect("a released version");
+        assert!(!last.contains("not released"), "{last}");
+        last.split_once(" (").expect("a date").0
+    } else {
+        version
+    };
+    let newest = format!("The newest release is **{newest}**.");
+    assert!(readme.contains(&newest), "the README lacks: {newest}");
+    let next = format!("`master` is the coming **{version}**");
+    assert_eq!(readme.contains(&next), coming, "in the README: {next}");
+    assert_eq!(readme.contains("`master` is the coming"), coming);
+
+    assert!(gosync_service::VERSION.starts_with(version));
+    assert_eq!(gosync_service::VERSION.contains("not released"), coming);
 }

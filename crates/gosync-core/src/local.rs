@@ -51,7 +51,7 @@ const OTHER_DISK: &str = "another drive is mounted here, so it is not synced";
 /// Which disk something is on. A folder on another one than the folder above it
 /// is empty as soon as that disk is unplugged, and that must not look as if
 /// somebody had deleted everything in it.
-fn disk(path: &Path, m: &Metadata) -> u64 {
+pub fn disk(path: &Path, m: &Metadata) -> u64 {
     #[cfg(any(feature = "pretend", debug_assertions))]
     if PLUGGED.with_borrow(|all| all.iter().any(|d| path.starts_with(d))) {
         return u64::MAX;

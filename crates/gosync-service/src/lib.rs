@@ -44,11 +44,13 @@ pub mod words;
 pub mod worker;
 
 /// Of the installed programs. The running gosyncd can still be an older one,
-/// see `control::Status::version`.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// see `control::Status::version`. For example "1.0.0-alpha.3", or before its
+/// release "1.0.0-alpha.3, not released, 1a2b3c4", see build.rs.
+pub const VERSION: &str = env!("GOSYNC_VERSION");
 
 pub const USAGE: &str = "usage: gosync [--hidden]              the window
   --hidden    start in the tray
+  --version   which version this is
 
 without a window:
   gosync login [--key FILE]             sign in, with a browser on any computer
