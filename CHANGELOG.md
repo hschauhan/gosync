@@ -2,23 +2,29 @@
 
 Two things about each release: what's new, and what's fixed.
 
-## 1.0.0-alpha.3 (not released yet)
+## Not released yet
 
 ### What's new
 
-- `gosync --version` and the settings show which version it is. If it isn't
-  released yet, they say so, and name the commit it was built from.
+- **GoSync works in the background.** A new program, `gosyncd`, does the
+  syncing. The window and the terminal only talk to it, so you can close them
+  and the sync goes on. To stop it, choose "Stop syncing" or run `gosync stop`.
+- **It starts with the computer**, also before anybody has signed in to the
+  desktop. On FreeBSD it is a normal service: `sysrc gosyncd_enable=YES`, then
+  `service gosyncd start`. After an update: `service gosyncd restart`.
+- **A package for servers**, without graphics libraries (#73).
+- **The setup asks one question at a time**, in the window and in the terminal.
+  Nothing is chosen for you.
+- **It asks before syncing into a folder that has files in it.**
+- **It asks before the change from "Download only" to "Both ways"**, and shows
+  what would go to Drive: new, changed, moved and deleted files. Before, all of
+  that was sent at once.
+- `gosync status` shows the storage used on Drive, and the version.
 
 ### What's fixed
 
-- Unplugging a drive that is mounted inside the synced folder deleted its files
-  on Google Drive. Folders on another drive are not synced any more, and GoSync
-  tells you so (#79). If you have such a folder, plug the drive in before you
-  start this version for the first time.
 - A click on "Sync now" could pause GoSync by accident, because another button
   moved into its place when a sync started by itself (#78).
-- A file that you saved while many small files were being downloaded was only
-  uploaded after the last of them (#80).
 
 ## 1.0.0-alpha.2 (2026-12-27)
 
