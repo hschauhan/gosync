@@ -19,6 +19,9 @@ Two things about each release: what's new, and what's fixed.
 - **It asks before the change from "Download only" to "Both ways"**, and shows
   what would go to Drive: new, changed, moved and deleted files. Before, all of
   that was sent at once.
+- **Changes in your folder are noticed at once**, because the system reports them
+  (FreeBSD 15 and Linux). GoSync no longer looks at every file again and again,
+  which saves battery. A regular look stays, in case a report is lost.
 - `gosync status` shows the storage used on Drive, and the version.
 
 ### What's fixed
