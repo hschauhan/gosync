@@ -1568,7 +1568,14 @@ mod tests {
 
         /// Clicks on it as soon as it is there.
         fn click(&mut self, label: &str) {
-            self.draw_until(label, |a| a.h.query_by_label(label).is_some());
+            // Some buttons are not there during a pass.
+            let start = Instant::now();
+            while self.h.query_by_label(label).is_none()
+                && start.elapsed().as_secs() < 20
+            {
+                std::thread::sleep(Duration::from_millis(5));
+                self.h.run_steps(1);
+            }
             self.h.get_by_label(label).click();
             self.h.run_steps(3);
         }

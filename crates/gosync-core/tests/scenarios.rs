@@ -1325,3 +1325,37 @@ fn downloads_are_not_read_again() {
         "everything is read after an update"
     );
 }
+
+/// The list has to be there quickly, also for very many changes.
+#[test]
+#[ignore = "only to measure"]
+fn many_changes_are_listed_quickly() {
+    let w = World::new();
+    for i in 0..4_000 {
+        w.write(&format!("old {}/{i}.txt", i % 200), &format!("text {i}"));
+    }
+    let begin = std::time::Instant::now();
+    sync(&w);
+    println!("synced in {:?}", begin.elapsed());
+    // Moved one by one, renamed as whole folders, deleted, and new.
+    for i in 0..600 {
+        let from = w.at(&format!("old {}/{i}.txt", i % 200));
+        w.write("moved/x", "");
+        fs::rename(from, w.at(&format!("moved/{i}.txt"))).unwrap();
+    }
+    for i in 0..50 {
+        fs::rename(w.at(&format!("old {i}")), w.at(&format!("new {i}")))
+            .unwrap();
+    }
+    for i in 60..80 {
+        fs::remove_dir_all(w.at(&format!("old {i}"))).unwrap();
+    }
+    for i in 0..2_000 {
+        w.write(&format!("fresh {}/{i}.txt", i % 100), &format!("new {i}"));
+    }
+    let mut e = w.engine();
+    e.options.mode = Mode::DownloadOnly;
+    let begin = std::time::Instant::now();
+    let list = e.unsent().unwrap();
+    println!("{} changes in {:?}", list.len(), begin.elapsed());
+}
