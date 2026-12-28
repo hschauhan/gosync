@@ -1193,8 +1193,34 @@ impl<R: Remote> Engine<R> {
 
     /// Reads the record and scans the local folder.
     fn look(&mut self) -> Result<Now> {
-        let base = self.store.base()?;
+        let mut base = self.store.base()?;
         let mirror = self.store.remote()?;
+        self.looked = self.peek();
+        self.looking.read();
+        let local =
+            local::scan(&self.root, &base, &mut self.cache, &self.looking)?;
+        // Another disk is in the way now. When it is gone again, the folder may
+        // be empty. Without a record that is no deletion: what is on Drive is
+        // downloaded.
+        let hidden = |p: &str| {
+            let below = |d: &String| {
+                p.strip_prefix(d.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+            };
+            local.disks.iter().any(below)
+        };
+        let gone: Vec<String> = base
+            .by_path
+            .values()
+            .filter(|b| hidden(&b.path))
+            .map(|b| b.id.clone())
+            .collect();
+        if !gone.is_empty() {
+            for id in &gone {
+                self.store.forget(id)?
+            }
+            base = self.store.base()?
+        }
         let view = RemoteView::build(
             &mirror,
             &self.root_id,
@@ -1202,10 +1228,6 @@ impl<R: Remote> Engine<R> {
             self.options.names,
             &self.options.picks,
         );
-        self.looked = self.peek();
-        self.looking.read();
-        let local =
-            local::scan(&self.root, &base, &mut self.cache, &self.looking)?;
         // Files that had to be read again but are the same as before: remember
         // that, so the next scan can trust their size and time.
         self.store.confirm(base.by_path.values().filter_map(|b| {

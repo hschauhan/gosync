@@ -21,6 +21,8 @@ tens of thousands of files, but hardly anybody has tried it yet. So please start
 with "Download only", and [report](https://github.com/hschauhan/gosync/issues)
 what goes wrong. There is [no warranty](#no-warranty-and-license).
 
+What's new and what's fixed in each version is in the [changelog](CHANGELOG.md).
+
 ## Install it
 
 **The easy way:** download the package for your system from the
@@ -143,6 +145,8 @@ These work while the window is open too:
 - After an upload, Drive's checksum is compared with the file. If it differs, the file is sent again.
 - Deleting more than 10 items and a fifth of everything waits for approval.
 - If the synced folder is missing or its disk is not mounted, nothing happens.
+- A folder inside it that is on another drive is not synced, and neither are links.
+  So nothing is deleted on Drive when that drive is unplugged.
 - Before the first sync it asks whether to only download, which never changes anything on Drive.
 
 One gap cannot be closed fully: Drive has no "replace only if unchanged". If a file

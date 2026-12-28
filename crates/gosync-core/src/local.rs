@@ -41,6 +41,41 @@ pub struct Local {
     /// Paths that could not be read, or are not plain files. Nothing at or
     /// below them is touched, and they never count as deleted.
     pub unreadable: BTreeMap<String, String>,
+    /// Folders where another disk is mounted. They are in `unreadable` too.
+    pub disks: Vec<String>,
+}
+
+/// Shown for such a folder.
+const OTHER_DISK: &str = "another drive is mounted here, so it is not synced";
+
+/// Which disk something is on. A folder on another one than the folder above it
+/// is empty as soon as that disk is unplugged, and that must not look as if
+/// somebody had deleted everything in it.
+fn disk(path: &Path, m: &Metadata) -> u64 {
+    #[cfg(any(feature = "pretend", debug_assertions))]
+    if PLUGGED.with_borrow(|all| all.iter().any(|d| path.starts_with(d))) {
+        return u64::MAX;
+    }
+    let _ = path;
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::dev(m);
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        0
+    }
+}
+
+#[cfg(any(feature = "pretend", debug_assertions))]
+thread_local! {
+    /// Folders that count as other disks on this thread, for tests.
+    pub static PLUGGED: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(vec![]) };
+}
+
+/// The disk of the synced folder itself.
+fn own_disk(root: &Path) -> io::Result<u64> {
+    Ok(disk(root, &fs::metadata(root)?))
 }
 
 /// Hashes of files that are not in the base, kept between scans.
@@ -168,7 +203,12 @@ impl Looking {
 /// than a scan.
 pub fn fingerprint(root: &Path) -> u64 {
     /// One folder, and everything below it.
-    fn walk(dir: &Path, top: bool, h: &mut impl std::hash::Hasher) {
+    fn walk(
+        dir: &Path,
+        top: bool,
+        own: Option<u64>,
+        h: &mut impl std::hash::Hasher,
+    ) {
         use std::hash::Hash;
         let Ok(list) = fs::read_dir(dir) else { return };
         for e in list.flatten() {
@@ -179,7 +219,11 @@ pub fn fingerprint(root: &Path) -> u64 {
             let Ok(m) = e.metadata() else { continue }; // does not follow links
             (&name, m.is_dir()).hash(h);
             if m.is_dir() {
-                walk(&e.path(), false, h)
+                let same = own == Some(disk(&e.path(), &m));
+                same.hash(h);
+                if same {
+                    walk(&e.path(), false, own, h)
+                }
             } else {
                 (m.len(), mtime_ns(&m), touched_ns(&m)).hash(h)
             }
@@ -187,7 +231,7 @@ pub fn fingerprint(root: &Path) -> u64 {
         }
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    walk(root, true, &mut h);
+    walk(root, true, own_disk(root).ok(), &mut h);
     std::hash::Hasher::finish(&h)
 }
 
@@ -200,7 +244,8 @@ pub fn scan(
     looking: &Looking,
 ) -> io::Result<Local> {
     let mut out = Local::default();
-    walk(root, "", base, cache, looking, &mut out)?;
+    let own = own_disk(root)?;
+    walk(root, "", own, base, cache, looking, &mut out)?;
     cache.retain(|p, _| out.entries.contains_key(p));
     Ok(out)
 }
@@ -208,6 +253,7 @@ pub fn scan(
 fn walk(
     root: &Path,
     rel: &str,
+    own: u64,
     base: &Base,
     cache: &mut HashCache,
     looking: &Looking,
@@ -237,7 +283,10 @@ fn walk(
         // Only now: UFS may write down the time of a change when it is asked
         // for it. The file is read after this, so nothing is missed.
         let checked_ns = now_ns();
-        if meta.is_dir() {
+        if meta.is_dir() && disk(&item.path(), &meta) != own {
+            out.unreadable.insert(path.clone(), OTHER_DISK.into());
+            out.disks.push(path);
+        } else if meta.is_dir() {
             out.entries.insert(
                 path.clone(),
                 LocalEntry {
@@ -248,7 +297,7 @@ fn walk(
                     checked_ns,
                 },
             );
-            if let Err(e) = walk(root, &path, base, cache, looking, out) {
+            if let Err(e) = walk(root, &path, own, base, cache, looking, out) {
                 out.unreadable.insert(path, e.to_string());
             }
         } else if meta.is_file() {
