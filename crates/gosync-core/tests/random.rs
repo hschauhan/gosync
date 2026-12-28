@@ -9,7 +9,9 @@
 //! GOSYNC_SEED repeats a single one.
 mod common;
 use common::*;
-use gosync_core::{Deletes, Kind, RemoteError, SyncError};
+use gosync_core::{
+    unsent, Deletes, Kind, Mode, RemoteError, Rules, Sends, SyncError,
+};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -413,4 +415,153 @@ fn nothing_is_lost_and_both_sides_agree() {
         c.load(Relaxed),
         o.load(Relaxed)
     );
+}
+
+/// Changes on both sides while it only downloads. Then Drive must become
+/// exactly what the list has said, no more and no less.
+fn switch(seed: u64) -> usize {
+    use gosync_core::{BothChanged::*, OneSide::*};
+    let mut r = Rng(seed);
+    let rules = Rules {
+        both_changed: [KeepBoth, Newest, Drive, Here][r.below(4)],
+        deleted_here: [DeleteToo, BringBack][r.below(2)],
+        deleted_on_drive: [DeleteToo, BringBack][r.below(2)],
+    };
+    let (w, mut wr) = (World::new(), Written::default());
+    let mut story = vec![format!("{rules:?}")];
+    for _ in 0..12 {
+        story.push(drive_op(&mut w.drive.d(), &mut r, &mut wr, false));
+    }
+    let picks = if seed % 2 == 1 {
+        choose(&w.drive.d(), &mut r)
+    } else {
+        Default::default()
+    };
+    story.push(format!("{picks:?}"));
+    let calm = |mode, w: &World, story: &mut Vec<String>| {
+        for _ in 0..8 {
+            let mut e = w.engine();
+            e.options.deletes = Deletes::Allow;
+            (e.options.rules, e.options.mode) = (rules, mode);
+            e.options.picks = picks.clone();
+            let rep = e.sync().unwrap();
+            story.push(format!("{mode:?} {rep:?}"));
+            if rep.done.is_empty() && rep.failed.is_empty() {
+                return;
+            }
+        }
+        panic!("seed {seed}: does not settle {story:#?}")
+    };
+    calm(Mode::TwoWay, &w, &mut story);
+    for _ in 0..1 + r.below(3) {
+        for _ in 0..r.below(9) {
+            story.push(if r.one_in(3) {
+                drive_op(&mut w.drive.d(), &mut r, &mut wr, false)
+            } else {
+                local_op(&w.folder(), &mut r, &mut wr)
+            });
+        }
+        calm(Mode::DownloadOnly, &w, &mut story);
+    }
+    let writes = w.drive.d().writes;
+    let mut want = w.drive.d().tree();
+    let mut e = w.engine();
+    e.options.rules = rules;
+    e.options.picks = picks.clone();
+    e.options.mode = Mode::DownloadOnly;
+    let list = e.unsent().unwrap();
+    assert_eq!(unsent::number(&list), unsent::number(&e.unsent().unwrap()));
+    assert_eq!(
+        w.drive.d().writes,
+        writes,
+        "seed {seed}: something was sent"
+    );
+    drop(e);
+    story.push(format!("LIST {list:#?}"));
+    let here = w.tree();
+    // First what was moved: the other paths are the ones after that.
+    for u in list.iter().filter(|u| u.what == Sends::Moved) {
+        let from = u.from.as_ref().unwrap();
+        want = want
+            .into_iter()
+            .map(|(p, text)| match p.strip_prefix(from.as_str()) {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                    (format!("{}{rest}", u.path), text)
+                }
+                _ => (p, text),
+            })
+            .collect();
+    }
+    calm(Mode::TwoWay, &w, &mut story);
+    let got = w.drive.d().tree();
+    for u in &list {
+        match u.what {
+            Sends::Moved => {}
+            Sends::Deleted => {
+                want.remove(&u.path);
+            }
+            _ => {
+                let text = here.get(&u.path).unwrap_or_else(|| {
+                    panic!("seed {seed}: {u:?} is not here {story:#?}")
+                });
+                // Drive has another one there, so this one gets a new name.
+                let stem = u.path.trim_end_matches(".txt");
+                let name = got
+                    .iter()
+                    .filter(|_| u.conflict && want.contains_key(&u.path))
+                    .find(|(p, t)| {
+                        *t == text && p.starts_with(&format!("{stem} (conf"))
+                    })
+                    .map_or(&u.path, |(p, _)| p);
+                want.insert(name.clone(), text.clone());
+            }
+        }
+    }
+    // Folders come and go with their files, except for the empty ones.
+    let files = |t: &std::collections::BTreeMap<String, Option<String>>| {
+        let mut t = t.clone();
+        t.retain(|_, text| text.is_some());
+        t
+    };
+    let empty = list.iter().filter(|u| u.what == Sends::Folder);
+    if files(&got) != files(&want)
+        || !empty.clone().all(|u| got.contains_key(&u.path))
+        || (list.is_empty() && w.drive.d().writes != writes)
+    {
+        for s in &story {
+            println!("{s}")
+        }
+        panic!("seed {seed}\nsaid:  {want:?}\nDrive: {got:?}")
+    }
+    list.len()
+}
+
+#[test]
+fn the_list_of_changes_is_what_drive_gets() {
+    let env =
+        |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+    if let Some(s) = env("GOSYNC_SEED") {
+        switch(s);
+        return;
+    }
+    let (first, runs) = (
+        env("GOSYNC_FIRST").unwrap_or(0),
+        env("GOSYNC_RUNS").unwrap_or(300),
+    );
+    let next = std::sync::atomic::AtomicU64::new(first);
+    let all = std::sync::atomic::AtomicUsize::new(0);
+    use std::sync::atomic::Ordering::Relaxed;
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get())
+        {
+            s.spawn(|| loop {
+                let seed = next.fetch_add(1, Relaxed);
+                if seed >= first + runs {
+                    return;
+                }
+                all.fetch_add(switch(seed), Relaxed);
+            });
+        }
+    });
+    println!("{runs} runs, {} changes", all.load(Relaxed));
 }
