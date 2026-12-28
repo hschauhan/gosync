@@ -1525,9 +1525,29 @@ mod tests {
             self.h.run_steps(3);
         }
 
+        /// Draws until this is true. A sync may start or end at any time, and
+        /// the window changes with it.
+        fn draw_until(&mut self, what: &str, ok: impl Fn(&App) -> bool) {
+            let start = Instant::now();
+            while !ok(self) {
+                assert!(
+                    start.elapsed().as_secs() < 20,
+                    "waited too long: {what}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+                self.h.run_steps(1);
+            }
+        }
+
+        /// Clicks on it as soon as it is there.
         fn click(&mut self, label: &str) {
+            self.draw_until(label, |a| a.h.query_by_label(label).is_some());
             self.h.get_by_label(label).click();
             self.h.run_steps(3);
+        }
+
+        fn shows(&mut self, label: &str) {
+            self.draw_until(label, |a| a.sees(label))
         }
 
         fn sees(&self, label: &str) -> bool {
@@ -1574,7 +1594,7 @@ mod tests {
         let mut a = app();
         a.click("Delete a lot");
         a.wait("question", |v| !v.held.is_empty());
-        assert!(a.sees("Waiting for your decision"));
+        a.shows("Waiting for your decision");
         assert_eq!(a.files(), 24);
         a.click("Bring them back");
         a.wait("answer", |v| v.held.is_empty());
@@ -1638,6 +1658,9 @@ mod tests {
             a.h.state().w().pause(false);
             a.h.state().w().view().phase = Phase::Idle;
             a.h.run_steps(1);
+            if a.h.state().syncing.0 {
+                return false; // a real sync came in between
+            }
             let begin = Instant::now();
             press(&mut a);
             begin.elapsed() < STEADY
@@ -1700,16 +1723,16 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.what, Action::KeepBoth { .. }))
         });
-        assert!(a.sees("Changed on both sides"));
+        a.shows("Changed on both sides");
         a.click("Lose connection");
         a.wait("offline", |v| v.phase == Phase::Offline);
-        assert!(a.sees("No connection"));
+        a.shows("No connection");
         a.click("Reconnect");
         a.wait("online", |v| v.phase == Phase::Idle);
         a.h.run_steps(1);
         std::thread::sleep(STEADY);
         a.click("Pause");
-        assert!(a.sees("Nothing is synced until you resume"));
+        a.shows("Nothing is synced until you resume");
         a.click("Add files on Drive");
         std::thread::sleep(Duration::from_millis(100));
         let before = a.files();
@@ -1722,7 +1745,7 @@ mod tests {
     fn limits_can_be_set_in_the_settings() {
         let mut a = app();
         a.click("Settings");
-        assert!(a.sees("Downloads at the same time"));
+        a.shows("Downloads at the same time");
         for name in ["Download limit", "Upload limit"] {
             a.h.get_by_role_and_label(Role::ComboBox, name).click();
             a.h.run_steps(3);
@@ -1759,7 +1782,7 @@ mod tests {
         a.click("Status");
         a.click("Sync now");
         a.wait("not sent", |v| v.not_sent == 1);
-        assert!(a.sees("1 change here not sent"));
+        a.shows("1 change here not sent");
         assert_eq!(a.h.state().w().view().files, 24);
     }
 
@@ -1850,9 +1873,9 @@ mod tests {
             Gui::new(e.clone(), Arc::new(|| {}), std::sync::mpsc::channel().1),
             dir,
         );
-        assert!(a.sees("NO WARRANTY"));
+        a.shows("NO WARRANTY");
         a.click("Sign in with Google"); // no key in this build: the guide opens
-        assert!(a.sees("Get your free key from Google"));
+        a.shows("Get your free key from Google");
         std::fs::write(
             a.dir.path().join("Downloads/client_secret_1.json"),
             r#"{"installed": {
@@ -1867,11 +1890,11 @@ mod tests {
         a.click("Up one folder");
         assert_eq!(a.h.state().chooser.as_ref().unwrap().dir(), a.dir.path());
         a.click("Cancel");
-        assert!(a.sees("Use this key"));
+        a.shows("Use this key");
         a.click("Choose a file");
         a.click("client_secret_1.json");
         a.until("Drive is off", |g| g.drive_off.is_some());
-        assert!(a.sees("Switch on Google Drive"));
+        a.shows("Switch on Google Drive");
         a.click("Open Google's page");
         a.h.run_steps(5);
         assert!(a.sees("Click \"Enable\" on Google's page"));
@@ -1880,12 +1903,12 @@ mod tests {
         a.until("folders", |g| {
             g.worker.is_some() && !g.w().view().folders.is_empty()
         });
-        assert!(a.sees("test@example.com"));
+        a.shows("test@example.com");
         assert!(!e.folder.exists(), "nothing happens before Start");
-        assert!(a.sees("NO WARRANTY"));
+        a.shows("NO WARRANTY");
         // only a folder inside an unticked one
         a.click("Everything");
-        assert!(a.sees("Tick what you want to sync"));
+        a.shows("Tick what you want to sync");
         a.click("Inner");
         a.answer("Download only");
         a.click("Start");
@@ -1954,7 +1977,7 @@ mod tests {
         a.click("Sign out");
         a.click("Yes, sign out");
         a.until("signed out", |g| g.closing.is_none());
-        assert!(a.sees("Your Google Drive, on this computer"));
+        a.shows("Your Google Drive, on this computer");
         assert!(
             s.state.lock().unwrap().revoked
                 && e.load_account().is_none()
@@ -1975,7 +1998,7 @@ mod tests {
             Gui::new(e, Arc::new(|| {}), std::sync::mpsc::channel().1),
             dir,
         );
-        assert!(a.sees("NO WARRANTY"));
+        a.shows("NO WARRANTY");
         a.click("License: MIT or Apache 2.0");
         let opened = opened.lock().unwrap();
         assert_eq!(
@@ -2022,7 +2045,7 @@ mod tests {
         let (file, text) = key("new");
         std::fs::write(&file, &text[..30]).unwrap();
         a.h.run_steps(5);
-        assert!(a.sees("Waiting for the download"));
+        a.shows("Waiting for the download");
         assert_eq!(a.h.state().problem, "");
         std::fs::write(&file, text).unwrap();
         a.until("folders", |g| {
@@ -2088,16 +2111,16 @@ mod tests {
             dir,
         );
         a.click("Sign in with Google");
-        assert!(a.sees("Use right-project"));
+        a.shows("Use right-project");
         a.click("Use wrong-project");
         a.until("the browser", |_| !opened.lock().unwrap().is_empty());
         last("default ");
-        assert!(a.sees("Sign in on Google's page"));
+        a.shows("Sign in on Google's page");
 
         // out of the sign-in and to the other key
         a.click("Use another key");
         assert!(a.h.state().signing.is_none());
-        assert!(a.sees("used last time"));
+        a.shows("used last time");
         let before = opened.lock().unwrap().len();
         a.click("Use right-project");
         a.until("the browser again", |_| {
@@ -2130,9 +2153,9 @@ mod tests {
         a.h.state().w().view().phase = Phase::SignedOut;
         a.h.run_steps(3);
         a.click("Use another key");
-        assert!(a.sees("Get your free key from Google"));
+        a.shows("Get your free key from Google");
         a.click("Back");
-        assert!(a.sees("Account"));
+        a.shows("Account");
     }
 
     #[test]
@@ -2168,7 +2191,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(150))
         }
         a.h.run_steps(3);
-        assert!(a.sees("Please sign in again"));
+        a.shows("Please sign in again");
         s.state.lock().unwrap().revoked = false;
         s.state.lock().unwrap().token_uses = u32::MAX;
         a.click("Sign in");
