@@ -82,7 +82,7 @@ pub(crate) struct Paper<'a> {
     pub names: NameRules,
     pub picks: &'a Picks,
     pub rules: Rules,
-    /// Files that get a new name, and the one they have now.
+    /// What gets a new name, and the one it has now.
     pub renamed: HashMap<String, String>,
 }
 
@@ -195,6 +195,19 @@ impl Paper<'_> {
         self.agree(id, path, is_dir);
     }
 
+    /// The path that the user sees now, if it, or a folder above it, gets a new
+    /// name before it is sent.
+    fn name_now(&self, path: &str) -> Option<String> {
+        let mut top = path;
+        while !top.is_empty() {
+            if let Some(now) = self.renamed.get(top) {
+                return Some(format!("{now}{}", &path[top.len()..]));
+            }
+            top = parent(top)
+        }
+        None
+    }
+
     /// One step. Returns what it does on Drive.
     fn carry_out(&mut self, a: Action) -> Option<Unsent> {
         use Action::*;
@@ -242,7 +255,11 @@ impl Paper<'_> {
             }
             MakeRemoteFolder { path } => {
                 self.send(&new_id(&path), &path, Kind::Folder)?;
-                return Some(of(self, Sends::Folder, &path));
+                let mut u = of(self, Sends::Folder, &path);
+                if let Some(now) = self.name_now(&path) {
+                    u.path = now
+                }
+                return Some(u);
             }
             MoveRemote { id, to } => {
                 let from = self.base.path_of.get(&id)?.clone();
@@ -261,8 +278,8 @@ impl Paper<'_> {
                 self.send(&new_id(&path), &path, Kind::File)?;
                 let mut u = of(self, Sends::New, &path);
                 u.conflict = name(&path).contains(" (conflict ");
-                if let Some(now) = self.renamed.remove(&path) {
-                    u.path = now
+                if let Some(now) = self.name_now(&path) {
+                    (u.path, u.conflict) = (now, true)
                 }
                 return Some(u);
             }

@@ -417,6 +417,16 @@ fn nothing_is_lost_and_both_sides_agree() {
     );
 }
 
+/// The path without the names that a conflict has given.
+fn plain(path: &str) -> String {
+    let mut s = path.to_string();
+    while let Some(i) = s.find(" (conflict ") {
+        let end = i + s[i..].find(')').unwrap() + 1;
+        s.replace_range(i..end, "")
+    }
+    s
+}
+
 /// Changes on both sides while it only downloads. Then Drive must become
 /// exactly what the list has said, no more and no less.
 fn switch(seed: u64) -> usize {
@@ -493,7 +503,8 @@ fn switch(seed: u64) -> usize {
             .collect();
     }
     // Sometimes it is killed in the middle of sending.
-    if r.one_in(2) {
+    let killed = r.one_in(2);
+    if killed {
         let mut left = r.below(12);
         let mut e = w.engine();
         e.options.deletes = Deletes::Allow;
@@ -516,14 +527,12 @@ fn switch(seed: u64) -> usize {
                 let text = here.get(&u.path).unwrap_or_else(|| {
                     panic!("seed {seed}: {u:?} is not here {story:#?}")
                 });
-                // Drive has another one there, so this one gets a new name.
-                let stem = u.path.trim_end_matches(".txt");
+                // Drive has another one there, so this one, or a folder above
+                // it, gets a new name.
                 let name = got
                     .iter()
-                    .filter(|_| u.conflict && want.contains_key(&u.path))
-                    .find(|(p, t)| {
-                        *t == text && p.starts_with(&format!("{stem} (conf"))
-                    })
+                    .filter(|_| u.conflict && got.get(&u.path) != Some(text))
+                    .find(|(p, t)| *t == text && plain(p) == u.path)
                     .map_or(&u.path, |(p, _)| p);
                 want.insert(name.clone(), text.clone());
             }
@@ -535,6 +544,13 @@ fn switch(seed: u64) -> usize {
         t.retain(|_, text| text.is_some());
         t
     };
+    let mut got = got;
+    if killed {
+        // Killed after a move, but before that was noted: what it was in sync
+        // with is unknown then, so both versions are kept. One more copy is
+        // fine, a missing file never.
+        got.retain(|p, _| want.contains_key(p) || !p.contains(" (conflict "))
+    }
     let empty = list.iter().filter(|u| u.what == Sends::Folder);
     if files(&got) != files(&want)
         || !empty.clone().all(|u| got.contains_key(&u.path))
