@@ -128,7 +128,10 @@ impl Scene {
             Scene::Sending => {
                 view.synced_at = Some(ago(40));
                 view.two_way = false;
-                view.to_send = Some(ToSend::new(&to_send(), false));
+                view.to_send = Some(ToSend {
+                    asked: 1,
+                    ..ToSend::new(&to_send(), false)
+                });
             }
             Scene::Asking => {
                 view.synced_at = Some(ago(40));

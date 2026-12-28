@@ -26,6 +26,9 @@ pub struct Line {
 pub struct ToSend {
     /// The answer has to name this list. For another one it does not count.
     pub seen: u64,
+    /// Counts the questions. One that is asked again is a new one, also with
+    /// the same list.
+    pub asked: usize,
     pub lines: Vec<Line>,
     /// What happens, and to which path. The most important ones first.
     pub paths: Vec<(String, String)>,
@@ -109,6 +112,7 @@ impl ToSend {
         );
         ToSend {
             seen: number(list),
+            asked: 0,
             lines,
             paths: list
                 .iter()
