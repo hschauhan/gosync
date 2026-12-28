@@ -5,7 +5,7 @@
 //! pretend Drive, with trouble on request.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use gosync_core::pretend::Fake;
+use gosync_core::pretend::{Fake, Sum};
 use gosync_core::{Kind, Remote, RemoteFile};
 use gosync_google::Endpoints;
 use serde_json::{json, Value};
@@ -24,6 +24,9 @@ struct Upload {
     new: bool,
     size: u64,
     got: Vec<u8>,
+    /// Of a huge one, only the checksum is kept, and how much has come.
+    sum: Sum,
+    come: u64,
     done: Option<RemoteFile>,
 }
 
@@ -43,6 +46,9 @@ pub struct State {
     /// Accept a sign-in token for this many requests, then ask for a new one.
     pub token_uses: u32,
     pub hits: Vec<String>,
+    /// Files that nobody has room for, and their size. What is in them comes
+    /// from `stuff`.
+    pub huge: HashMap<String, u64>,
     /// Items on one page of a list. 0: very few, so that there are many pages.
     pub page: usize,
     tokens: HashMap<String, u32>,
@@ -71,7 +77,38 @@ enum Reply {
     Json(u16, Value),
     Bytes(u16, Vec<u8>, Vec<(String, String)>),
     Cut(Vec<u8>),
+    /// A huge file, from here on.
+    Huge(u64, u64),
     Nothing,
+}
+
+/// From this size on, an upload is not kept.
+const HUGE: u64 = 1 << 30;
+
+/// What is in a huge file at this place, a multiple of 8. It is different
+/// everywhere, so that nothing can be missing or stand at a wrong place.
+pub fn stuff(at: u64, buf: &mut [u8]) {
+    for (i, b) in buf.chunks_mut(8).enumerate() {
+        let n = at / 8 + i as u64;
+        let x = (n ^ (n >> 7)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        b.copy_from_slice(&x.to_le_bytes()[..b.len()])
+    }
+}
+
+/// Calls this with everything in a huge file, from a place on, piece by piece.
+/// False: enough.
+pub fn all_stuff(from: u64, size: u64, mut f: impl FnMut(&[u8]) -> bool) {
+    let mut buf = vec![0; 1 << 20];
+    let mut at = from / 8 * 8;
+    while at < size {
+        stuff(at, &mut buf);
+        let end = (size - at).min(buf.len() as u64) as usize;
+        let skip = from.saturating_sub(at) as usize;
+        if !f(&buf[skip..end]) {
+            return;
+        }
+        at += buf.len() as u64
+    }
 }
 
 /// Undoes the encoding of URLs.
@@ -212,6 +249,23 @@ impl Server {
         let mut c = c;
         let (status, body, extra, claim) = match reply {
             Reply::Nothing => return,
+            Reply::Huge(from, size) => {
+                let status = if from == 0 { 200 } else { 206 };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\
+                        Connection: close\r\n\r\n",
+                    size - from
+                );
+                let mut fine = c.write_all(head.as_bytes()).is_ok();
+                all_stuff(from, size, |b| {
+                    fine = fine && c.write_all(b).is_ok();
+                    if fine {
+                        self.drive.d().sent += b.len()
+                    }
+                    fine
+                });
+                return;
+            }
             Reply::Json(s, v) => {
                 let b = v.to_string().into_bytes();
                 let n = b.len();
@@ -369,6 +423,8 @@ impl Server {
                     new,
                     size,
                     got: vec![],
+                    sum: Sum::default(),
+                    come: 0,
                     done: None,
                 },
             );
@@ -514,13 +570,16 @@ impl Server {
                 if r.q.get("alt").is_none() {
                     return Reply::Json(200, item(&d.get(id).unwrap()));
                 }
-                let data = self.drive.d().items[id].1.clone();
                 let from = r.head.get("range").and_then(|x| {
                     x.strip_prefix("bytes=")?
                         .strip_suffix('-')?
                         .parse::<usize>()
                         .ok()
                 });
+                if let Some(size) = st.huge.get(id) {
+                    return Reply::Huge(from.unwrap_or(0) as u64, *size);
+                }
+                let data = self.drive.d().items[id].1.clone();
                 self.drive.d().sent +=
                     data.len().saturating_sub(from.unwrap_or(0));
                 match from {
@@ -549,25 +608,30 @@ impl Server {
             let (a, b) = span
                 .split_once('-')
                 .map(|(a, b)| {
-                    (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())
+                    (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap())
                 })
                 .unwrap();
             assert_eq!(
                 (a, b + 1 - a),
-                (u.got.len(), r.body.len()),
+                (u.come, r.body.len() as u64),
                 "pieces must follow each other"
             );
-            assert!((b + 1) as u64 == u.size || r.body.len() % 262_144 == 0);
+            assert!(b + 1 == u.size || r.body.len() % 262_144 == 0);
             let take = if partial {
                 r.body.len() / 2 / 262_144 * 262_144
             } else {
                 r.body.len()
             };
-            u.got.extend(&r.body[..take]);
+            u.come += take as u64;
+            if u.size < HUGE {
+                u.got.extend(&r.body[..take]);
+            } else {
+                u.sum.add(&r.body[..take])
+            }
         }
-        if u.got.len() as u64 == u.size {
+        if u.come == u.size {
             let mut d = self.drive.d();
-            let f = if u.new {
+            let mut f = if u.new {
                 d.put(
                     &u.id,
                     u.meta["parents"][0].as_str().unwrap(),
@@ -578,13 +642,19 @@ impl Server {
             } else {
                 d.edit(&u.id, &u.got)
             };
+            if u.size >= HUGE {
+                let sum = u.sum.text();
+                let own = &mut d.items.get_mut(&u.id).unwrap().0;
+                (own.size, own.md5) = (u.size, Some(sum));
+                f = own.clone()
+            }
             u.done = Some(f.clone());
             return Reply::Json(200, item(&f));
         }
-        let h = if u.got.is_empty() {
+        let h = if u.come == 0 {
             vec![]
         } else {
-            vec![("Range".into(), format!("bytes=0-{}", u.got.len() - 1))]
+            vec![("Range".into(), format!("bytes=0-{}", u.come - 1))]
         };
         Reply::Bytes(308, vec![], h)
     }

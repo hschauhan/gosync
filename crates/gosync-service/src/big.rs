@@ -11,8 +11,9 @@
 //! it gets hot, where the system tells its temperature.
 
 use crate::link::call;
-use crate::server::Server;
+use crate::server::{all_stuff, Server};
 use crate::settings::{Env, Settings, SignedIn};
+use gosync_core::pretend::Sum;
 use gosync_google::{Account, ClientKey, Endpoints};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -40,6 +41,29 @@ fn env(dir: &Path, google: Endpoints) -> Env {
         folder: dir.join("Google Drive"),
         downloads: None,
     }
+}
+
+/// Signed in and ready, both ways.
+fn set_up(e: &Env) {
+    e.save_account(&SignedIn {
+        account: Account {
+            key: ClientKey {
+                id: "x".into(),
+                secret: None,
+            },
+            refresh_token: "refresh-1".into(),
+        },
+        email: "test@example.com".into(),
+        name: "John Doe".into(),
+    })
+    .unwrap();
+    e.save_settings(&Settings {
+        folder: e.folder.clone(),
+        two_way: true,
+        ready: true,
+        ..Default::default()
+    })
+    .unwrap();
 }
 
 /// Not a test: gosyncd, as `World::start` runs it.
@@ -553,25 +577,7 @@ fn many() {
         d.add(&odd, &"long".repeat(60), "a long name");
         d.mkdir(&odd, "empty folder");
     }
-    e.save_account(&SignedIn {
-        account: Account {
-            key: ClientKey {
-                id: "x".into(),
-                secret: None,
-            },
-            refresh_token: "refresh-1".into(),
-        },
-        email: "test@example.com".into(),
-        name: "John Doe".into(),
-    })
-    .unwrap();
-    e.save_settings(&Settings {
-        folder: e.folder.clone(),
-        two_way: true,
-        ready: true,
-        ..Default::default()
-    })
-    .unwrap();
+    set_up(&e);
     fs::create_dir(&e.folder).unwrap();
     let mut w = World {
         s,
@@ -738,4 +744,264 @@ fn many() {
     call(&w.e, &["deletions", "restore"]).unwrap();
     let t = w.settle("all brought back");
     assert!(t == after, "not everything came back")
+}
+
+fn world(dir: tempfile::TempDir) -> World {
+    let s = Server::start();
+    let e = env(dir.path(), s.endpoints());
+    set_up(&e);
+    fs::create_dir(&e.folder).unwrap();
+    World {
+        s,
+        e,
+        dir,
+        run: None,
+        patience: 60,
+    }
+}
+
+impl World {
+    /// Puts a huge file on Drive.
+    fn huge(&self, name: &str, size: u64) -> String {
+        let mut sum = Sum::default();
+        all_stuff(0, size, |b| {
+            sum.add(b);
+            true
+        });
+        let mut d = self.s.drive.d();
+        let id = d.add("root", name, "");
+        let f = &mut d.items.get_mut(&id).unwrap().0;
+        (f.size, f.md5) = (size, Some(sum.text()));
+        drop(d);
+        self.s.state.lock().unwrap().huge.insert(id.clone(), size);
+        id
+    }
+
+    fn until(&mut self, what: &str, secs: u64, ok: impl Fn(&World) -> bool) {
+        let begin = Instant::now();
+        let mut most = 0;
+        while !ok(self) {
+            assert!(
+                begin.elapsed().as_secs() < secs,
+                "waited too long: {what}\n{}",
+                self.status()
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            self.rest();
+            most = most.max(self.used().0);
+        }
+        assert!(most < 300, "{what}: {most} MB of memory");
+        let secs = begin.elapsed().as_secs();
+        println!("{what}: {secs} s, up to {most} MB of memory")
+    }
+}
+
+/// One file that is larger than the memory, down and up, and gosyncd is killed
+/// in the middle of both. GOSYNC_HUGE sets the size. It needs that much room.
+///   cargo test --release -p gosync-service big::huge -- --ignored --nocapture
+#[test]
+#[ignore]
+fn huge() {
+    let size = std::env::var("GOSYNC_HUGE")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(20_000_012_345u64);
+    let mut w = world(tempfile::tempdir().unwrap());
+    let id = w.huge("film.bin", size);
+    println!("one file of {size} bytes");
+    w.start();
+    w.until("a third of it", 600, |w| {
+        w.s.drive.d().sent as u64 > size / 3
+    });
+    assert!(!w.at("film.bin").exists(), "it shows before it is complete");
+    w.kill();
+    let before = w.s.drive.d().sent as u64;
+    w.start();
+    w.until("the rest", 1200, |w| w.at("film.bin").exists());
+    let twice = (w.s.drive.d().sent as u64).saturating_sub(size);
+    println!("killed after {before} bytes, {twice} came twice");
+    assert!(twice < size / 10, "it began anew");
+    let same = |p: &Path| {
+        let mut f = fs::File::open(p).unwrap();
+        let mut buf = vec![];
+        let mut good = f.metadata().unwrap().len() == size;
+        all_stuff(0, size, |b| {
+            buf.resize(b.len(), 0);
+            good = good
+                && std::io::Read::read_exact(&mut f, &mut buf).is_ok()
+                && buf == b;
+            good
+        });
+        good
+    };
+    assert!(same(&w.at("film.bin")), "it is not the same");
+    assert_eq!(w.s.drive.d().writes, 0, "nothing was changed here");
+
+    // The same way back, under a new name, and without the old one on Drive.
+    w.until("idle", 600, |w| w.status()["state"] == "idle");
+    w.kill();
+    fs::rename(w.at("film.bin"), w.dir.path().join("film.bin")).unwrap();
+    w.start();
+    w.until("deleted here, in the trash there", 60, |w| {
+        let _ = call(&w.e, &["sync"]);
+        w.s.drive.d().in_trash(&id)
+    });
+    fs::rename(w.dir.path().join("film.bin"), w.at("back.bin")).unwrap();
+    let moved = |w: &World| {
+        let s = w.status();
+        let all = s["active"].as_array().cloned().unwrap_or_default();
+        all.iter().filter_map(|t| t["moved"].as_u64()).max()
+    };
+    w.until("a third of it goes up", 900, |w| {
+        moved(w).is_some_and(|n| n > size / 3)
+    });
+    w.kill();
+    w.start();
+    let there = |w: &World| {
+        let d = w.s.drive.d();
+        d.live().into_iter().find(|f| f.name == "back.bin")
+    };
+    w.until("all of it", 1800, |w| there(w).is_some());
+    let (new, old) = (there(&w).unwrap(), w.s.drive.d().items[&id].0.clone());
+    assert_eq!((new.size, new.md5), (size, old.md5));
+    assert!(same(&w.at("back.bin")), "it was changed here");
+    assert_eq!(w.s.drive.d().live().len(), 1, "it is there only once")
+}
+
+/// Leaves not one byte on the disk.
+fn fill(w: &World) {
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(w.dir.path().join("ballast"))
+        .unwrap();
+    for size in [1 << 20, 4096, 512, 1] {
+        let b = vec![b'b'; size];
+        while std::io::Write::write_all(&mut f, &b).is_ok() {}
+    }
+    let left = fs::write(w.dir.path().join("probe"), vec![0; 65536]);
+    assert!(left.is_err(), "the disk is not full")
+}
+
+/// It ends properly, the disk gets full, and it starts again. When there is
+/// room, it goes on by itself.
+///   cargo test --release -p gosync-service full_start -- --ignored --nocapture
+#[test]
+#[ignore]
+fn full_start() {
+    let at = std::env::var_os("GOSYNC_SMALL").expect("GOSYNC_SMALL");
+    let mut w = world(tempfile::tempdir_in(at).unwrap());
+    w.s.drive.d().add("root", "a.txt", "one");
+    w.start();
+    w.until("the first file", 60, |w| w.status()["state"] == "idle");
+    let _ = call(&w.e, &["quit"]);
+    let mut c = w.run.take().unwrap();
+    assert!(c.wait().unwrap().success(), "it did not end properly");
+    fill(&w);
+    w.s.drive.d().add("root", "b.txt", "two");
+    w.start();
+    w.until("it says so", 60, |w| w.status()["state"] == "stuck");
+    println!("{}", w.status()["detail"]);
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = w.used(); // it is still there
+    fs::remove_file(w.dir.path().join("ballast")).unwrap();
+    let _ = fs::remove_file(w.dir.path().join("probe"));
+    // Nobody asks for it.
+    w.until("room again", 60, |w| w.at("b.txt").exists());
+}
+
+/// Everything on a disk that gets full: the files, the settings and what
+/// GoSync knows. GOSYNC_SMALL is a folder on a disk of 600 to 900 MB.
+///   cargo test --release -p gosync-service big::full -- --ignored --nocapture
+#[test]
+#[ignore]
+fn full() {
+    let at = std::env::var_os("GOSYNC_SMALL").expect("GOSYNC_SMALL");
+    let mut w = world(tempfile::tempdir_in(at).unwrap());
+    let old = |i: usize| format!("{i}: the first text {}", "x".repeat(i * 97));
+    let new = |i: usize| format!("{i}: the new text {}", "y".repeat(i * 151));
+    let ids: Vec<String> = (0..40)
+        .map(|i| w.s.drive.d().add("root", &format!("{i}.txt"), &old(i)))
+        .collect();
+    let big = w.huge("big.bin", 400_000_000);
+    w.start();
+    let small = |w: &World| (0..40).all(|i| w.at(&format!("{i}.txt")).exists());
+    w.until("the small ones", 60, small);
+    w.until("it says why", 60, |w| {
+        let _ = call(&w.e, &["sync"]);
+        w.status().to_string().contains("not enough free space")
+    });
+    assert!(!w.at("big.bin").exists());
+
+    // Somebody else fills the disk to the last byte.
+    let ballast = w.dir.path().join("ballast");
+    fill(&w);
+    {
+        let mut d = w.s.drive.d();
+        for (i, id) in ids.iter().enumerate().take(20) {
+            d.edit(id, new(i).as_bytes());
+        }
+        for i in 40..60 {
+            d.add("root", &format!("{i}.txt"), &new(i));
+        }
+        d.trash_it(&ids[20]);
+        d.mv(&ids[21], "root", "renamed.txt");
+    }
+    fs::remove_file(w.at("22.txt")).unwrap();
+    // It may give up, and is started again, as by the system.
+    let mut ends = 0;
+    for round in 0..40 {
+        std::thread::sleep(Duration::from_millis(500));
+        if round % 10 == 9 {
+            w.kill()
+        }
+        let run = w.run.as_mut().map(|c| c.try_wait().unwrap());
+        if !matches!(run, Some(None)) {
+            ends += (round % 10 != 9) as usize;
+            w.start()
+        }
+        let _ = call(&w.e, &["sync"]);
+        if round % 4 == 0 {
+            fill(&w)
+        }
+        // What is here is always whole: the old one, or the new one.
+        for i in 0..60 {
+            let Ok(t) = fs::read_to_string(w.at(&format!("{i}.txt"))) else {
+                continue;
+            };
+            assert!(t == old(i) || t == new(i), "{i}.txt is damaged: {t:?}");
+        }
+    }
+    println!("full for 20 s, ended by itself {ends} times");
+    // It starts on a full disk.
+    w.kill();
+    fill(&w);
+    w.start();
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = w.used(); // it is still there
+    println!("started on a full disk: {}", w.status()["detail"]);
+    for i in (0..60).filter(|i| ![20, 21, 22].contains(i)) {
+        let there = w.at(&format!("{i}.txt")).exists();
+        assert!(there || i >= 40, "{i}.txt is gone here");
+        let d = w.s.drive.d();
+        let live = d.live().iter().any(|f| f.name == format!("{i}.txt"));
+        assert!(live, "{i}.txt is gone on Drive")
+    }
+
+    // Room again.
+    fs::remove_file(&ballast).unwrap();
+    let _ = fs::remove_file(w.dir.path().join("probe"));
+    w.s.drive.d().trash_it(&big);
+    let t = w.settle("room again");
+    for i in (0..60).filter(|i| ![20, 21, 22].contains(i)) {
+        let text = if (20..40).contains(&i) {
+            old(i)
+        } else {
+            new(i)
+        };
+        assert_eq!(t[&format!("{i}.txt")], Some(text));
+    }
+    assert_eq!(t["renamed.txt"], Some(old(21)));
+    assert!(!t.contains_key("20.txt") && !t.contains_key("22.txt"));
+    assert_eq!(t.len(), 58, "nothing more and nothing less")
 }

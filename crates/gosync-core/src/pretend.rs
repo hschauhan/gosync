@@ -46,10 +46,24 @@ pub struct Drive {
 
 /// The checksum, as Drive gives it.
 fn md5(data: &[u8]) -> String {
-    Md5::digest(data)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let mut s = Sum::default();
+    s.add(data);
+    s.text()
+}
+
+/// The checksum of something that comes in pieces.
+#[derive(Clone, Default)]
+pub struct Sum(Md5);
+
+impl Sum {
+    pub fn add(&mut self, data: &[u8]) {
+        self.0.update(data)
+    }
+
+    pub fn text(&self) -> String {
+        let hash = self.0.clone().finalize();
+        hash.iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 impl Drive {
