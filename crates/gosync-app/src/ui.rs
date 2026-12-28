@@ -28,6 +28,9 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// A button that has just moved to another place does not count yet.
+const STEADY: Duration = Duration::from_millis(500);
+
 /// The pages in the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -65,6 +68,9 @@ pub struct Gui {
     pub problem: String,
     /// On the page for the user's own Google key.
     pub own_key: bool,
+    /// Whether it was syncing in the last picture, and since when. The buttons
+    /// move then.
+    syncing: (bool, Option<Instant>),
     /// When Google's page for making a key was opened. A key file that is newer
     /// is taken without asking.
     pub key_wanted: Option<std::time::SystemTime>,
@@ -247,6 +253,7 @@ impl Gui {
             chooser: None,
             problem: String::new(),
             own_key: false,
+            syncing: (false, None),
             key_files: None,
             key_wanted: None,
             where_to: String::new(),
@@ -700,8 +707,16 @@ impl Gui {
                     {
                         self.w().sync_now()
                     }
-                    if on_colour(ui, "Pause", phase == Phase::Syncing).clicked()
-                    {
+                    // It takes the place of "Sync now" when a sync starts by
+                    // itself. A click that was meant for that one must not stop
+                    // everything.
+                    let now = phase == Phase::Syncing;
+                    if self.syncing.0 != now {
+                        self.syncing = (now, Some(Instant::now()))
+                    }
+                    let steady =
+                        self.syncing.1.is_none_or(|t| t.elapsed() >= STEADY);
+                    if on_colour(ui, "Pause", now).clicked() && steady {
                         self.w().pause(true)
                     }
                 }
@@ -1593,14 +1608,62 @@ mod tests {
 
     /// "Resume" from a terminal, and a short pause, both in the middle of a
     /// pass: the card must go on saying what is really happening.
+    /// A sync starts by itself just when somebody clicks on "Sync now", and
+    /// another button is there now. That click must not stop anything (#78).
+    #[test]
+    fn a_button_that_moves_away_stops_nothing() {
+        let mut a = app();
+        a.wait("the first sync", |v| {
+            v.phase == Phase::Idle && v.synced_at.is_some()
+        });
+        a.h.state().w().view().phase = Phase::Idle;
+        a.h.run_steps(1);
+        let at = a.h.get_by_label("Sync now").rect().center();
+        let press = |a: &mut App| {
+            a.h.state().w().view().phase = Phase::Syncing;
+            a.h.run_steps(1);
+            for pressed in [true, false] {
+                a.h.event(Event::PointerMoved(at));
+                a.h.event(Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+                a.h.run_steps(1);
+            }
+        };
+        // On a busy computer the click may come later than it should.
+        let quick = (0..20).any(|_| {
+            a.h.state().w().pause(false);
+            a.h.state().w().view().phase = Phase::Idle;
+            a.h.run_steps(1);
+            let begin = Instant::now();
+            press(&mut a);
+            begin.elapsed() < STEADY
+        });
+        assert!(quick, "this computer is too slow for the test");
+        assert!(!a.h.state().w().paused(), "stopped by accident");
+        // Whoever really wants that can do it a moment later.
+        let stopped = (0..20).any(|_| {
+            std::thread::sleep(STEADY);
+            a.h.state().w().view().phase = Phase::Syncing;
+            a.h.run_steps(1);
+            std::thread::sleep(STEADY);
+            press(&mut a);
+            a.h.state().w().paused()
+        });
+        assert!(stopped, "it cannot be stopped any more");
+    }
+
     #[test]
     fn resume_in_the_middle_of_a_sync_keeps_the_state() {
         let mut a = app();
         let slow = crate::demo::quick();
-        slow.d().delay = Duration::from_millis(150);
+        slow.d().delay = Duration::from_millis(500);
         let home = a.dir.path().join("slow");
         a.h.state_mut().worker =
-            Some(Worker::demo(slow, home, Arc::new(|| {})));
+            Some(Worker::demo(slow.clone(), home, Arc::new(|| {})));
         let start = Instant::now();
         while a.h.state().w().view().progress.is_none() {
             assert!(start.elapsed().as_secs() < 20, "no transfer began");
@@ -1618,8 +1681,14 @@ mod tests {
         a.h.state().w().pause(false);
         assert!(a.h.state().w().view().phase == Phase::Syncing);
 
-        a.wait("the end", |v| v.synced_at.is_some());
-        assert!(a.sees("Everything is up to date"));
+        // "Resume" also asks for one more pass, which may just be running when
+        // the window is drawn.
+        slow.d().delay = Duration::from_millis(1);
+        let start = Instant::now();
+        while !a.sees("Everything is up to date") {
+            assert!(start.elapsed().as_secs() < 20, "waited too long");
+            a.wait("the end", |v| v.synced_at.is_some());
+        }
     }
 
     #[test]
@@ -1637,6 +1706,8 @@ mod tests {
         assert!(a.sees("No connection"));
         a.click("Reconnect");
         a.wait("online", |v| v.phase == Phase::Idle);
+        a.h.run_steps(1);
+        std::thread::sleep(STEADY);
         a.click("Pause");
         assert!(a.sees("Nothing is synced until you resume"));
         a.click("Add files on Drive");
