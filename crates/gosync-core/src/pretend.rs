@@ -76,6 +76,11 @@ impl Drive {
         self.effective(id)
     }
 
+    /// How many items are in the trash.
+    pub fn trashed(&self) -> usize {
+        self.items.keys().filter(|i| self.in_trash(i)).count()
+    }
+
     /// Whether an item, or a folder above it, is in the trash.
     pub fn in_trash(&self, id: &str) -> bool {
         let mut at = Some(id.to_string());

@@ -10,7 +10,10 @@ Nothing so far.
 
 ### What's fixed
 
-Nothing so far.
+- Unplugging a drive that is mounted inside the synced folder deleted its files
+  on Google Drive. Folders on another drive are not synced any more, and GoSync
+  tells you so (#79). If you have such a folder, plug the drive in before you
+  start this version for the first time.
 
 ## 1.0.0-alpha.2 (2026-12-27)
 
