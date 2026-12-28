@@ -67,13 +67,15 @@ pub struct Gui {
     pub drive_off: Option<DriveOff>,
     /// The dialog for the key file, while it is open.
     pub chooser: Option<crate::chooser::Chooser>,
+    /// Whether it was syncing in the last picture, and since when. The buttons
+    /// stand at other places then.
+    syncing: (bool, Option<Instant>),
+    /// The last question about sending that was answered here.
+    answered: usize,
     /// Shown in a card until the user presses OK.
     pub problem: String,
     /// On the page for the user's own Google key.
     pub own_key: bool,
-    /// Whether it was syncing in the last picture, and since when. The buttons
-    /// move then.
-    syncing: (bool, Option<Instant>),
     /// When Google's page for making a key was opened. A key file that is newer
     /// is taken without asking.
     pub key_wanted: Option<std::time::SystemTime>,
@@ -136,9 +138,10 @@ impl Gui {
             signing: None,
             drive_off: None,
             chooser: None,
+            answered: 0,
+            syncing: (false, None),
             problem: String::new(),
             own_key: false,
-            syncing: (false, None),
             key_files: None,
             key_wanted: None,
             where_to: String::new(),
@@ -669,8 +672,16 @@ impl Gui {
                     {
                         self.w().sync_now()
                     }
+                    // It takes the place of "Sync now" when a sync starts by
+                    // itself. A click that was meant for that one must not stop
+                    // everything.
                     let now = phase == Phase::Syncing;
-                    if on_colour(ui, "Stop syncing", now).clicked() {
+                    if self.syncing.0 != now {
+                        self.syncing = (now, Some(Instant::now()))
+                    }
+                    let steady =
+                        self.syncing.1.is_none_or(|t| t.elapsed() >= STEADY);
+                    if on_colour(ui, "Stop syncing", now).clicked() && steady {
                         self.w().pause(true)
                     }
                 }
@@ -1403,13 +1414,16 @@ impl Gui {
         let Some(q) = w.view().to_send.clone() else {
             return;
         };
+        if q.asked == self.answered {
+            return;
+        }
         match to_send::show(ctx, &q) {
             Answer::Open => return,
             Answer::Stay => w.send(Cmd::Mode(Mode::DownloadOnly)),
             Answer::Send => w.send(Cmd::Send(q.seen)),
         }
-        // Answered. If something else has come up, it is asked again.
-        w.view().to_send = None;
+        // If something else has come up, it is asked again.
+        self.answered = q.asked
     }
 }
 
@@ -1543,10 +1557,20 @@ mod tests {
                         break;
                     }
                 }
-                assert!(
-                    start.elapsed().as_secs() < 20,
-                    "waited too long: {what}"
-                );
+                if start.elapsed().as_secs() >= 20 {
+                    let v = self.h.state().w().view();
+                    let (h, d) = headline(&v);
+                    panic!(
+                        "waited too long: {what}: {h}. {d}. two_way {} \
+                            not_sent {} files {} fresh {} {:?} {:?}",
+                        v.two_way,
+                        v.not_sent,
+                        v.files,
+                        v.fresh,
+                        v.to_send,
+                        v.issues
+                    );
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             self.h.run_steps(3);
@@ -1580,8 +1604,14 @@ mod tests {
             self.h.run_steps(3);
         }
 
+        /// It is there, or comes in a moment: a pass may just be running.
         fn shows(&mut self, label: &str) {
-            self.draw_until(label, |a| a.sees(label))
+            let start = Instant::now();
+            while !self.sees(label) {
+                assert!(start.elapsed().as_secs() < 20, "not shown: {label}");
+                std::thread::sleep(Duration::from_millis(5));
+                self.h.run_steps(1);
+            }
         }
 
         fn sees(&self, label: &str) -> bool {
@@ -1610,7 +1640,8 @@ mod tests {
     #[test]
     fn first_sync_then_every_page_opens() {
         let mut a = app();
-        assert!(a.sees("Everything is up to date") && a.sees("Budget.xlsx"));
+        a.shows("Everything is up to date");
+        a.shows("Budget.xlsx");
         assert_eq!(a.files(), 24);
         for (page, text) in [
             ("What to sync?", "Lisbon"),
@@ -1662,57 +1693,6 @@ mod tests {
 
     /// "Resume" from a terminal, and a short pause, both in the middle of a
     /// pass: the card must go on saying what is really happening.
-    /// A sync starts by itself just when somebody clicks on "Sync now", and
-    /// another button is there now. That click must not stop anything (#78).
-    #[test]
-    fn a_button_that_moves_away_stops_nothing() {
-        let mut a = app();
-        a.wait("the first sync", |v| {
-            v.phase == Phase::Idle && v.synced_at.is_some()
-        });
-        a.h.state().w().view().phase = Phase::Idle;
-        a.h.run_steps(1);
-        let at = a.h.get_by_label("Sync now").rect().center();
-        let press = |a: &mut App| {
-            a.h.state().w().view().phase = Phase::Syncing;
-            a.h.run_steps(1);
-            for pressed in [true, false] {
-                a.h.event(Event::PointerMoved(at));
-                a.h.event(Event::PointerButton {
-                    pos: at,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                });
-                a.h.run_steps(1);
-            }
-        };
-        // On a busy computer the click may come later than it should.
-        let quick = (0..20).any(|_| {
-            a.h.state().w().pause(false);
-            a.h.state().w().view().phase = Phase::Idle;
-            a.h.run_steps(1);
-            if a.h.state().syncing.0 {
-                return false; // a real sync came in between
-            }
-            let begin = Instant::now();
-            press(&mut a);
-            begin.elapsed() < STEADY
-        });
-        assert!(quick, "this computer is too slow for the test");
-        assert!(!a.h.state().w().paused(), "stopped by accident");
-        // Whoever really wants that can do it a moment later.
-        let stopped = (0..20).any(|_| {
-            std::thread::sleep(STEADY);
-            a.h.state().w().view().phase = Phase::Syncing;
-            a.h.run_steps(1);
-            std::thread::sleep(STEADY);
-            press(&mut a);
-            a.h.state().w().paused()
-        });
-        assert!(stopped, "it cannot be stopped any more");
-    }
-
     #[test]
     fn resume_in_the_middle_of_a_sync_keeps_the_state() {
         let mut a = app();
@@ -1738,14 +1718,8 @@ mod tests {
         a.h.state().w().pause(false);
         assert!(a.h.state().w().view().phase == Phase::Syncing);
 
-        // "Resume" also asks for one more pass, which may just be running when
-        // the window is drawn.
-        slow.d().delay = Duration::from_millis(1);
-        let start = Instant::now();
-        while !a.sees("Everything is up to date") {
-            assert!(start.elapsed().as_secs() < 20, "waited too long");
-            a.wait("the end", |v| v.synced_at.is_some());
-        }
+        a.wait("the end", |v| v.synced_at.is_some());
+        a.shows("Everything is up to date");
     }
 
     #[test]
@@ -1763,8 +1737,9 @@ mod tests {
         a.shows("No connection");
         a.click("Reconnect");
         a.wait("online", |v| v.phase == Phase::Idle);
+        std::thread::sleep(STEADY);
         a.click("Stop syncing");
-        assert!(a.sees("Nothing is synced until you start it"));
+        a.shows("Nothing is synced until you start it");
         a.click("Add files on Drive");
         std::thread::sleep(Duration::from_millis(100));
         let before = a.files();
@@ -1818,6 +1793,47 @@ mod tests {
         assert_eq!(a.h.state().w().view().files, 24);
     }
 
+    /// A sync starts by itself just when somebody clicks on "Sync now", and
+    /// another button is there now. That click must not stop anything.
+    #[test]
+    fn a_button_that_moves_away_stops_nothing() {
+        let mut a = app();
+        let at = a.h.get_by_label("Sync now").rect().center();
+        let press = |a: &mut App| {
+            a.h.state().w().view().phase = Phase::Syncing;
+            a.h.run_steps(1);
+            for pressed in [true, false] {
+                a.h.event(Event::PointerMoved(at));
+                a.h.event(Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+                a.h.run_steps(1);
+            }
+        };
+        assert!(!a.sees("Start syncing"));
+        // On a busy computer the click may come later than it should.
+        let quick = (0..20).any(|_| {
+            a.h.state().w().pause(false);
+            a.h.state().w().view().phase = Phase::Idle;
+            a.h.run_steps(1);
+            let begin = Instant::now();
+            press(&mut a);
+            begin.elapsed() < STEADY
+        });
+        assert!(quick, "this computer is too slow for the test");
+        assert!(!a.h.state().w().paused(), "stopped by accident");
+        // Whoever really wants that can do it a moment later.
+        let stopped = (0..20).any(|_| {
+            std::thread::sleep(STEADY);
+            a.click("Stop syncing");
+            a.h.state().w().paused()
+        });
+        assert!(stopped, "it cannot be stopped any more");
+    }
+
     /// Changes from here, made while it only downloads, are not sent without a
     /// clear yes to exactly these.
     #[test]
@@ -1851,7 +1867,7 @@ mod tests {
             a.click("Both ways");
             a.wait("the question", |v| v.to_send.is_some());
             a.h.run_steps(3);
-            assert!(a.sees("Change to both ways?"));
+            a.shows("Change to both ways?");
         };
         // Enter, Escape and the button all leave everything as it is.
         for way in ["Enter", "Escape", "button"] {
@@ -2003,7 +2019,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("Downloads")).unwrap();
         let _service = Service::start(&e);
         let mut a = connected(&e, dir);
-        assert!(a.sees("NO WARRANTY"));
+        a.shows("NO WARRANTY");
         a.click("Sign in with Google"); // no key in this build: the guide opens
         a.shows("Get your free key from Google");
         std::fs::write(
@@ -2033,7 +2049,7 @@ mod tests {
         a.until("folders", |g| {
             g.worker.is_some() && !g.w().view().folders.is_empty()
         });
-        assert!(a.sees("test@example.com"));
+        a.shows("test@example.com");
         // only a folder inside an unticked one
         a.answer("Download only", &["Everything", "Inner"]);
         assert!(a.sees("Step 6 of 6") && a.sees("NO WARRANTY"));
@@ -2041,23 +2057,23 @@ mod tests {
         // nothing ticked: no way on
         a.click("Change Folders");
         a.click("Inner");
-        assert!(a.sees("Tick what you want to sync"));
+        a.shows("Tick what you want to sync");
         a.click("Done");
-        assert!(a.sees("Which folders?"));
+        a.shows("Which folders?");
         a.click("Inner");
         a.click("Done");
         // both ways brings one more question, and back again
         a.click("Change Works");
         a.click("Both ways");
         a.click("Done");
-        assert!(a.sees("If you delete a file on this computer?"));
+        a.shows("If you delete a file on this computer?");
         a.click("Done");
-        assert!(a.sees("If you delete a file on this computer?"));
+        a.shows("If you delete a file on this computer?");
         a.click("Bring it back");
         a.click("Done");
         assert!(a.sees("Step 7 of 7") && a.sees("Both ways"));
         a.click("Back");
-        assert!(a.sees("If a file is deleted on Drive?"));
+        a.shows("If a file is deleted on Drive?");
         a.click("Next");
         a.click("Change Works");
         a.click("Download only");
@@ -2142,7 +2158,7 @@ mod tests {
         a.click("Yes, sign out");
         a.until("signed out", |g| g.closing.is_none());
         assert_eq!(a.h.state().problem, "");
-        assert!(a.sees("Your Google Drive, on this computer"));
+        a.shows("Your Google Drive, on this computer");
         assert!(
             s.state.lock().unwrap().revoked
                 && e.load_account().is_none()
@@ -2183,8 +2199,8 @@ mod tests {
         a.step("How should GoSync work?", "Download only");
         a.click("Next");
         a.until("a look", |g| g.found().is_some());
-        assert!(a.sees("This folder already has 2 files"));
-        assert!(a.sees("Files that are only here stay here"));
+        a.shows("This folder already has 2 files");
+        a.shows("Files that are only here stay here");
         a.click("Next");
         assert!(a.sees("Where on this computer?"), "nothing was decided");
         // somewhere else, and back again
@@ -2196,19 +2212,19 @@ mod tests {
         a.click("Next");
         a.step("edited here and on Drive?", "Keep both versions");
         a.step("is deleted on Drive?", "Delete it here too");
-        assert!(a.sees("(already has 2 files)"));
+        a.shows("(already has 2 files)");
         // both ways means something else for these files: asked again
         a.click("Change Works");
         a.click("Both ways");
         a.click("Done");
-        assert!(a.sees("will be uploaded to"));
+        a.shows("will be uploaded to");
         a.click("Done");
         assert!(a.sees("Where on this computer?"), "agreed to less");
         a.click("Use this folder and keep its files");
         a.click("Done");
         a.click("Bring it back");
         a.click("Done");
-        assert!(a.sees("Ready to start"));
+        a.shows("Ready to start");
         assert_eq!(s.drive.d().writes, 0, "nothing happens before Start");
         a.click("Start");
         a.wait("sync", |v| v.synced_at.is_some() && v.files == 2);
@@ -2291,16 +2307,16 @@ mod tests {
         // gosyncd ends, and nobody starts it behind the back of the user
         drop(service);
         a.until("the news", |g| g.far.as_ref().unwrap().out().lost.is_some());
-        assert!(a.sees("GoSync is not running in the background"));
+        a.shows("GoSync is not running in the background");
         let _service = Service::start(&e);
         a.until("it again", |g| g.far.as_ref().unwrap().out().lost.is_none());
         a.wait("sync again", |v| v.synced_at.is_some());
-        assert!(a.sees("Everything is up to date"));
+        a.shows("Everything is up to date");
 
         // signed out in the terminal
         call(&e, &["logout"]).unwrap();
         a.until("signed out", |g| g.worker.is_none());
-        assert!(a.sees("Your Google Drive, on this computer"));
+        a.shows("Your Google Drive, on this computer");
     }
 
     #[test]
@@ -2436,7 +2452,7 @@ mod tests {
         a.click("Use another key");
         assert!(a.h.state().signing.is_none());
         a.until("the key", |g| g.key().is_some());
-        assert!(a.sees("used last time"));
+        a.shows("used last time");
         let before = opened.lock().unwrap().len();
         a.click("Use right-project");
         a.until("the browser again", |_| {

@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Every icon in the program. What it looks like is up to the front end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +290,8 @@ pub struct View {
     pub not_sent: usize,
     /// The question before the change to both ways, while it is open.
     pub to_send: Option<ToSend>,
+    /// How often that was asked.
+    pub asked: usize,
     /// Something was being edited just now, and goes up in a moment.
     pub fresh: bool,
     pub synced_at: Option<Instant>,
@@ -930,7 +932,12 @@ impl Loop {
         }
         self.set(|v| {
             v.two_way = question.is_none();
-            v.to_send = question
+            // The time, so that a gosyncd that was started again does not use a
+            // number twice.
+            let now = UNIX_EPOCH.elapsed().map_or(0, |t| t.as_millis());
+            v.asked = (v.asked + 1).max(now as usize);
+            let asked = v.asked;
+            v.to_send = question.map(|q| ToSend { asked, ..q })
         });
     }
 
@@ -943,7 +950,13 @@ impl Loop {
             Ok(list) => ToSend::new(&list, old.changed),
             Err(e) => ToSend::failed(e.to_string()),
         };
-        self.set(|v| v.to_send = Some(new));
+        self.set(|v| {
+            // Unless it was answered just now.
+            if v.to_send.is_some() {
+                let asked = old.asked;
+                v.to_send = Some(ToSend { asked, ..new })
+            }
+        });
     }
 
     /// Lists the Drive, so that the user can choose what to sync.

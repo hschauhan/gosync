@@ -110,7 +110,7 @@ fn begin(
         off: s.excluded,
         on: s.included,
     };
-    w.view().to_send = None;
+    let before = w.view().asked;
     w.send(Cmd::Start {
         picks: picks.clone(),
         folder: s.folder,
@@ -122,8 +122,12 @@ fn begin(
     for _ in 0..PATIENCE {
         let v = w.view();
         if v.ready && v.picks == picks && v.rules == s.rules {
-            if v.to_send.is_some() || v.two_way == s.two_way {
-                return Ok(v.to_send.clone());
+            if v.two_way == s.two_way {
+                return Ok(None);
+            }
+            let new = v.to_send.as_ref().filter(|q| q.asked > before);
+            if new.is_some() {
+                return Ok(new.cloned());
             }
         }
         drop(v);
@@ -475,14 +479,15 @@ impl Control {
             // The answer to what `begin` asked. Without it nothing is sent.
             ["send"] => {
                 let seen = with["seen"].as_u64().ok_or("Send what?")?;
-                w.view().to_send = None;
+                let before = w.view().asked;
                 w.send(Cmd::Send(seen));
                 for _ in 0..PATIENCE {
                     let v = w.view();
                     if v.two_way {
                         return Ok(Value::Null);
                     }
-                    if let Some(q) = &v.to_send {
+                    let new = v.to_send.as_ref();
+                    if let Some(q) = new.filter(|q| q.asked > before) {
                         return Ok(json!({ "to_send": q }));
                     }
                     drop(v);
