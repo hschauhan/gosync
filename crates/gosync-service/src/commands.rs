@@ -1100,6 +1100,8 @@ mod tests {
             paper.wait("Waiting for a sign-in");
             let (code, text) = go(e, &["status"], &[]);
             assert!(code == 1 && text.contains("gosync login"), "{text}");
+            // The same version runs, so there is nothing to tell about it.
+            assert!(!text.contains("installed"), "{text}");
             assert!(go(e, &["setup"], &[]).1.contains("gosync login"));
             assert!(go(e, &["start"], &[]).1.contains("gosync login"));
             let (code, text) = go(e, &["login"], &[]);

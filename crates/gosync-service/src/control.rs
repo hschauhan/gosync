@@ -422,6 +422,7 @@ impl Control {
                     detail: LOGIN.into(),
                     needs_you: true,
                     window: self.windows.load(Relaxed) > 0,
+                    version: crate::VERSION.into(),
                     ..Default::default()
                 }))
             }
