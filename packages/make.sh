@@ -102,8 +102,10 @@ freebsd() {
         echo "categories: [net]"
         echo "licenselogic: or"
         echo "licenses: [MIT, APACHE20]"
+        how=" with"
         [ $name != gosync ] || window_on_freebsd
-        cat <<'END'
+        [ $name != gosync ] || how=", in the window or with"
+        cat <<END
 messages: [{
   type: install
   message: <<EOS
@@ -112,7 +114,7 @@ To let GoSync start with this computer, for every user who sets it up:
     sysrc gosyncd_enable=YES
     service gosyncd start
 
-Each user then signs in, in the window or with: gosync login
+Each user then signs in$how: gosync login
 EOS
 }, {
   type: upgrade
@@ -216,7 +218,9 @@ fedora() {
     v=$(echo "$version" | sed 's/-/~/')
     needs= license="MIT OR Apache-2.0"
     more=
-    scripts="%post
+    # posttrans: at the change from gosync to gosync-server or back, the old
+    # package goes after post, and switches the service off.
+    scripts="%posttrans
 $(cat packages/service.sh)
 service_on
 
