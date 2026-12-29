@@ -1344,6 +1344,9 @@ impl<R: Remote> Engine<R> {
         md5: &str,
         e: &LocalEntry,
     ) -> Result<()> {
+        // What a program has just written may not be on the disk either.
+        on_disk(&self.full(path))?;
+        on_disk(&self.full(parent(path)))?;
         Ok(self.store.agree(&BaseEntry {
             id: id.into(),
             path: path.into(),
@@ -1704,6 +1707,8 @@ impl<R: Remote> Engine<R> {
             self.store.clear_pending_rename()?;
             return Ok(Changed);
         }
+        on_disk(&self.full(parent(to)))?;
+        on_disk(&self.full(parent(from)))?;
         self.step()?;
         self.store.move_base(from, to)?;
         Ok(Done)
@@ -1765,6 +1770,35 @@ impl<R: Remote> Engine<R> {
         }
         unreachable!()
     }
+}
+
+/// Waits until a file, or the names in a folder, are on the disk. Some systems
+/// do that only much later on their own, but the record is there at once. After
+/// a power cut in between, a file that is recorded but not there would look as
+/// if the user had deleted it.
+fn on_disk(path: &Path) -> io::Result<()> {
+    #[cfg(any(feature = "pretend", debug_assertions))]
+    ON_DISK.with_borrow_mut(|all| all.push(path.into()));
+    if cfg!(unix) {
+        match File::open(path).and_then(|f| f.sync_all()) {
+            // Moved or deleted just now, or not ours to read. The next pass
+            // sees to it.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) => {}
+            r => r?,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "pretend", debug_assertions))]
+thread_local! {
+    /// What this thread has waited for, for tests.
+    pub static ON_DISK: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(vec![]) };
 }
 
 /// Renames, but never replaces a file, even one that appears at the last

@@ -13,6 +13,8 @@ Two things about each release: what's new, and what's fixed.
 
 - An edit that you had undone could come back if the connection was lost at the
   wrong moment (#92).
+- After a power cut, files that had just been downloaded could end up in Drive's
+  trash. This happened on FreeBSD with UFS; ZFS is safe (#94).
 
 ## 1.0.0-alpha.3 (2026-12-29)
 
