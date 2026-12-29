@@ -5,7 +5,7 @@
 //! plan was made, and can be interrupted at any point without losing a file.
 
 use crate::local::{
-    self, full, join, name, parent, Local, LocalEntry, OWN_DIR,
+    self, full, join, name, parent, Local, LocalEntry, Mark, OWN_DIR,
 };
 use crate::plan::{plan, Action, NameRules, Picks, RemoteView, Rules};
 use crate::remote::{Remote, RemoteError, RemoteFile, Transfer};
@@ -53,6 +53,9 @@ pub struct Options {
     pub picks: Picks,
     /// Downloads stop when the disk would have less than this many bytes left.
     pub keep_free: u64,
+    /// Files that are not here yet get a mark only, see `local::Mark`. If this
+    /// is off, all marks are replaced by the files.
+    pub on_demand: bool,
 }
 
 /// The number of transfers at the same time. All copies share it, so it can be
@@ -154,6 +157,7 @@ impl Default for Options {
             calm: Duration::ZERO,
             picks: Picks::default(),
             keep_free: 500_000_000,
+            on_demand: false,
         }
     }
 }
@@ -348,7 +352,9 @@ impl Now {
             Action::Download { id, .. } => {
                 self.mirror.get(id).map_or(0, |f| f.size)
             }
-            Action::UploadNew { path } | Action::UploadEdit { path, .. } => {
+            Action::UploadNew { path }
+            | Action::UploadEdit { path, .. }
+            | Action::Bring { path } => {
                 self.local.entries.get(path).map_or(0, |e| e.size)
             }
             _ => 0,
@@ -446,6 +452,8 @@ struct Fetch {
     tmp: PathBuf,
     have: u64,
     seen: Option<LocalEntry>,
+    /// False for the content of a mark: the planner decides what it is.
+    record: bool,
 }
 
 /// An upload that is ready to go: a new file or folder in `home`, or an edited
@@ -727,7 +735,9 @@ impl<R: Remote> Engine<R> {
                     match a {
                         _ if pool.has(&a) => {}
                         Action::MakeRemoteFolder { .. } => make.push_back(a),
-                        Action::Download { .. } => down.push_back(a),
+                        Action::Download { .. } | Action::Bring { .. } => {
+                            down.push_back(a)
+                        }
                         Action::UploadNew { .. }
                         | Action::UploadEdit { .. } => up.push_back(a),
                         a => others.push(a),
@@ -892,6 +902,7 @@ impl<R: Remote> Engine<R> {
             &now.local,
             &self.root_id,
             &self.options.rules,
+            self.options.on_demand,
         );
         // Many deletions at once are more likely an accident than a wish.
         let total = plan.deletions + pass.deleted;
@@ -969,19 +980,43 @@ impl<R: Remote> Engine<R> {
                     a => a.chosen(&self.options.rules),
                 };
                 // Not now: count it, hold it back, or leave it for later.
-                if a.changes_remote() && self.options.mode == Mode::DownloadOnly
+                // The content of a mark is only brought here to change Drive.
+                if (a.changes_remote() || matches!(a, Action::Bring { .. }))
+                    && self.options.mode == Mode::DownloadOnly
                 {
                     pass.report.not_sent += 1;
+                    continue;
                 } else if deleting && matches!(a, Action::TrashRemote { .. }) {
                     pass.report.fresh += 1;
+                    continue;
                 } else if a.deletes() && too_many {
                     pass.report.held.push(a);
+                    continue;
                 } else if writing(&a) {
                     pass.report.fresh += 1;
-                } else if !pass.skip.contains(&format!("{a:?}")) {
+                    continue;
+                }
+                // Only a mark is here, and Drive wants the content of it.
+                let a = match a {
+                    Action::UploadNew { path }
+                    | Action::UploadEdit { path, .. }
+                        if now
+                            .local
+                            .entries
+                            .get(&path)
+                            .is_some_and(|e| e.away.is_some()) =>
+                    {
+                        Action::Bring { path }
+                    }
+                    a => a,
+                };
+                let twice =
+                    matches!(a, Action::Bring { .. }) && todo.contains(&a);
+                if !twice && !pass.skip.contains(&format!("{a:?}")) {
                     match a {
                         a if current => todo.push(a),
                         Action::Download { .. }
+                        | Action::Bring { .. }
                         | Action::UploadNew { .. }
                         | Action::UploadEdit { .. }
                             if along =>
@@ -1216,6 +1251,7 @@ impl<R: Remote> Engine<R> {
             names: self.options.names,
             picks: &self.options.picks,
             rules: self.options.rules,
+            on_demand: self.options.on_demand,
             renamed: HashMap::new(),
         };
         let no_end = io::Error::other("the changes could not be listed");
@@ -1266,6 +1302,7 @@ impl<R: Remote> Engine<R> {
             let e = local.entries.get(&b.path)?;
             (!e.is_dir
                 && !b.is_dir
+                && e.away.is_none()
                 && e.md5 == b.md5
                 && e.checked_ns != b.checked_ns)
                 .then_some((b.id.as_str(), e))
@@ -1291,6 +1328,10 @@ impl<R: Remote> Engine<R> {
     /// Whether a file is still as the scan saw it. Checked right before
     /// anything is done to it, because people go on working during a pass.
     fn untouched(&self, path: &str, seen: &LocalEntry) -> bool {
+        if seen.away.is_some() {
+            return Mark::read(&self.full(path))
+                .is_some_and(|m| m.entry() == *seen);
+        }
         fs::symlink_metadata(self.full(path)).is_ok_and(|m| {
             m.is_file()
                 && m.len() == seen.size
@@ -1383,7 +1424,9 @@ impl<R: Remote> Engine<R> {
                 self.agree(id, path, "", &folder())?;
                 Ok(Done)
             }
+            Action::Show { id, path } => self.show(id, path, now),
             Action::Download { .. }
+            | Action::Bring { .. }
             | Action::UploadNew { .. }
             | Action::UploadEdit { .. }
             | Action::MakeRemoteFolder { .. } => {
@@ -1410,7 +1453,7 @@ impl<R: Remote> Engine<R> {
                 {
                     return Ok(Changed);
                 }
-                fs::rename(self.full(path), self.trash_name(path)?)?;
+                self.put_away(path, &now.local.entries[path])?;
                 Ok(Done)
             }
             Action::MoveRemote { id, to } => {
@@ -1441,8 +1484,7 @@ impl<R: Remote> Engine<R> {
                 if !safe {
                     return Ok(Changed);
                 }
-                let to = self.trash_name(path)?;
-                fs::rename(self.full(path), to)?;
+                self.put_away(path, &now.local.entries[path])?;
                 self.step()?;
                 self.store.forget(id)?;
                 Ok(Done)
@@ -1468,6 +1510,86 @@ impl<R: Remote> Engine<R> {
                 Ok(Done)
             }
         }
+    }
+
+    /// Moves something to GoSync's own trash. A mark is worth nothing there.
+    fn put_away(&self, path: &str, seen: &LocalEntry) -> Result<()> {
+        let from = self.full(path);
+        if seen.away.is_some() {
+            fs::remove_file(from)?
+        } else {
+            fs::rename(from, self.trash_name(path)?)?
+        }
+        Ok(())
+    }
+
+    /// Makes a mark for a file on Drive, or puts it in the place of an older
+    /// mark. Never in the place of anything else.
+    fn show(&mut self, id: &str, path: &str, now: &Now) -> Result<Outcome> {
+        let known = &now.mirror[id];
+        let mark = Mark {
+            id: id.into(),
+            md5: known.md5.clone().unwrap_or_default(),
+            size: known.size,
+            modified_ms: known.modified_ms,
+        };
+        let to = self.full(path);
+        // The folder may have been moved or deleted meanwhile.
+        if !self.full(parent(path)).is_dir() {
+            return Ok(Changed);
+        }
+        match now.local.entries.get(path) {
+            None => match mark.write(&to) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return Ok(Changed)
+                }
+                r => r?,
+            },
+            Some(e) if e.away.is_some() => {
+                let tmp = self.root.join(OWN_DIR).join("tmp").join("mark");
+                match fs::remove_file(&tmp) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        return Err(e.into())
+                    }
+                    _ => {}
+                }
+                mark.write(&tmp)?;
+                if !self.untouched(path, e) {
+                    return Ok(Changed);
+                }
+                fs::rename(&tmp, &to)?
+            }
+            Some(_) => return Ok(Changed),
+        }
+        self.step()?;
+        self.agree(id, path, &mark.md5, &mark.entry())?;
+        Ok(Done)
+    }
+
+    /// Where the content of a mark is. Usually that is the file it names, also
+    /// in Drive's trash. None: Drive does not have this content any more.
+    fn source(
+        &mut self,
+        e: &LocalEntry,
+        now: &Now,
+    ) -> Result<Option<RemoteFile>> {
+        let good = |f: &RemoteFile| f.md5.as_ref() == Some(&e.md5);
+        match self.remote.get(e.away.as_deref().unwrap_or_default()) {
+            Ok(f) if good(&f) => return Ok(Some(f)),
+            Ok(_) | Err(RemoteError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut twins: Vec<_> =
+            now.mirror.values().filter(|f| good(f)).cloned().collect();
+        twins.sort_by(|a, b| (a.trashed, &a.id).cmp(&(b.trashed, &b.id)));
+        for f in twins {
+            match self.remote.get(&f.id) {
+                Ok(f) if good(&f) => return Ok(Some(f)),
+                Ok(_) | Err(RemoteError::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(None)
     }
 
     /// The ID for something new on Drive. It is recorded first: if the answer
@@ -1517,6 +1639,10 @@ impl<R: Remote> Engine<R> {
                     id,
                     now.mirror[id].md5.as_deref().unwrap_or_default(),
                 )),
+                Action::Bring { path } => {
+                    let e = &now.local.entries[path];
+                    Some(part_name(e.away.as_deref()?, &e.md5))
+                }
                 _ => None,
             })
             .collect();
@@ -1538,8 +1664,34 @@ impl<R: Remote> Engine<R> {
     ) -> Result<Option<Job>> {
         self.step()?;
         let (id, path) = match a {
-            Action::Download { id, path } => {
-                let known = now.mirror[id].clone();
+            Action::Download { path, .. } | Action::Bring { path } => {
+                let known = if let Action::Download { id, .. } = a {
+                    now.mirror[id].clone()
+                } else {
+                    let seen = &now.local.entries[path];
+                    if !self.untouched(path, seen) {
+                        return Ok(None);
+                    }
+                    match self.source(seen, now)? {
+                        Some(f) => f,
+                        // It has another version now, or was deleted for good.
+                        // So there is nothing left that this could stand for.
+                        // First the record: nobody has deleted the file that
+                        // was at this path before.
+                        None => {
+                            if let Some(b) = now.base.by_path.get(path) {
+                                self.store.forget(&b.id)?
+                            }
+                            self.step()?;
+                            // Asking Drive took a while.
+                            if self.untouched(path, seen) {
+                                fs::remove_file(self.full(path))?
+                            }
+                            return Ok(None);
+                        }
+                    }
+                };
+                let id = &known.id;
                 let md5 = known.md5.clone().unwrap_or_default();
                 let tmp = self
                     .root
@@ -1573,6 +1725,7 @@ impl<R: Remote> Engine<R> {
                     tmp,
                     have,
                     seen,
+                    record: matches!(a, Action::Download { .. }),
                 }))));
             }
             Action::UploadEdit { id, path } => (Some(id), path),
@@ -1585,7 +1738,8 @@ impl<R: Remote> Engine<R> {
         if !(if seen.is_dir {
             self.full(path).is_dir()
         } else {
-            self.untouched(path, &seen)
+            // The planner never sends a mark. It has no content to send.
+            seen.away.is_none() && self.untouched(path, &seen)
         }) {
             return Ok(None);
         }
@@ -1654,6 +1808,7 @@ impl<R: Remote> Engine<R> {
             tmp,
             have,
             seen,
+            record,
         } = job;
         if found != md5 {
             fs::remove_file(tmp)?;
@@ -1673,6 +1828,7 @@ impl<R: Remote> Engine<R> {
             size: m.len(),
             mtime_ns: local::mtime_ns(&m),
             checked_ns: local::now_ns(),
+            away: None,
         };
         self.step()?;
         // The folder may have been moved or deleted meanwhile.
@@ -1692,7 +1848,9 @@ impl<R: Remote> Engine<R> {
         // tolerance could hide a real change.
         entry.checked_ns = local::now_ns();
         self.step()?;
-        self.agree(&known.id, path, md5, &entry)?;
+        if *record {
+            self.agree(&known.id, path, md5, &entry)?
+        }
         Ok(Done)
     }
 
@@ -1831,7 +1989,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
         (Ok(a), Ok(b)) => {
-            a.is_file() && (a.dev(), a.ino()) == (b.dev(), b.ino())
+            !a.is_dir() && (a.dev(), a.ino()) == (b.dev(), b.ino())
         }
         _ => false,
     }
@@ -1850,6 +2008,7 @@ fn folder() -> LocalEntry {
         size: 0,
         mtime_ns: 0,
         checked_ns: 0,
+        away: None,
     }
 }
 

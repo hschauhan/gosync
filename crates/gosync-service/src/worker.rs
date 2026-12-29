@@ -441,7 +441,10 @@ pub fn describe(a: &Action) -> Option<(Icon, &'static str, &str)> {
         }
         MoveLocal { to, .. } => (Icon::Move, "Moved here, as on Drive", to),
         MoveRemote { to, .. } => (Icon::Move, "Moved on Drive", to),
-        Download { path, .. } => (Icon::Down, "Downloaded", path),
+        Download { path, .. } | Bring { path } => {
+            (Icon::Down, "Downloaded", path)
+        }
+        Show { path, .. } => (Icon::Down, "On Drive only", path),
         UploadNew { path } => (Icon::Up, "Uploaded", path),
         UploadEdit { path, .. } => (Icon::Up, "Updated on Drive", path),
         TrashLocal { path, .. } => {

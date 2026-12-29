@@ -114,7 +114,8 @@ impl World {
     }
 }
 
-/// All paths with their content, or None for folders.
+/// All paths with their content, or None for folders. For a file that is only on
+/// Drive, the content is the text of its mark.
 pub fn tree(root: &Path) -> BTreeMap<String, Option<String>> {
     fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, Option<String>>) {
         for e in fs::read_dir(dir).unwrap() {
@@ -129,6 +130,8 @@ pub fn tree(root: &Path) -> BTreeMap<String, Option<String>> {
                 walk(&e.path(), &p, out);
             } else if e.file_type().unwrap().is_file() {
                 out.insert(p, Some(fs::read_to_string(e.path()).unwrap()));
+            } else if let Some(m) = gosync_core::local::Mark::read(&e.path()) {
+                out.insert(p, Some(m.text()));
             }
         }
     }

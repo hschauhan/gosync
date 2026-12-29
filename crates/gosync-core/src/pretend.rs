@@ -186,6 +186,20 @@ impl Drive {
         self.touched(id)
     }
 
+    /// Deletes everything in the trash for good.
+    pub fn empty_trash(&mut self) {
+        let ids: Vec<String> = self
+            .items
+            .keys()
+            .filter(|i| self.in_trash(i))
+            .cloned()
+            .collect();
+        for id in ids {
+            self.items.remove(&id);
+            self.removed.push(id)
+        }
+    }
+
     /// All items that are not in the trash.
     pub fn live(&self) -> Vec<RemoteFile> {
         self.items
