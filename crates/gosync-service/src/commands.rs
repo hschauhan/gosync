@@ -1394,7 +1394,17 @@ mod tests {
             let again = ["1", "1, skip/inner", "1", "1", "1", "save"];
             for no in [&["", ""][..], &["show", "n"], &["maybe"], &[]] {
                 let lines = [&again[..], no].concat();
-                let (code, text) = go(e, &["setup"], &lines);
+                let (mut code, mut text) = go(e, &["setup"], &lines);
+                // Until now it only downloads, so it may have been quick and
+                // bring the deleted file back, as it should.
+                for _ in 0..5 {
+                    if text.contains("1 deleted here") {
+                        break;
+                    }
+                    until("the file is back", || keep("a13.txt").exists());
+                    std::fs::remove_file(keep("a13.txt")).unwrap();
+                    (code, text) = go(e, &["setup"], &lines);
+                }
                 assert!(
                     code == 0
                         && text.contains("1 new file")
