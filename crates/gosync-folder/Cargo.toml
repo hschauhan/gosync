@@ -1,0 +1,18 @@
+[package]
+name = "gosync-folder"
+version = "1.0.0-alpha.4"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Files on demand: the folder that shows files that are only on Drive"
+
+[dependencies]
+gosync-core = { path = "../gosync-core" }
+
+[target.'cfg(unix)'.dependencies]
+fs4 = "1.1.1"
+fuser = "0.23"
+libc = "0.2"
+
+[dev-dependencies]
+gosync-core = { path = "../gosync-core", features = ["pretend"] }
+tempfile = "3"

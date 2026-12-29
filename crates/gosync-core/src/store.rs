@@ -234,22 +234,30 @@ impl Store {
 
     /// Both sides now agree on this item. Also clears a reserved ID for it.
     pub fn agree(&mut self, e: &BaseEntry) -> Result<()> {
+        self.agree_all(std::slice::from_ref(e))
+    }
+
+    /// The same for many items at once. The disk has to be waited for only
+    /// once then.
+    pub fn agree_all(&mut self, all: &[BaseEntry]) -> Result<()> {
         let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM base WHERE id=?", [&e.id])?;
-        tx.execute(
-            "INSERT INTO base VALUES(?,?,?,?,?,?,?)",
-            params![
-                e.id,
-                e.path,
-                e.is_dir,
-                e.md5,
-                e.size as i64,
-                e.mtime_ns,
-                e.checked_ns
-            ],
-        )?;
-        tx.execute("DELETE FROM pending_create WHERE path=?", [&e.path])?;
-        tx.execute("DELETE FROM pending_edit WHERE id=?", [&e.id])?;
+        for e in all {
+            tx.execute("DELETE FROM base WHERE id=?", [&e.id])?;
+            tx.execute(
+                "INSERT INTO base VALUES(?,?,?,?,?,?,?)",
+                params![
+                    e.id,
+                    e.path,
+                    e.is_dir,
+                    e.md5,
+                    e.size as i64,
+                    e.mtime_ns,
+                    e.checked_ns
+                ],
+            )?;
+            tx.execute("DELETE FROM pending_create WHERE path=?", [&e.path])?;
+            tx.execute("DELETE FROM pending_edit WHERE id=?", [&e.id])?;
+        }
         tx.commit()
     }
 

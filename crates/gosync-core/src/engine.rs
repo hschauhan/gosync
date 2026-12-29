@@ -10,6 +10,7 @@ use crate::local::{
 use crate::plan::{plan, Action, NameRules, Picks, RemoteView, Rules};
 use crate::remote::{Remote, RemoteError, RemoteFile, Transfer};
 use crate::store::{Base, BaseEntry, Store};
+use crate::turn::Turn;
 use crate::unsent::{Paper, Unsent};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -599,9 +600,12 @@ impl Drop for Pool {
     }
 }
 
+/// So many marks are recorded at once.
+const MARKS: usize = 1000;
+
 /// Named after its content, so that a download that was cut off can go on
 /// later.
-fn part_name(id: &str, md5: &str) -> String {
+pub fn part_name(id: &str, md5: &str) -> String {
     format!(
         "{}-{md5}.part",
         id.replace(
@@ -751,10 +755,26 @@ impl<R: Remote> Engine<R> {
                 if !others.is_empty() && pool.sending() > 0 {
                     (down, up, make) = Default::default();
                 } else {
-                    for a in others {
+                    let mut others = others.into_iter().peekable();
+                    while let Some(a) = others.next() {
                         self.tell(&mut pass, &a, now.size(&a), vec![])?;
-                        let result = self.run(&a, &now);
-                        pass.settle(a.clone(), now.size(&a), result)?;
+                        if !matches!(a, Action::Show { .. }) {
+                            let result = self.run(&a, &now);
+                            pass.settle(a.clone(), now.size(&a), result)?;
+                            continue;
+                        }
+                        // There can be very many of these.
+                        let mut some = vec![a];
+                        while some.len() < MARKS {
+                            let next = others
+                                .next_if(|a| matches!(a, Action::Show { .. }));
+                            let Some(a) = next else { break };
+                            some.push(a)
+                        }
+                        let results = self.show(&some, &now)?;
+                        for (a, result) in some.into_iter().zip(results) {
+                            pass.settle(a, 0, result)?
+                        }
                     }
                 }
                 pass.now = Some(now);
@@ -1265,8 +1285,7 @@ impl<R: Remote> Engine<R> {
         let mirror = self.store.remote()?;
         self.looked = self.peek();
         self.looking.read();
-        let local =
-            local::scan(&self.root, &base, &mut self.cache, &self.looking)?;
+        let local = self.scan(&base)?;
         // Another disk is in the way now. When it is gone again, the folder may
         // be empty. Without a record that is no deletion: what is on Drive is
         // downloaded.
@@ -1312,6 +1331,42 @@ impl<R: Remote> Engine<R> {
             mirror,
             view,
             local,
+        })
+    }
+
+    /// Reads the folder. A file that is renamed at that moment could be missed,
+    /// and then it would look as if nothing needed its content any more. So the
+    /// folder is read again after a rename.
+    fn scan(&mut self, base: &Base) -> Result<Local> {
+        let renames =
+            |turn: &Option<Turn>| turn.as_ref().map(Turn::renames).transpose();
+        // Files that were read once are not read again, so this gets quicker.
+        for _ in 0..4 {
+            let before = renames(&self.turn()?)?;
+            let found =
+                local::scan(&self.root, base, &mut self.cache, &self.looking)?;
+            if renames(&self.turn()?)? == before {
+                return Ok(found);
+            }
+        }
+        // Somebody renames all the time. They wait for this one.
+        let _turn = self.turn()?;
+        Ok(local::scan(
+            &self.root,
+            base,
+            &mut self.cache,
+            &self.looking,
+        )?)
+    }
+
+    /// Between a last look at a file and what is done to it, the program that
+    /// shows the folder must not do anything. Without files on demand there is
+    /// no such program.
+    fn turn(&self) -> Result<Option<Turn>> {
+        Ok(if self.options.on_demand {
+            Some(Turn::take(&self.root)?)
+        } else {
+            None
         })
     }
 
@@ -1424,7 +1479,7 @@ impl<R: Remote> Engine<R> {
                 self.agree(id, path, "", &folder())?;
                 Ok(Done)
             }
-            Action::Show { id, path } => self.show(id, path, now),
+            Action::Show { .. } => unreachable!("done many at a time"),
             Action::Download { .. }
             | Action::Bring { .. }
             | Action::UploadNew { .. }
@@ -1445,6 +1500,7 @@ impl<R: Remote> Engine<R> {
             }
             // The user's version is moved to the trash, never deleted.
             Action::SetAside { path } => {
+                let _turn = self.turn()?;
                 if !now
                     .local
                     .entries
@@ -1476,6 +1532,7 @@ impl<R: Remote> Engine<R> {
                 Ok(Done)
             }
             Action::TrashLocal { id, path } => {
+                let turn = self.turn()?;
                 let safe = match now.local.entries.get(path) {
                     Some(e) if e.is_dir => empty(&self.full(path))?,
                     Some(e) => self.untouched(path, e),
@@ -1485,6 +1542,7 @@ impl<R: Remote> Engine<R> {
                     return Ok(Changed);
                 }
                 self.put_away(path, &now.local.entries[path])?;
+                drop(turn);
                 self.step()?;
                 self.store.forget(id)?;
                 Ok(Done)
@@ -1523,9 +1581,47 @@ impl<R: Remote> Engine<R> {
         Ok(())
     }
 
-    /// Makes a mark for a file on Drive, or puts it in the place of an older
-    /// mark. Never in the place of anything else.
-    fn show(&mut self, id: &str, path: &str, now: &Now) -> Result<Outcome> {
+    /// Makes marks for files that are only on Drive, and records them.
+    fn show(
+        &mut self,
+        all: &[Action],
+        now: &Now,
+    ) -> Result<Vec<Result<Outcome>>> {
+        let (mut results, mut made) = (vec![], vec![]);
+        for a in all {
+            let Action::Show { id, path } = a else {
+                unreachable!("only marks")
+            };
+            self.step()?;
+            results.push(self.make_mark(id, path, now).map(|m| match m {
+                Some(entry) => {
+                    made.push(entry);
+                    Done
+                }
+                None => Changed,
+            }))
+        }
+        // First the marks have to be on the disk, then the record. After a
+        // power cut a mark that is recorded but not there would look as if the
+        // user had deleted the file.
+        let dirs: HashSet<&str> =
+            made.iter().map(|b| parent(&b.path)).collect();
+        for d in dirs {
+            on_disk(&self.full(d))?
+        }
+        self.step()?;
+        self.store.agree_all(&made)?;
+        Ok(results)
+    }
+
+    /// Makes one mark, or puts it in the place of an older mark. Never in the
+    /// place of anything else. Returns what is to be recorded.
+    fn make_mark(
+        &mut self,
+        id: &str,
+        path: &str,
+        now: &Now,
+    ) -> Result<Option<BaseEntry>> {
         let known = &now.mirror[id];
         let mark = Mark {
             id: id.into(),
@@ -1534,14 +1630,15 @@ impl<R: Remote> Engine<R> {
             modified_ms: known.modified_ms,
         };
         let to = self.full(path);
+        let turn = self.turn()?;
         // The folder may have been moved or deleted meanwhile.
         if !self.full(parent(path)).is_dir() {
-            return Ok(Changed);
+            return Ok(None);
         }
         match now.local.entries.get(path) {
             None => match mark.write(&to) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    return Ok(Changed)
+                    return Ok(None)
                 }
                 r => r?,
             },
@@ -1555,15 +1652,23 @@ impl<R: Remote> Engine<R> {
                 }
                 mark.write(&tmp)?;
                 if !self.untouched(path, e) {
-                    return Ok(Changed);
+                    return Ok(None);
                 }
                 fs::rename(&tmp, &to)?
             }
-            Some(_) => return Ok(Changed),
+            Some(_) => return Ok(None),
         }
-        self.step()?;
-        self.agree(id, path, &mark.md5, &mark.entry())?;
-        Ok(Done)
+        drop(turn);
+        let e = mark.entry();
+        Ok(Some(BaseEntry {
+            id: id.into(),
+            path: path.into(),
+            is_dir: false,
+            md5: mark.md5,
+            size: e.size,
+            mtime_ns: e.mtime_ns,
+            checked_ns: e.checked_ns,
+        }))
     }
 
     /// Where the content of a mark is. Usually that is the file it names, also
@@ -1684,6 +1789,7 @@ impl<R: Remote> Engine<R> {
                             }
                             self.step()?;
                             // Asking Drive took a while.
+                            let _turn = self.turn()?;
                             if self.untouched(path, seen) {
                                 fs::remove_file(self.full(path))?
                             }
@@ -1831,6 +1937,7 @@ impl<R: Remote> Engine<R> {
             away: None,
         };
         self.step()?;
+        let turn = self.turn()?;
         // The folder may have been moved or deleted meanwhile.
         if !self.full(parent(path)).is_dir() {
             return Ok(Changed);
@@ -1843,6 +1950,7 @@ impl<R: Remote> Engine<R> {
             None if !rename_new(tmp, &self.full(path))? => return Ok(Changed),
             None => {}
         }
+        drop(turn);
         // The new name counts as a change, but it was ours. UFS moves that
         // time once more a moment later. Then the file is read once again: a
         // tolerance could hide a real change.
@@ -1856,6 +1964,7 @@ impl<R: Remote> Engine<R> {
 
     /// Renames locally, never over something else.
     fn rename(&mut self, from: &str, to: &str) -> Result<Outcome> {
+        let turn = self.turn()?;
         if !self.exists(from) || self.exists(to) {
             return Ok(Changed);
         }
@@ -1865,6 +1974,7 @@ impl<R: Remote> Engine<R> {
             self.store.clear_pending_rename()?;
             return Ok(Changed);
         }
+        drop(turn);
         on_disk(&self.full(parent(to)))?;
         on_disk(&self.full(parent(from)))?;
         self.step()?;

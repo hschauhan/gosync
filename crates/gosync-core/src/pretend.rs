@@ -27,7 +27,7 @@ pub struct Drive {
     /// IDs that were deleted for good.
     pub removed: Vec<String>,
     /// For new IDs and times.
-    next: u64,
+    pub next: u64,
     /// The next token is refused as too old.
     pub expired: bool,
     /// Counts down on each request; at 0 the connection drops.
