@@ -60,3 +60,26 @@ fn everything_names_the_same_version() {
     assert!(gosync_service::VERSION.starts_with(version));
     assert_eq!(gosync_service::VERSION.contains("not released"), coming);
 }
+
+/// Every program can say which commit it was built from.
+#[test]
+fn the_version_names_the_commit() {
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        out.status.success().then(|| text.trim().to_string())
+    };
+    let packed = include_str!("../../../COMMIT").trim();
+    let id = if git(&["ls-files", "--error-unmatch", "build.rs"]).is_some() {
+        // Not filled in here, only in a packed copy.
+        assert_eq!(packed, "$Format:%H$");
+        git(&["rev-parse", "HEAD"]).unwrap()
+    } else {
+        packed.to_string()
+    };
+    if id.starts_with('$') {
+        return; // copied without git
+    }
+    let version = gosync_service::VERSION;
+    assert!(version.ends_with(&format!(" ({})", &id[..8])), "{version}");
+}

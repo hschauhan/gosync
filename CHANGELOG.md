@@ -6,7 +6,8 @@ Two things about each release: what's new, and what's fixed.
 
 ### What's new
 
-Nothing yet.
+- `gosync --version` and the settings name the commit that GoSync was built from,
+  also in released versions (#89).
 
 ### What's fixed
 
