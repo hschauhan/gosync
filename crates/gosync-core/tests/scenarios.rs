@@ -5,6 +5,7 @@
 
 mod common;
 use common::*;
+use gosync_core::store::Store;
 use gosync_core::{Action, BothChanged, Deletes, Kind, Mode, SyncError};
 use std::fs;
 
@@ -1426,4 +1427,54 @@ fn an_undone_edit_and_a_new_one_on_drive() {
     assert_eq!(t["a.txt"].as_deref(), Some("theirs"));
     assert!(t.values().flatten().any(|t| t == "mine"), "{t:?}");
     assert_eq!(t, w.drive.d().tree());
+}
+
+/// After a power cut, whatever is in the record must be on the disk too.
+/// Otherwise it would look as if the user had deleted it, and it would go to
+/// the trash on Drive.
+#[test]
+fn on_the_disk_before_the_record() {
+    use gosync_core::engine::ON_DISK;
+    let w = World::new();
+    // Downloaded, sent, the same on both sides, and moved.
+    let dir = w.drive.d().mkdir("root", "dir");
+    w.drive.d().add(&dir, "down.txt", "down");
+    let old = w.drive.d().add("root", "old.txt", "old");
+    w.drive.d().add("root", "same.txt", "same");
+    w.write("same.txt", "same");
+    w.write("mine/up.txt", "up");
+    let check = |paths: &[&str]| {
+        let mut e = w.engine();
+        let here = w.folder();
+        ON_DISK.take();
+        // At each step: what is in the record was waited for before.
+        let record = w.dir.path().join("record.db");
+        e.crash = Some(Box::new(move || {
+            let base = Store::open(&record).unwrap().base().unwrap();
+            ON_DISK.with_borrow(|all| {
+                for p in base.by_path.keys().filter(|p| !p.contains("old")) {
+                    let up = here.join(p);
+                    let up = up.parent().unwrap();
+                    assert!(all.iter().any(|a| a == up), "{p}: its name");
+                    let own = here.join(p);
+                    assert!(all.contains(&own), "{p}: itself");
+                }
+            });
+            false
+        }));
+        e.sync().unwrap();
+        drop(e);
+        for p in paths {
+            let p = w.at(p);
+            ON_DISK.with_borrow(|all| assert!(all.contains(&p), "{p:?}"));
+        }
+    };
+    check(&["dir", "dir/down.txt", "mine/up.txt", "same.txt", "mine"]);
+    w.drive.d().mv(&old, &dir, "old2.txt");
+    ON_DISK.take();
+    w.engine().sync().unwrap();
+    ON_DISK.with_borrow(|all| {
+        assert!(all.contains(&w.at("dir")) && all.contains(&w.folder()))
+    });
+    assert_eq!(w.read("dir/old2.txt"), "old");
 }
