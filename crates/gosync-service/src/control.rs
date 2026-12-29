@@ -35,6 +35,7 @@ const IDLE: Duration = Duration::from_secs(3600);
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Transfer {
+    /// For example "Downloading".
     pub what: String,
     pub path: String,
     pub moved: u64,
@@ -730,7 +731,7 @@ impl Control {
                 .flat_map(|s| &s.rows)
                 .filter(|r| !r.path.is_empty())
                 .map(|r| Transfer {
-                    what: r.words.into(),
+                    what: r.doing().into(),
                     path: r.path.clone(),
                     moved: r.moved(),
                     size: r.size,

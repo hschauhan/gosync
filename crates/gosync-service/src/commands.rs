@@ -311,7 +311,7 @@ fn show(s: &Status, io: &Io) -> i32 {
             n if n == a.moved => "   checking".into(),
             n => format!("   {} of {}", size(a.moved), size(n)),
         };
-        io.say(&format!("  {}{how}", a.path));
+        io.say(&format!("  {}  {}{how}", a.what, a.path));
     }
     if !s.problems.is_empty() {
         io.say("\nCould not be synced:")
@@ -862,7 +862,10 @@ fn stay(env: &Env, io: &Io, demo: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::Transfer;
     use crate::server::{pairs, Server};
+    use crate::worker::Row;
+    use gosync_core::Action;
     use std::sync::mpsc::Sender;
     use std::sync::Arc;
 
@@ -942,6 +945,39 @@ mod tests {
         );
         // before Google has answered
         assert!(!shown(None, None).contains("storage"));
+    }
+
+    #[test]
+    fn each_transfer_says_which_way_it_goes() {
+        let (_keep, paper, io) = io();
+        let one = |a: Action, path: &str, moved| Transfer {
+            what: Row::new(&a, 0, Default::default()).doing().into(),
+            path: path.into(),
+            moved,
+            size: 8_000_000,
+        };
+        let down = Action::Download {
+            id: "1".into(),
+            path: "in.jpg".into(),
+        };
+        let up = Action::UploadNew {
+            path: "out.jpg".into(),
+        };
+        let s = Status {
+            active: vec![
+                one(down, "in.jpg", 3_100_000),
+                one(up, "out.jpg", 8_000_000),
+            ],
+            ..Status::default()
+        };
+        show(&s, &io);
+        let text = paper.text();
+        for line in [
+            "\n  Downloading  in.jpg   3.1 MB of 8.0 MB\n",
+            "\n  Uploading  out.jpg   checking\n",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
     }
 
     /// GoSync up to 1.0.0-alpha.2 waited for the question, and did not greet.

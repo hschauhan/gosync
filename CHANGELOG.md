@@ -24,6 +24,8 @@ Two things about each release: what's new, and what's fixed.
   (FreeBSD 15 and Linux). GoSync no longer looks at every file again and again,
   which saves battery. A regular look stays, in case a report is lost.
 - `gosync status` shows the storage used on Drive.
+- `gosync status` says for each file whether it is downloading or uploading
+  (#82).
 - `gosync --version` and the settings show which version it is. If it isn't
   released yet, they say so, and name the commit it was built from.
 

@@ -207,6 +207,15 @@ impl Row {
         self.moved.fetch_add(bytes, Relaxed);
     }
 
+    /// What goes on now. `words` tell what was done, once it is.
+    pub fn doing(&self) -> &'static str {
+        match self.icon {
+            Icon::Down => "Downloading",
+            Icon::Up => "Uploading",
+            _ => self.words,
+        }
+    }
+
     /// Bytes that are through.
     pub fn moved(&self) -> u64 {
         self.moved.load(Relaxed).min(self.size)

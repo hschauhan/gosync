@@ -24,9 +24,7 @@ pub fn current_row(ui: &mut Ui, s: &Row, speed: Option<&Speed>) {
         _ if size_all > 0 && moved == size_all => {
             "Checking that it is complete"
         }
-        Icon::Down => "Downloading",
-        Icon::Up => "Uploading",
-        _ => s.words,
+        _ => s.doing(),
     };
     activity_row(
         ui,
