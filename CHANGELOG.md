@@ -11,7 +11,8 @@ Two things about each release: what's new, and what's fixed.
 
 ### What's fixed
 
-Nothing yet.
+- An edit that you had undone could come back if the connection was lost at the
+  wrong moment (#92).
 
 ## 1.0.0-alpha.3 (2026-12-29)
 

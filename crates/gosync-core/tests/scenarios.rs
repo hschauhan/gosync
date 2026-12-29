@@ -1359,3 +1359,71 @@ fn many_changes_are_listed_quickly() {
     let list = e.unsent().unwrap();
     println!("{} changes in {:?}", list.len(), begin.elapsed());
 }
+
+/// An edit arrives on Drive, but that is not noted: a crash, or the answer got
+/// lost. Then the user undoes the edit. What is on Drive is our own upload, no
+/// newer version from somewhere else.
+#[test]
+fn an_edit_that_was_undone_stays_undone() {
+    for lost_answer in [true, false] {
+        let mut cut = 0;
+        for moment in 0..12 {
+            let w = World::new();
+            w.write("a.txt", "old");
+            w.engine().sync().unwrap();
+            w.write("a.txt", "edited");
+            let mut e = w.engine();
+            if lost_answer {
+                let mut d = w.drive.d();
+                (d.fail_in, d.fail_after) = (Some(moment), true);
+            } else {
+                let mut left = moment;
+                e.crash = Some(Box::new(move || {
+                    let now = left == 0;
+                    left = left.saturating_sub(1);
+                    now
+                }));
+            }
+            let r = e.sync();
+            drop(e);
+            w.drive.d().fail_in = None;
+            let there = w.drive.d().tree()["a.txt"].clone().unwrap();
+            cut += (r.is_err() && there == "edited") as usize;
+            w.write("a.txt", "old");
+            w.engine().sync().unwrap();
+            w.engine().sync().unwrap();
+            assert_eq!(w.read("a.txt"), "old", "moment {moment}");
+            assert_eq!(w.tree(), w.drive.d().tree());
+        }
+        assert!(cut > 0, "it was never cut off at the right moment");
+    }
+}
+
+/// The same, but somebody else has changed it on Drive after our upload. Then
+/// both versions are kept.
+#[test]
+fn an_undone_edit_and_a_new_one_on_drive() {
+    let w = World::new();
+    w.write("a.txt", "old");
+    w.engine().sync().unwrap();
+    w.write("a.txt", "edited");
+    let mut e = w.engine();
+    let mut left = 2;
+    e.crash = Some(Box::new(move || {
+        left -= 1;
+        left == 0
+    }));
+    e.sync().unwrap_err();
+    drop(e);
+    assert_eq!(w.drive.d().tree()["a.txt"].as_deref(), Some("edited"));
+    let id = w.id("a.txt");
+    w.drive.d().edit(&id, b"theirs");
+    w.write("a.txt", "mine");
+    for _ in 0..3 {
+        w.engine().sync().unwrap();
+    }
+    let t = w.tree();
+    assert_eq!(t["a.txt"].as_deref(), Some("theirs"));
+    assert!(t.values().flatten().any(|t| t == "mine"), "{t:?}");
+    assert_eq!(t, w.drive.d().tree());
+}

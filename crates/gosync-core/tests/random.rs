@@ -524,9 +524,19 @@ fn switch(seed: u64) -> usize {
                 want.remove(&u.path);
             }
             _ => {
-                let text = here.get(&u.path).unwrap_or_else(|| {
-                    panic!("seed {seed}: {u:?} is not here {story:#?}")
-                });
+                // The list has the name that it will get. If it was moved on
+                // Drive too, it still has another one here.
+                let sum = |t: &Option<String>| {
+                    let mut s = gosync_core::pretend::Sum::default();
+                    s.add(t.as_deref().unwrap_or_default().as_bytes());
+                    s.text()
+                };
+                let text = here
+                    .get(&u.path)
+                    .or_else(|| here.values().find(|t| sum(t) == u.md5))
+                    .unwrap_or_else(|| {
+                        panic!("seed {seed}: {u:?} is not here {story:#?}")
+                    });
                 // Drive has another one there, so this one, or a folder above
                 // it, gets a new name.
                 let name = got
@@ -576,6 +586,8 @@ fn the_list_of_changes_is_what_drive_gets() {
         env("GOSYNC_FIRST").unwrap_or(0),
         env("GOSYNC_RUNS").unwrap_or(300),
     );
+    // Once this test itself was wrong with this one.
+    switch(21478);
     let next = std::sync::atomic::AtomicU64::new(first);
     let all = std::sync::atomic::AtomicUsize::new(0);
     use std::sync::atomic::Ordering::Relaxed;

@@ -44,7 +44,7 @@ pub struct Store {
 }
 
 /// `meta` holds single values, such as the token for changes. `remote` is Drive
-/// as last seen, `base` what both sides agreed on. The two `pending` tables
+/// as last seen, `base` what both sides agreed on. The three `pending` tables
 /// note what is about to be done, so that it can be completed after a crash.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS base(
   checked_ns INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_create(
   path TEXT PRIMARY KEY, id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pending_edit(
+  id TEXT PRIMARY KEY, md5 TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_rename(
   one INTEGER PRIMARY KEY CHECK(one=1), src TEXT NOT NULL, dst TEXT NOT NULL);
 ";
@@ -247,6 +249,7 @@ impl Store {
             ],
         )?;
         tx.execute("DELETE FROM pending_create WHERE path=?", [&e.path])?;
+        tx.execute("DELETE FROM pending_edit WHERE id=?", [&e.id])?;
         tx.commit()
     }
 
@@ -268,7 +271,7 @@ impl Store {
     /// Drops an item from the base. Files are not touched.
     pub fn forget(&self, id: &str) -> Result<()> {
         self.db.execute("DELETE FROM base WHERE id=?", [id])?;
-        Ok(())
+        self.clear_pending_edit(id)
     }
 
     /// Moves an item, and everything below it, to a new path in the base.
@@ -326,6 +329,46 @@ impl Store {
     pub fn clear_pending_rename(&self) -> Result<()> {
         self.db.execute("DELETE FROM pending_rename", [])?;
         Ok(())
+    }
+
+    /// Notes the content of an edit before it is sent.
+    pub fn set_pending_edit(&self, id: &str, md5: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO pending_edit VALUES(?,?)",
+            [id, md5],
+        )?;
+        Ok(())
+    }
+
+    /// The edit is recorded, or is not what Drive has.
+    fn clear_pending_edit(&self, id: &str) -> Result<()> {
+        self.db
+            .execute("DELETE FROM pending_edit WHERE id=?", [id])?;
+        Ok(())
+    }
+
+    /// Edits that have arrived on Drive without being recorded: a crash, or the
+    /// answer got lost. Both sides had that content, so it belongs in the base.
+    /// Otherwise it would look like an edit that somebody made on Drive.
+    pub fn finish_edits(&mut self) -> Result<()> {
+        let tx = self.db.transaction()?;
+        // `checked_ns` 0: the content here is read again.
+        tx.execute(
+            "UPDATE base SET md5=r.md5, size=r.size, checked_ns=0 \
+                FROM remote r JOIN pending_edit p ON p.id=r.id \
+                WHERE base.id=r.id AND r.md5=p.md5 AND base.md5<>r.md5",
+            [],
+        )?;
+        // Not needed any more: it is in the base now, or Drive has something
+        // else. As long as Drive has the version before it, it may still come.
+        tx.execute(
+            "DELETE FROM pending_edit WHERE NOT EXISTS(\
+                SELECT 1 FROM remote r JOIN base b ON b.id=r.id \
+                WHERE r.id=pending_edit.id AND r.md5=b.md5 \
+                AND r.md5<>pending_edit.md5)",
+            [],
+        )?;
+        tx.commit()
     }
 
     /// The ID reserved for a new item at this path, if there is one.

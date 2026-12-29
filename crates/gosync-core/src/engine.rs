@@ -1224,6 +1224,7 @@ impl<R: Remote> Engine<R> {
 
     /// Reads the record and scans the local folder.
     fn look(&mut self) -> Result<Now> {
+        self.store.finish_edits()?;
         let mut base = self.store.base()?;
         let mirror = self.store.remote()?;
         self.looked = self.peek();
@@ -1589,6 +1590,7 @@ impl<R: Remote> Engine<R> {
         // meanwhile. Something new gets its ID here and now.
         let (id, home) = match id {
             Some(id) if self.unchanged_on_drive(&now.mirror[id])? => {
+                self.store.set_pending_edit(id, &seen.md5)?;
                 (id.clone(), None)
             }
             Some(_) => return Ok(None),
