@@ -2,7 +2,7 @@
 
 Two things about each release: what's new, and what's fixed.
 
-## 1.0.0-alpha.3 (not released yet)
+## 1.0.0-alpha.3 (2026-12-29)
 
 ### What's new
 
