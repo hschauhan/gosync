@@ -9,6 +9,7 @@
 //! GOSYNC_SEED repeats a single one.
 mod common;
 use common::*;
+use gosync_core::local::Mark;
 use gosync_core::{
     unsent, Deletes, Kind, Mode, RemoteError, Rules, Sends, SyncError,
 };
@@ -46,9 +47,91 @@ fn rel(root: &Path, p: &str) -> PathBuf {
     }
 }
 
-/// What a person might do in the local folder.
-fn local_op(root: &Path, r: &mut Rng, w: &mut Written) -> String {
+/// What a file contains, also if there is only a mark for it here. None: Drive
+/// has something else by now.
+fn content(text: &str, d: &Drive) -> Option<String> {
+    let Some(m) = Mark::parse(text) else {
+        return Some(text.into());
+    };
+    let (f, data) = d.items.get(&m.id)?;
+    (f.md5.as_ref() == Some(&m.md5))
+        .then(|| String::from_utf8(data.clone()).unwrap())
+}
+
+/// What the folder of files on demand does for the programs: one step, so that
+/// nobody sees anything in between.
+fn replace(root: &Path, path: &str, text: &str) {
+    let tmp = root.join("../written");
+    fs::write(&tmp, text).unwrap();
+    fs::rename(tmp, root.join(path)).unwrap();
+}
+
+/// What happens only with files on demand: a file is opened, its space is freed
+/// up again, or one file is moved over another.
+fn demand_op(root: &Path, r: &mut Rng, w: &mut Written, d: &Drive) -> String {
     let t = tree(root);
+    let files: Vec<_> = t
+        .iter()
+        .filter_map(|(p, c)| Some((p.clone(), c.clone()?)))
+        .collect();
+    let Some((f, text)) = r.pick(&files).cloned() else {
+        return String::new();
+    };
+    match (r.below(3), Mark::parse(&text)) {
+        (0, Some(_)) => {
+            let Some(text) = content(&text, d) else {
+                return String::new();
+            };
+            replace(root, &f, &text);
+            format!("open {f}")
+        }
+        (1, None) => {
+            let same = d.live().into_iter().find(|x| {
+                x.kind == Kind::File
+                    && x.size > 0
+                    && d.path(&x.id) == f
+                    && d.items[&x.id].1 == text.as_bytes()
+            });
+            let Some(x) = same else {
+                return String::new();
+            };
+            let mark = Mark {
+                id: x.id,
+                md5: x.md5.unwrap(),
+                size: x.size,
+                modified_ms: x.modified_ms,
+            };
+            let tmp = root.join("../freed");
+            mark.write(&tmp).unwrap();
+            fs::rename(tmp, root.join(&f)).unwrap();
+            format!("free {f}")
+        }
+        (2, _) => {
+            let (to, old) = r.pick(&files).unwrap();
+            if *to == f {
+                return String::new();
+            }
+            if let Some(old) = content(old, d) {
+                w.needed.remove(&old);
+            }
+            fs::rename(root.join(&f), root.join(to)).unwrap();
+            format!("local move {f} over {to}")
+        }
+        _ => String::new(),
+    }
+}
+
+/// What a person might do in the local folder.
+fn local_op(root: &Path, r: &mut Rng, w: &mut Written, d: &Drive) -> String {
+    let mut t = tree(root);
+    let marks: BTreeSet<String> = t
+        .iter()
+        .filter(|(_, c)| c.as_ref().is_some_and(|c| Mark::parse(c).is_some()))
+        .map(|(p, _)| p.clone())
+        .collect();
+    for c in t.values_mut().flatten() {
+        *c = content(c, d).unwrap_or_default()
+    }
     let files: Vec<_> = t
         .iter()
         .filter(|(_, c)| c.is_some())
@@ -79,7 +162,12 @@ fn local_op(root: &Path, r: &mut Rng, w: &mut Written) -> String {
                 return String::new();
             };
             w.needed.remove(t[f].as_ref().unwrap());
-            fs::write(rel(root, f), w.new_text(r)).unwrap();
+            let text = w.new_text(r);
+            if marks.contains(f) {
+                replace(root, f, &text)
+            } else {
+                fs::write(rel(root, f), text).unwrap()
+            }
             format!("local edit {f}")
         }
         6 | 7 if free => {
@@ -225,7 +313,7 @@ fn choose(d: &Drive, r: &mut Rng) -> gosync_core::Picks {
     p
 }
 
-fn run(seed: u64, picky: bool) -> (usize, usize) {
+fn run(seed: u64, picky: bool, on_demand: bool) -> (usize, usize) {
     let mut r = Rng(seed);
     // With other rules one version may win, so only agreement is checked.
     let ruled = seed % 4 == 2;
@@ -247,8 +335,10 @@ fn run(seed: u64, picky: bool) -> (usize, usize) {
         }
         for _ in 0..r.below(7) {
             let mut wr = written.lock().unwrap();
-            let s = if r.one_in(2) {
-                local_op(&w.folder(), &mut r, &mut wr)
+            let s = if on_demand && r.one_in(3) {
+                demand_op(&w.folder(), &mut r, &mut wr, &w.drive.d())
+            } else if r.one_in(2) {
+                local_op(&w.folder(), &mut r, &mut wr, &w.drive.d())
             } else {
                 drive_op(&mut w.drive.d(), &mut r, &mut wr, false)
             };
@@ -258,6 +348,8 @@ fn run(seed: u64, picky: bool) -> (usize, usize) {
         e.options.deletes = Deletes::Allow;
         e.options.picks = picks.clone();
         e.options.rules = rules;
+        // Sometimes it is switched off and on again.
+        e.options.on_demand = on_demand && !r.one_in(6);
         e.options.lanes = if seed % 3 == 0 { 3 } else { 1 }.into();
         w.drive.d().garble = if seed % 5 == 0 { r.below(3) } else { 0 };
         story.lock().unwrap().push(format!("PICKS {picks:?}"));
@@ -285,10 +377,12 @@ fn run(seed: u64, picky: bool) -> (usize, usize) {
             left -= 1;
             if meddle && r2.one_in(4) {
                 let mut wr = wr.lock().unwrap();
-                let s = if r2.one_in(3) {
+                let s = if on_demand && r2.one_in(3) {
+                    demand_op(&root, &mut r2, &mut wr, &dr.d())
+                } else if r2.one_in(3) {
                     drive_op(&mut dr.d(), &mut r2, &mut wr, true)
                 } else {
-                    local_op(&root, &mut r2, &mut wr)
+                    local_op(&root, &mut r2, &mut wr, &dr.d())
                 };
                 st.lock().unwrap().push(format!("  during sync: {s}"));
             }
@@ -304,10 +398,41 @@ fn run(seed: u64, picky: bool) -> (usize, usize) {
         }
         w.drive.d().fail_in = None;
         w.drive.d().garble = 0;
+        // What a mark needs must never be in the trash because of us.
+        if on_demand && seed % 3 == 0 {
+            w.drive.d().empty_trash()
+        }
     }
     if picky {
         settle(&w, &picks, seed, &story);
     }
+    let mut calm = !on_demand;
+    for _ in 0..8 {
+        if calm {
+            break;
+        }
+        let mut e = w.engine();
+        e.options.deletes = Deletes::Allow;
+        e.options.rules = rules;
+        e.options.on_demand = true;
+        let rep = e.sync().unwrap();
+        story.lock().unwrap().push(format!("DEMAND {rep:?}"));
+        calm = rep.done.is_empty() && rep.failed.is_empty();
+    }
+    let mut marks = w.tree();
+    for c in marks.values_mut().flatten() {
+        *c = content(c, &w.drive.d()).unwrap_or_else(|| format!("old {c}"))
+    }
+    if on_demand && (!calm || marks != w.drive.d().tree()) {
+        for s in story.lock().unwrap().iter().filter(|s| !s.is_empty()) {
+            println!("{s}");
+        }
+        let there = w.drive.d().tree();
+        panic!(
+            "seed {seed}: settled={calm}\nhere:  {marks:?}\ndrive: {there:?}"
+        );
+    }
+    // Without files on demand, everything is here.
     let mut calm = false;
     for _ in 0..8 {
         let mut e = w.engine();
@@ -385,8 +510,13 @@ fn nothing_is_lost_and_both_sides_agree() {
     let env =
         |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
     if let Some(s) = env("GOSYNC_SEED") {
-        run(s, s % 2 == 1);
+        run(s, s % 2 == 1, false);
+        run(s, s % 2 == 1, true);
         return;
+    }
+    // Mistakes were found with these.
+    for seed in [1768, 12276, 14208, 18545] {
+        run(seed, false, true);
     }
     let runs = env("GOSYNC_RUNS").unwrap_or(300);
     let first = env("GOSYNC_FIRST").unwrap_or(0);
@@ -404,9 +534,11 @@ fn nothing_is_lost_and_both_sides_agree() {
                 if seed >= first + runs {
                     return;
                 }
-                let (a, b) = run(seed, seed % 2 == 1);
-                c.fetch_add(a, Relaxed);
-                o.fetch_add(b, Relaxed);
+                for on_demand in [false, true] {
+                    let (a, b) = run(seed, seed % 2 == 1, on_demand);
+                    c.fetch_add(a, Relaxed);
+                    o.fetch_add(b, Relaxed);
+                }
             });
         }
     });
@@ -468,7 +600,7 @@ fn switch(seed: u64) -> usize {
             story.push(if r.one_in(3) {
                 drive_op(&mut w.drive.d(), &mut r, &mut wr, false)
             } else {
-                local_op(&w.folder(), &mut r, &mut wr)
+                local_op(&w.folder(), &mut r, &mut wr, &w.drive.d())
             });
         }
         calm(Mode::DownloadOnly, &w, &mut story);

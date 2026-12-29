@@ -82,6 +82,7 @@ pub(crate) struct Paper<'a> {
     pub names: NameRules,
     pub picks: &'a Picks,
     pub rules: Rules,
+    pub on_demand: bool,
     /// What gets a new name, and the one it has now.
     pub renamed: HashMap<String, String>,
 }
@@ -106,6 +107,7 @@ impl Paper<'_> {
                 &self.local,
                 self.root,
                 &self.rules,
+                self.on_demand,
             );
             // As in a pass: only the first stage with something to do.
             let stage = plan
@@ -177,11 +179,13 @@ impl Paper<'_> {
         };
         self.mirror.insert(id.into(), f);
         self.agree(id, path, kind == Kind::Folder);
+        // Whatever was sent is here too.
+        self.local.entries.get_mut(path)?.away = None;
         Some(())
     }
 
     /// Something from Drive arrives here.
-    fn arrive(&mut self, id: &str, path: &str) {
+    fn arrive(&mut self, id: &str, path: &str, away: bool) {
         let f = &self.mirror[id];
         let is_dir = f.kind == Kind::Folder;
         let e = LocalEntry {
@@ -190,6 +194,7 @@ impl Paper<'_> {
             size: f.size,
             mtime_ns: f.modified_ms * 1_000_000,
             checked_ns: 0,
+            away: away.then(|| id.into()),
         };
         self.local.entries.insert(path.into(), e);
         self.agree(id, path, is_dir);
@@ -232,8 +237,10 @@ impl Paper<'_> {
             }
             Forget { id, .. } => self.forget(&id),
             MakeLocalFolder { id, path } | Download { id, path } => {
-                self.arrive(&id, &path)
+                self.arrive(&id, &path, false)
             }
+            Show { id, path } => self.arrive(&id, &path, true),
+            Bring { path } => self.local.entries.get_mut(&path)?.away = None,
             MoveLocal { id, to } => {
                 let from = self.base.path_of.get(&id)?.clone();
                 rename(&mut self.local.entries, &from, &to);

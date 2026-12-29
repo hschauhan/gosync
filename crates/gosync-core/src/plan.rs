@@ -31,6 +31,11 @@ pub enum Action {
     MoveRemote { id: String, to: String },
     /// Gets a new file, or a new version of one, from Drive.
     Download { id: String, path: String },
+    /// Files on demand: makes a mark for a file on Drive, or renews it.
+    Show { id: String, path: String },
+    /// Files on demand: gets the content for a mark that is to be sent to
+    /// Drive as something else. Nothing is recorded.
+    Bring { path: String },
     /// Sends a file that is not on Drive yet.
     UploadNew { path: String },
     /// Sends a new version of a file.
@@ -413,6 +418,8 @@ struct Planner<'a> {
     view: &'a RemoteView,
     local: &'a Local,
     root: &'a str,
+    /// Files that are not here yet get a mark only.
+    on_demand: bool,
     /// Paths that are part of a local move being sent to Drive.
     moving: BTreeSet<String>,
 }
@@ -456,6 +463,19 @@ impl<'a> Planner<'a> {
     /// The file at this path, if there is one here.
     fn local_file(&self, path: &str) -> Option<&'a LocalEntry> {
         self.local.entries.get(path).filter(|e| !e.is_dir)
+    }
+
+    /// The step that brings a file from Drive to this path.
+    fn get(&self, id: &str, path: &str) -> Action {
+        let (id, to) = (id.to_string(), path.to_string());
+        // What is here stays here, and gets the new version. A mark for an
+        // empty file would save nothing.
+        let real = self.local_file(path).is_some_and(|e| e.away.is_none());
+        if self.on_demand && !real && self.mirror[&id].size > 0 {
+            Action::Show { id, path: to }
+        } else {
+            Action::Download { id, path: to }
+        }
     }
 
     /// Whether there is a folder at this path here.
@@ -527,6 +547,7 @@ pub fn plan(
     local: &Local,
     root: &str,
     rules: &Rules,
+    on_demand: bool,
 ) -> Plan {
     use Action::*;
     let mut p = Planner {
@@ -535,9 +556,26 @@ pub fn plan(
         view,
         local,
         root,
+        on_demand,
         moving: BTreeSet::new(),
     };
     let mut out = Plan::default();
+
+    // Where the marks are, by the ID of the file. As long as there is one, the
+    // content on Drive is neither deleted nor replaced: it is brought here
+    // first.
+    let mut marks: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (path, e) in &local.entries {
+        if let Some(id) = &e.away {
+            marks.entry(id).or_default().push(path)
+        }
+    }
+    let bring = |id: &str| {
+        let all = marks.get(id).into_iter().flatten();
+        all.map(|path| Bring {
+            path: path.to_string(),
+        })
+    };
 
     // Files that are new here, by content: how local moves are recognised.
     let mut fresh: HashMap<(&str, u64), Vec<&str>> = HashMap::new();
@@ -708,9 +746,13 @@ pub fn plan(
             .into_iter()
             .flatten()
             .filter(|c| !p.skip(c));
-        // Of several copies, prefer the one that kept its name.
+        // Of several copies, prefer the mark of this very file, then the one
+        // that kept its name.
         let best = cands
-            .min_by_key(|c| (name(c) != name(&b.path), **c))
+            .min_by_key(|c| {
+                let own = local.entries[**c].away.as_ref() == Some(&b.id);
+                (!own, name(c) != name(&b.path), **c)
+            })
             .map(|c| c.to_string());
         if let Some(to) = best {
             let home = parent(&to);
@@ -737,7 +779,9 @@ pub fn plan(
         }
         let here = p.local_file(&path);
         // Compared with what both sides last agreed on.
-        let edited_here = here.is_some_and(|e| e.md5 != b.md5);
+        // An old mark for this very file is no edit: nobody can write in it.
+        let edited_here = here
+            .is_some_and(|e| e.md5 != b.md5 && e.away.as_ref() != Some(&b.id));
         match view.state(&b.id) {
             State::Held => {}
             State::Gone if here.is_none() || edited_here => {
@@ -752,6 +796,9 @@ pub fn plan(
                     // Deleted here, but edited there: the edit wins. Without a
                     // record it is a new file from Drive and is downloaded.
                     None if edited_there => files.push(Forget { id, path }),
+                    None if marks.contains_key(b.id.as_str()) => {
+                        files.extend(bring(&id))
+                    }
                     None => files.push(TrashRemote { id, path }),
                     Some(e)
                         if edited_here && edited_there && e.md5 == there =>
@@ -761,11 +808,25 @@ pub fn plan(
                     Some(_) if edited_here && edited_there => {
                         files.push(Forget { id, path })
                     }
+                    Some(e)
+                        if edited_here
+                            && e.away.is_none()
+                            && marks.contains_key(b.id.as_str()) =>
+                    {
+                        files.extend(bring(&id))
+                    }
                     Some(_) if edited_here => {
                         files.push(UploadEdit { id, path })
                     }
-                    Some(_) if edited_there => {
-                        files.push(Download { id, path })
+                    Some(_) if edited_there => files.push(p.get(&id, &path)),
+                    // The mark of another file with the same content, or an
+                    // old one. Or no marks are wanted any more.
+                    Some(e)
+                        if e.away.as_ref().is_some_and(|mark| {
+                            !on_demand || *mark != id || e.md5 != b.md5
+                        }) =>
+                    {
+                        files.push(p.get(&id, &path))
                     }
                     Some(_) => {}
                 }
@@ -784,7 +845,8 @@ pub fn plan(
         }
         let (id, to) = (id.clone(), path.clone());
         files.push(match local.entries.get(path) {
-            None => Download { id, path: to },
+            None => p.get(&id, &to),
+            Some(e) if e.away.as_ref() == Some(&id) => p.get(&id, &to),
             Some(e) if !e.is_dir && Some(&e.md5) == f.md5.as_ref() => {
                 Adopt { id, path: to }
             }

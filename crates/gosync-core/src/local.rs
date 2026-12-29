@@ -32,6 +32,79 @@ pub struct LocalEntry {
     pub mtime_ns: i64,
     /// When size and time were read.
     pub checked_ns: i64,
+    /// Only a mark is here, the content is on Drive under this ID.
+    pub away: Option<String>,
+}
+
+/// Stands for a file whose content is only on Drive: a link that leads
+/// nowhere, in the place of the file. So it moves and disappears with its
+/// folder like a file, no program can take it for the content, and what is not
+/// there was really deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub id: String,
+    pub md5: String,
+    pub size: u64,
+    pub modified_ms: i64,
+}
+
+impl Mark {
+    /// Where the link leads. No other link begins like this.
+    pub fn text(&self) -> String {
+        let Mark {
+            id,
+            md5,
+            size,
+            modified_ms,
+        } = self;
+        format!("gosync-on-drive:{id}:{md5}:{size}:{modified_ms}")
+    }
+
+    /// None if this is any other link.
+    pub fn parse(text: &str) -> Option<Mark> {
+        let mut parts = text.strip_prefix("gosync-on-drive:")?.split(':');
+        let mark = Mark {
+            id: parts.next()?.into(),
+            md5: parts.next()?.into(),
+            size: parts.next()?.parse().ok()?,
+            modified_ms: parts.next()?.parse().ok()?,
+        };
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        // Only what `text` would write, to the last letter.
+        (mark.text() == text
+            && !mark.id.is_empty()
+            && mark.md5.len() == 32
+            && mark.md5.bytes().all(hex))
+        .then_some(mark)
+    }
+
+    /// The mark at this path, if there is one.
+    pub fn read(path: &Path) -> Option<Mark> {
+        Mark::parse(fs::read_link(path).ok()?.to_str()?)
+    }
+
+    /// Makes the mark. Fails if there is anything at this path.
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(self.text(), path);
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// As the scan finds it.
+    pub fn entry(&self) -> LocalEntry {
+        LocalEntry {
+            is_dir: false,
+            md5: self.md5.clone(),
+            size: self.size,
+            mtime_ns: self.modified_ms.saturating_mul(1_000_000),
+            checked_ns: 0,
+            away: Some(self.id.clone()),
+        }
+    }
 }
 
 /// Everything in the synced folder, by path. Paths are relative and use "/".
@@ -300,6 +373,7 @@ fn walk(
                     size: 0,
                     mtime_ns: 0,
                     checked_ns,
+                    away: None,
                 },
             );
             if let Err(e) = walk(root, &path, own, base, cache, looking, out) {
@@ -348,9 +422,12 @@ fn walk(
                 size,
                 mtime_ns: mtime,
                 checked_ns,
+                away: None,
             };
             cache.insert(path.clone(), e.clone());
             out.entries.insert(path, e);
+        } else if let Some(mark) = Mark::read(&item.path()) {
+            out.entries.insert(path, mark.entry());
         } else {
             out.unreadable
                 .insert(path, "links and special files are not synced".into());
@@ -389,6 +466,33 @@ pub fn within(path: &str, top: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_own_links_are_marks() {
+        let mark = Mark {
+            id: "1aB_-9".into(),
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            size: 12,
+            modified_ms: -5,
+        };
+        let text = mark.text();
+        assert_eq!(Mark::parse(&text), Some(mark.clone()));
+        for other in [
+            "",
+            "/etc/passwd",
+            "gosync-on-drive:",
+            &text.replace("1aB_-9", ""),
+            &text.replace(":12:", ":+12:"),
+            &text.replace(":12:", ":-12:"),
+            &text.replace("0123", "012"),
+            &text.replace("abc", "ABC"),
+            &format!("{text}:"),
+            &format!("{text} "),
+            &format!("/{text}"),
+        ] {
+            assert_eq!(Mark::parse(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn counts_only_what_is_read() {
