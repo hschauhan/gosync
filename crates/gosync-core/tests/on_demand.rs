@@ -6,8 +6,13 @@
 mod common;
 use common::*;
 use gosync_core::local::Mark;
+use gosync_core::store::Store;
+use gosync_core::turn::Turn;
 use gosync_core::{Deletes, Engine, Mode, Report, SyncError};
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn engine(w: &World) -> Engine<Fake> {
     let mut e = w.engine();
@@ -375,4 +380,151 @@ fn a_file_written_meanwhile_stays() {
             );
         }
     }
+}
+
+/// Somebody looks at a file and is about to do something to it. The engine has
+/// to wait for them, whatever it wants to do there.
+#[test]
+fn waits_for_its_turn() {
+    let changes: [(&str, &dyn Fn(&World)); 5] = [
+        ("a new version", &|w| {
+            let id = w.id("a.txt");
+            w.drive.d().edit(&id, b"newer");
+        }),
+        ("deleted", &|w| {
+            let id = w.id("a.txt");
+            w.drive.d().trash_it(&id);
+        }),
+        ("moved", &|w| {
+            let id = w.id("a.txt");
+            w.drive.d().mv(&id, "root", "z.txt");
+        }),
+        ("a new version of what is here", &|w| {
+            open(w, "a.txt");
+            sync(w);
+            let id = w.id("a.txt");
+            w.drive.d().edit(&id, b"newer");
+        }),
+        ("a mark that needs its content", &|w| {
+            fs::rename(w.at("a.txt"), w.at("b.txt")).unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        let w = world();
+        change(&w);
+        let before = w.tree();
+        let (root, wrong) = (w.folder(), Arc::new(Mutex::new(vec![])));
+        let (seen, mut steps) = (wrong.clone(), 0);
+        let mut e = engine(&w);
+        // At each step somebody takes the turn, if the engine does not have it.
+        e.crash = Some(Box::new(move || {
+            let file = fs::File::options()
+                .append(true)
+                .create(true)
+                .open(root.join(".gosync/turn"))
+                .unwrap();
+            if file.try_lock().is_err() {
+                return false;
+            }
+            steps += 1;
+            let (root, seen) = (root.clone(), seen.clone());
+            std::thread::spawn(move || {
+                let before = tree(&root);
+                std::thread::sleep(Duration::from_millis(40));
+                if tree(&root) != before {
+                    seen.lock().unwrap().push(steps)
+                }
+                drop(file)
+            });
+            // until it has looked
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        }));
+        e.sync().unwrap();
+        drop(e);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(wrong.lock().unwrap().is_empty(), "{what}: {wrong:?}");
+        assert_ne!(w.tree(), before, "{what}");
+    }
+}
+
+/// While the folder is being read, a mark moves to where it was read already,
+/// and something new gets its old name. If that went unnoticed, the new file
+/// would replace the only copy of the old content.
+#[test]
+fn a_rename_during_the_scan() {
+    let w = World::new();
+    for d in ["a", "b"] {
+        w.drive.d().mkdir("root", d);
+        // so that reading takes a while
+        for i in 0..40 {
+            w.write(&format!("{d}/{i}"), &format!("{d}{i}"));
+        }
+    }
+    w.drive.d().add("root", "x", "old");
+    sync(&w);
+    sync(&w);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(SeqCst) {
+                engine(&w).sync().unwrap();
+            }
+        });
+        // Also if something goes wrong here.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst)
+            }
+        }
+        let _stop = Stop(&stop);
+        let mut at = "x".to_string();
+        for n in 0..400 {
+            let to = format!("{}/x", ["a", "b"][n % 2]);
+            {
+                let turn = Turn::take(&w.folder()).unwrap();
+                turn.count_rename().unwrap();
+                fs::rename(w.at(&at), w.at(&to)).unwrap();
+            }
+            fs::write(w.at(&at), format!("new {n}")).unwrap();
+            at = to;
+            std::thread::sleep(Duration::from_micros(n as u64 * 7 % 900));
+        }
+        // It is the one that was moved all the time.
+        fs::rename(w.at(&at), w.at("last")).unwrap();
+    });
+    for _ in 0..4 {
+        sync(&w);
+    }
+    if mark(&w, "last").is_some() {
+        open(&w, "last")
+    }
+    assert_eq!(w.read("last"), "old");
+    assert_eq!(w.drive.d().tree()["last"].as_deref(), Some("old"));
+}
+
+/// After a power cut, a mark that is recorded but not there would look as if
+/// the user had deleted the file.
+#[test]
+fn marks_are_on_the_disk_before_the_record() {
+    use gosync_core::engine::ON_DISK;
+    let w = world();
+    let dir = w.id("dir");
+    w.drive.d().add(&dir, "new.txt", "new");
+    ON_DISK.take();
+    let mut e = engine(&w);
+    let record = w.dir.path().join("record.db");
+    let there = w.at("dir");
+    e.crash = Some(Box::new(move || {
+        let base = Store::open(&record).unwrap().base().unwrap();
+        if base.by_path.contains_key("dir/new.txt") {
+            ON_DISK.with_borrow(|all| assert!(all.contains(&there)))
+        }
+        false
+    }));
+    e.sync().unwrap();
+    drop(e);
+    assert!(mark(&w, "dir/new.txt").is_some());
+    ON_DISK.with_borrow(|all| assert!(all.contains(&w.at("dir"))));
 }

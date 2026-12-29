@@ -1289,6 +1289,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuser"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "312abb68756e6f68014cc95c1399eb559fc3d737b86aa42932b816d08a47c7a8"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "log",
+ "nix",
+ "parking_lot",
+ "smallvec",
+ "zerocopy",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1708,6 +1723,17 @@ dependencies = [
  "md-5",
  "rusqlite",
  "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "gosync-folder"
+version = "1.0.0-alpha.4"
+dependencies = [
+ "fs4",
+ "fuser",
+ "gosync-core",
+ "libc",
  "tempfile",
 ]
 
@@ -2611,6 +2637,19 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
 
 [[package]]
 name = "no_std_io2"
