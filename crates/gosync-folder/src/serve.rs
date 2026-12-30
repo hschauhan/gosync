@@ -294,9 +294,7 @@ impl Filesystem for Shown {
         r: ReplyOpen,
     ) {
         // It gets the picture of an unknown file, and nothing is downloaded.
-        if self.tree.is_away(ino.0)
-            && reader::name(q.pid()).is_some_and(|n| reader::nobody_asked(&n))
-        {
+        if self.tree.is_away(ino.0) && reader::by_itself(q.pid()) {
             return r.error(Errno::EACCES);
         }
         match self.tree.open(ino.0, writes(flags)) {
