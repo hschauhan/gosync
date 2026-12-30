@@ -9,7 +9,7 @@ use gosync_core::local::Mark;
 use gosync_core::pretend::Fake;
 use gosync_core::{Engine, Kind, Mode, Options, Report};
 use gosync_folder::arrive::HEAD;
-use gosync_folder::tree::{Attr, Change, What, TOP};
+use gosync_folder::tree::{Attr, Change, Freed, What, TOP};
 use gosync_folder::{Source, Tree};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -29,6 +29,8 @@ struct Net {
     gate: AtomicU64,
     offline: AtomicBool,
     garble: AtomicBool,
+    /// Happens while Drive is asked whether it has a file.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct Pretended(Fake, Arc<Net>);
@@ -49,6 +51,17 @@ impl Pretended {
 }
 
 impl Source for Pretended {
+    fn safe(&self, mark: &Mark) -> io::Result<bool> {
+        if self.1.offline.load(SeqCst) {
+            return Err(io::Error::from_raw_os_error(libc::ENETUNREACH));
+        }
+        let safe = self.0.d().is_safe(&mark.id, &mark.md5);
+        if let Some(f) = self.1.meanwhile.lock().unwrap().take() {
+            f()
+        }
+        Ok(safe)
+    }
+
     fn piece(&self, mark: &Mark, from: u64, len: u64) -> io::Result<Vec<u8>> {
         let data = self.content(mark)?;
         self.1.pieces.lock().unwrap().push((from, len));
@@ -203,6 +216,23 @@ impl World {
         self.tree.write(fh, 0, data).unwrap();
         self.tree.sync(fh).unwrap();
         self.tree.close(fh)
+    }
+
+    /// Frees a file that GoSync knows with this content.
+    fn free(&self, path: &str, known: &[u8]) -> io::Result<Freed> {
+        let id = path.replace('/', "-");
+        let f = self.drive.d().items[&id].0.clone();
+        let mark = Mark {
+            id,
+            md5: {
+                let at = self.dir.path().join("known");
+                fs::write(&at, known).unwrap();
+                gosync_core::local::hash_file(&at).unwrap()
+            },
+            size: known.len() as u64,
+            modified_ms: f.modified_ms,
+        };
+        self.tree.free(std::path::Path::new(path), &mark)
     }
 
     fn away(&self, path: &str) -> bool {
@@ -817,4 +847,103 @@ fn work(seed: u64) {
     let mine = show(&mine);
     assert_eq!(here, mine, "seed {seed}, here: {story:#?}");
     assert_eq!(there, mine, "seed {seed}, on Drive: {story:#?}");
+}
+
+/// A file that is here and on Drive.
+fn here(data: &[u8]) -> World {
+    let w = World::new(&[("dir/a", data), ("b", b"other")]);
+    assert_eq!(w.read("dir/a").unwrap(), data);
+    until("the file is in its place", || !w.away("dir/a"));
+    w.sync();
+    w
+}
+
+#[test]
+fn frees_the_space_and_nothing_else() {
+    let data = big(3, 3 * MB);
+    let w = here(&data);
+    let before = w.on_drive();
+    let size = data.len() as u64;
+    assert_eq!(w.free("dir/a", &data).unwrap(), Freed::Yes(size));
+    assert!(w.away("dir/a"));
+    assert_eq!(w.free("dir/a", &data).unwrap(), Freed::Already);
+    // For the engine nothing has happened, and Drive is as before.
+    assert!(w.sync().done.is_empty());
+    assert_eq!(w.on_drive(), before);
+    assert_eq!(w.attr("dir/a").unwrap().size, data.len() as u64);
+    assert_eq!(w.read("dir/a").unwrap(), data);
+    until("the file is in its place", || !w.away("dir/a"));
+    assert!(w.sync().done.is_empty());
+}
+
+#[test]
+fn an_open_file_stays() {
+    let data = big(4, MB);
+    let w = here(&data);
+    for write in [false, true] {
+        let fh = w.open("dir/a", write);
+        assert_eq!(w.free("dir/a", &data).unwrap(), Freed::Open);
+        w.tree.close(fh)
+    }
+    // Opened while Drive was asked.
+    let w = Arc::new(w);
+    let fh = Arc::new(AtomicU64::new(0));
+    let (other, to) = (w.clone(), fh.clone());
+    *w.net.meanwhile.lock().unwrap() = Some(Box::new(move || {
+        to.store(other.open("dir/a", true), SeqCst)
+    }));
+    assert_eq!(w.free("dir/a", &data).unwrap(), Freed::Open);
+    let fh = fh.load(SeqCst);
+    w.tree.write(fh, 0, b"new").unwrap();
+    w.tree.close(fh);
+    assert_eq!(&w.read("dir/a").unwrap()[..3], b"new");
+}
+
+#[test]
+fn an_edited_file_stays() {
+    let data = big(5, MB);
+    let w = here(&data);
+    let at = w.hidden("dir/a");
+    let time = fs::metadata(&at).unwrap().modified().unwrap();
+    let mut new = data.clone();
+    new[MB / 2] ^= 1;
+    // The same size and time as before, so only the content tells.
+    let edit = move |to: &[u8]| {
+        fs::write(&at, to).unwrap();
+        let f = File::options().write(true).open(&at).unwrap();
+        f.set_modified(time).unwrap()
+    };
+    edit(&new);
+    assert_eq!(w.free("dir/a", &data).unwrap(), Freed::Changed);
+    edit(&data);
+    // The same again, but while Drive was asked.
+    let late = new.clone();
+    *w.net.meanwhile.lock().unwrap() = Some(Box::new(move || edit(&late)));
+    assert_eq!(w.free("dir/a", &data).unwrap(), Freed::Changed);
+    assert_eq!(fs::read(w.hidden("dir/a")).unwrap(), new);
+}
+
+#[test]
+fn what_drive_does_not_have_stays() {
+    let data = big(6, MB);
+    let w = here(&data);
+    w.net.offline.store(true, SeqCst);
+    assert_eq!(code(w.free("dir/a", &data)), libc::ENETUNREACH);
+    w.net.offline.store(false, SeqCst);
+    w.drive.d().trash_it("dir");
+    assert_eq!(w.free("dir/a", &data).unwrap(), Freed::NotOnDrive);
+    let w = here(&data);
+    w.drive.d().edit("dir-a", b"newer");
+    assert_eq!(w.free("dir/a", &data).unwrap(), Freed::NotOnDrive);
+    assert_eq!(fs::read(w.hidden("dir/a")).unwrap(), data);
+}
+
+#[test]
+fn a_program_stays() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = here(b"#!/bin/sh");
+    let rights = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(w.hidden("dir/a"), rights).unwrap();
+    assert_eq!(w.free("dir/a", b"#!/bin/sh").unwrap(), Freed::Program);
+    assert!(!w.away("dir/a"));
 }

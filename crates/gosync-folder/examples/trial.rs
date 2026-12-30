@@ -56,6 +56,11 @@ impl Slow {
 }
 
 impl Source for Slow {
+    fn safe(&self, mark: &Mark) -> io::Result<bool> {
+        self.online()?;
+        Ok(self.drive.d().is_safe(&mark.id, &mark.md5))
+    }
+
     fn piece(&self, mark: &Mark, from: u64, len: u64) -> io::Result<Vec<u8>> {
         self.say(format!("piece {} at {from}, {len}", mark.id));
         self.answer();

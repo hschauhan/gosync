@@ -68,6 +68,23 @@ pub struct Change {
     pub modified: Option<SystemTime>,
 }
 
+/// What became of a file whose space should be freed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freed {
+    /// Only on Drive now. The file has so many bytes.
+    Yes(u64),
+    /// It was only on Drive already.
+    Already,
+    /// A program has it open.
+    Open,
+    /// It is not what Drive has, or it changed a moment ago.
+    Changed,
+    /// Drive does not have this version, or has it in the trash.
+    NotOnDrive,
+    /// It is a program. Drive does not keep that right.
+    Program,
+}
+
 /// Which file is behind a name.
 #[derive(Clone, Debug)]
 enum Who {
@@ -152,6 +169,16 @@ fn time(s: i64, ns: i64) -> SystemTime {
 
 fn who(m: &Metadata) -> Who {
     Who::Real(m.dev(), m.ino())
+}
+
+/// Nobody has changed anything. The system sets the time of the last change
+/// itself, and no program can set it back.
+fn untouched(a: &Metadata, b: &Metadata) -> bool {
+    let all = |m: &Metadata| {
+        let times = [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()];
+        (m.len(), m.mode(), times)
+    };
+    all(a) == all(b)
 }
 
 fn attr(ino: u64, m: &Metadata) -> Attr {
@@ -817,6 +844,64 @@ impl Tree {
             self.now_here(&mut nodes, ino, &Arc::new(f))?;
         }
         Ok(())
+    }
+
+    /// Removes the content of a file that Drive has too, and leaves its mark.
+    /// In doubt, the file stays. `path` is a file in the hidden folder, and
+    /// `mark` says what GoSync knows to be on Drive.
+    pub fn free(&self, path: &Path, mark: &Mark) -> io::Result<Freed> {
+        let before = match self.see(path)? {
+            (Who::Mark(_), _) => return Ok(Freed::Already),
+            (_, m) => m,
+        };
+        if !before.is_file() || before.len() != mark.size {
+            return Ok(Freed::Changed);
+        }
+        if before.mode() & 0o111 != 0 {
+            return Ok(Freed::Program);
+        }
+        if self.is_open(path) {
+            return Ok(Freed::Open);
+        }
+        // What is in it now, and not what was noted at some time.
+        if hash_file(&self.full(path))? != mark.md5 {
+            return Ok(Freed::Changed);
+        }
+        if !self.0.source.safe(mark)? {
+            return Ok(Freed::NotOnDrive);
+        }
+        let n = self.0.next.fetch_add(1, Relaxed);
+        let new = self.0.root.join(OWN_DIR).join("open");
+        let new = new.join(format!("mark-{n}"));
+        let _ = fs::remove_file(&new);
+        // From here on nobody can open, rename or change it.
+        let _turn = Turn::take(&self.0.root)?;
+        let mut nodes = self.0.nodes.lock().unwrap();
+        if self.open_at(&nodes, path) {
+            return Ok(Freed::Open);
+        }
+        let (now, m) = self.see(path)?;
+        if now != who(&before) || !untouched(&before, &m) {
+            return Ok(Freed::Changed);
+        }
+        mark.write(&new)?;
+        if let Err(e) = fs::rename(&new, self.full(path)) {
+            let _ = fs::remove_file(&new);
+            return Err(e);
+        }
+        if let Some(ino) = nodes.by_path.get(path).copied() {
+            nodes.all.get_mut(&ino).unwrap().who = Who::Mark(mark.clone())
+        }
+        Ok(Freed::Yes(mark.size))
+    }
+
+    fn is_open(&self, path: &Path) -> bool {
+        self.open_at(&self.0.nodes.lock().unwrap(), path)
+    }
+
+    fn open_at(&self, nodes: &Nodes, path: &Path) -> bool {
+        let ino = nodes.by_path.get(path);
+        ino.is_some_and(|ino| !self.handles(*ino).is_empty())
     }
 
     /// Changes the size, the rights or the times.
