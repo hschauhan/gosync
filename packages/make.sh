@@ -260,7 +260,8 @@ Recommends: xdg-utils"
 /usr/share/icons/hicolor/*/apps/gosync.*
 /usr/$lib/gosync
 /usr/$lib/thunarx-3/gosync-menu.so
-/usr/$lib/nautilus/extensions-*/gosync-menu.so"
+/usr/$lib/nautilus/extensions-4/gosync-menu.so
+/usr/$lib/nautilus/extensions-3.0/gosync-menu.so"
     }
     cat > "$root.spec" <<END
 Name: $name
