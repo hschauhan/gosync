@@ -6,6 +6,7 @@
 //! FreeBSD hands over one request at a time. So whatever may have to wait for
 //! Drive is answered from a thread of its own.
 
+use crate::reader;
 use crate::tree::{Attr, Change, Tree, What};
 use fuser::*;
 use std::collections::HashMap;
@@ -286,12 +287,18 @@ impl Filesystem for Shown {
 
     fn open(
         &self,
-        _: &Request,
+        q: &Request,
         ino: INodeNo,
         flags: OpenFlags,
         _: bool,
         r: ReplyOpen,
     ) {
+        // It gets the picture of an unknown file, and nothing is downloaded.
+        if self.tree.is_away(ino.0)
+            && reader::name(q.pid()).is_some_and(|n| reader::nobody_asked(&n))
+        {
+            return r.error(Errno::EACCES);
+        }
         match self.tree.open(ino.0, writes(flags)) {
             Ok(fh) => r.opened(FileHandle(fh), FopenFlags::empty()),
             Err(e) => r.error(e.into()),

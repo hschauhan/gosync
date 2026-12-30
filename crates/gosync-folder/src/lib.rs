@@ -10,6 +10,7 @@
 
 pub mod arrive;
 pub mod opened;
+mod reader;
 pub mod serve;
 pub mod tree;
 

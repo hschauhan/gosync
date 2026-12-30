@@ -18,6 +18,8 @@ Two things about each release: what's new, and what's fixed.
     It only makes room here, and the file shows up again. To delete on Drive,
     choose **Delete from Google Drive** in the same menus, or run `gosync delete
     --remote PATH`. It asks first.
+  - A look into a folder downloads nothing (#99). Programs that make small pictures of
+    the files, or an index of their words, only get files that are here already.
   - **Free up space by itself** (#96): files that were not opened for 1, 3, 6 or 12
     months. It is off until you choose a time in the settings, or with `gosync
     free --auto MONTHS`.

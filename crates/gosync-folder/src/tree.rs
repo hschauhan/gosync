@@ -491,6 +491,13 @@ impl Tree {
         }
     }
 
+    /// Whether the content of this file would have to come from Drive.
+    pub fn is_away(&self, ino: u64) -> bool {
+        self.path(ino)
+            .and_then(|p| self.see(&p))
+            .is_ok_and(|(w, _)| matches!(w, Who::Mark(_)))
+    }
+
     /// The names in a folder. A number is only for those that have one.
     pub fn list(&self, ino: u64) -> io::Result<Vec<(OsString, What)>> {
         let path = self.path(ino)?;
@@ -633,11 +640,7 @@ impl Tree {
 
     /// Whether this change may have to wait for Drive.
     pub fn change_waits(&self, ino: u64, c: &Change) -> bool {
-        c.size.is_some_and(|s| s > 0)
-            && self
-                .path(ino)
-                .and_then(|p| self.see(&p))
-                .is_ok_and(|(w, _)| matches!(w, Who::Mark(_)))
+        c.size.is_some_and(|s| s > 0) && self.is_away(ino)
     }
 
     pub fn read(&self, fh: u64, from: u64, len: u64) -> io::Result<Vec<u8>> {
