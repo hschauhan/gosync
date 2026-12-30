@@ -197,12 +197,46 @@ fn unmount(at: &Path, force: bool) -> io::Result<()> {
         }
         c
     };
-    let out = c.arg("--").arg(at).output()?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let why = match within(c.arg("--").arg(at), PATIENCE)? {
+        Some((true, _)) => return Ok(()),
+        Some((false, why)) => why,
+        None => format!(
+            "A program still holds {} from before. GoSync goes on as soon as \
+                that program lets go of it, or is closed.",
+            at.display()
+        ),
+    };
     Err(io::Error::new(io::ErrorKind::ResourceBusy, why))
+}
+
+/// If a GoSync is killed right after it has begun to show the folder, FreeBSD
+/// can wait without end for a program that has opened it at that moment. The
+/// worker must not wait with it.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Runs a program: whether it worked, and what it said. None if it needs too
+/// long. Then it goes on alone.
+fn within(
+    c: &mut std::process::Command,
+    most: Duration,
+) -> io::Result<Option<(bool, String)>> {
+    use std::process::Stdio;
+    let (send, done) = std::sync::mpsc::channel();
+    let child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // It also waits for the end of a late one, whose number would stay taken.
+    std::thread::spawn(move || {
+        let _ = send.send(child.wait_with_output());
+    });
+    let Ok(out) = done.recv_timeout(most) else {
+        return Ok(None);
+    };
+    let out = out?;
+    let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Ok(Some((out.status.success(), said)))
 }
 
 /// Whether a file system begins at this folder.
@@ -976,5 +1010,19 @@ mod tests {
         assert_eq!(get(), Ok(()));
         let at = hidden(&w.folder()).join("later.txt");
         assert_eq!(fs::read(at).unwrap(), b"newer");
+    }
+
+    #[test]
+    fn does_not_wait_for_ever_for_a_program() {
+        let run = |text: &str, most| {
+            let mut c = std::process::Command::new("/bin/sh");
+            within(c.args(["-c", text]), Duration::from_millis(most)).unwrap()
+        };
+        assert_eq!(run("exit 0", 9000), Some((true, "".into())));
+        let no = run("echo busy >&2; exit 1", 9000);
+        assert_eq!(no, Some((false, "busy".into())));
+        let begin = Instant::now();
+        assert_eq!(run("exec sleep 6", 200), None);
+        assert!(begin.elapsed() < Duration::from_secs(4));
     }
 }
