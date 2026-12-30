@@ -49,6 +49,11 @@ pub struct State {
     /// Files that nobody has room for, and their size. What is in them comes
     /// from `stuff`.
     pub huge: HashMap<String, u64>,
+    /// For the next answers with content: cut it in half, and after that the
+    /// file gets this new content.
+    pub surprise: Vec<(bool, Option<Vec<u8>>)>,
+    /// Send the whole file, whatever part is asked for.
+    pub no_parts: bool,
     /// Items on one page of a list. 0: very few, so that there are many pages.
     pub page: usize,
     tokens: HashMap<String, u32>,
@@ -570,23 +575,37 @@ impl Server {
                 if r.q.get("alt").is_none() {
                     return Reply::Json(200, item(&d.get(id).unwrap()));
                 }
-                let from = r.head.get("range").and_then(|x| {
-                    x.strip_prefix("bytes=")?
-                        .strip_suffix('-')?
-                        .parse::<usize>()
-                        .ok()
+                let part = r.head.get("range").filter(|_| !st.no_parts);
+                let part = part.map(|x| {
+                    let x = x.strip_prefix("bytes=").unwrap();
+                    let (a, b) = x.split_once('-').unwrap();
+                    (a.parse::<usize>().unwrap(), b.parse::<usize>().ok())
                 });
+                let from = part.map(|p| p.0);
                 if let Some(size) = st.huge.get(id) {
                     return Reply::Huge(from.unwrap_or(0) as u64, *size);
                 }
                 let data = self.drive.d().items[id].1.clone();
                 self.drive.d().sent +=
                     data.len().saturating_sub(from.unwrap_or(0));
-                match from {
-                    Some(a) if a >= data.len() => {
+                if !st.surprise.is_empty() {
+                    let (cut, new) = st.surprise.remove(0);
+                    if let Some(new) = new {
+                        self.drive.d().edit(id, &new);
+                    }
+                    if cut {
+                        return Reply::Cut(data);
+                    }
+                }
+                match part {
+                    Some((a, _)) if a >= data.len() => {
                         refuse(416, "requestedRangeNotSatisfiable")
                     }
-                    Some(a) => Reply::Bytes(206, data[a..].to_vec(), vec![]),
+                    Some((a, b)) => {
+                        let end = b.map_or(data.len(), |b| b + 1);
+                        let end = end.min(data.len());
+                        Reply::Bytes(206, data[a..end].to_vec(), vec![])
+                    }
                     None => Reply::Bytes(200, data, vec![]),
                 }
             }

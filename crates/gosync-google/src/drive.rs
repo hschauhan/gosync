@@ -30,6 +30,8 @@ const FIELDS: &str =
 const CHUNK: u64 = 8 * 1024 * 1024;
 /// After so many failures in a row a request is given up.
 const TRIES: u32 = 6;
+/// The same while a program waits for the first byte.
+const SOON: u32 = 2;
 
 /// A file as Google describes it.
 #[derive(Deserialize)]
@@ -656,9 +658,10 @@ impl Google {
     }
 }
 
-impl Remote for Google {
-    fn helper(&self, t: &Transfer) -> Box<dyn Remote + Send> {
-        Box::new(Google {
+impl Google {
+    /// Another connection to the same Drive.
+    pub fn another(&self, t: &Transfer) -> Google {
+        Google {
             account: self.account.clone(),
             ep: self.ep.clone(),
             agent: self.agent.clone(),
@@ -673,7 +676,191 @@ impl Remote for Google {
             cancel: t.cancel.clone(),
             picture: Default::default(),
             hint: None,
-        })
+        }
+    }
+
+    /// Fails if Drive has another version of the file by now. Asked after an
+    /// answer has begun: then that answer is still from this version.
+    fn still(&mut self, id: &str, md5: &str) -> Result<()> {
+        match self.get(id)?.md5.as_deref() {
+            Some(m) if m == md5 => Ok(()),
+            _ => Err(RemoteError::NotFound),
+        }
+    }
+
+    /// The file in exactly this version, or `NotFound`. Goes on after what is
+    /// in `to`, and tells how much is there each time that changes.
+    pub fn version(
+        &mut self,
+        id: &str,
+        md5: &str,
+        to: &mut File,
+        tell: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        self.receive(id, Some(md5), to, tell)
+    }
+
+    /// A part of the file in exactly this version, or `NotFound`.
+    pub fn piece(
+        &mut self,
+        id: &str,
+        md5: &str,
+        from: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(vec![]);
+        }
+        let url = format!("{}/files/{}?alt=media", self.ep.api, encode(id));
+        let range = vec![("Range", format!("bytes={from}-{}", from + len - 1))];
+        let mut failed = 0;
+        loop {
+            self.check_stop()?;
+            match self.once(&Method::GET, &url, &range, ()) {
+                Err(RemoteError::Offline) => {}
+                Err(e) => return Err(e),
+                Ok(mut r) => {
+                    let status = r.status().as_u16();
+                    // One more, to notice an answer that is too long.
+                    let body = r
+                        .body_mut()
+                        .with_config()
+                        .limit(len + 1)
+                        .read_to_vec()
+                        .unwrap_or_default();
+                    match status {
+                        206 if body.len() as u64 == len => {
+                            self.traffic.fetch_add(len, Relaxed);
+                            self.still(id, md5)?;
+                            return Ok(body);
+                        }
+                        // Shorter than this version, or the whole file.
+                        416 | 200 => return Err(RemoteError::NotFound),
+                        // 206: the connection was lost. 401: a new token.
+                        206 | 401 => {}
+                        s if !worth_retrying(s, &body) => {
+                            return Err(problem(s, &body))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            failed += 1;
+            let soon = !self.limited;
+            if failed >= if soon { SOON } else { TRIES } {
+                return Err(self.give_up());
+            }
+            self.wait(if soon { 0 } else { failed })?
+        }
+    }
+
+    /// Gets a file. With a checksum: only this version of it, nothing that was
+    /// written is taken back, and without a connection it fails soon.
+    fn receive(
+        &mut self,
+        id: &str,
+        md5: Option<&str>,
+        to: &mut File,
+        tell: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        let url = format!("{}/files/{}?alt=media", self.ep.api, encode(id));
+        let (mut at, mut failed, mut renewed) =
+            (to.metadata().map_err(local)?.len(), 0, false);
+        let mut buf = vec![0u8; PIECE];
+        self.moved.store(at, Relaxed);
+        let begin = at;
+        loop {
+            self.check_stop()?;
+            let headers = if at > 0 {
+                vec![("Range", format!("bytes={at}-"))]
+            } else {
+                vec![]
+            };
+            let before = at;
+            match self.once(&Method::GET, &url, &headers, ()) {
+                Err(RemoteError::Offline) => {}
+                Err(e) => return Err(e),
+                Ok(mut r) => match r.status().as_u16() {
+                    s @ (200 | 206) => {
+                        if let Some(md5) = md5 {
+                            self.still(id, md5)?
+                        }
+                        // Google ignored the range and sends the file from the
+                        // start. Somebody may be reading what is there.
+                        let mut skip = 0;
+                        if s == 200 {
+                            match md5 {
+                                Some(_) => skip = at,
+                                None => at = 0,
+                            }
+                        }
+                        to.set_len(at).map_err(local)?;
+                        to.seek(SeekFrom::Start(at)).map_err(local)?;
+                        let want = r
+                            .headers()
+                            .get("content-length")
+                            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                            .map(|n| at - skip + n);
+                        let mut body = r.body_mut().as_reader();
+                        // Complete only if the promised number of bytes came
+                        // in.
+                        let whole = loop {
+                            self.check_stop()?;
+                            let part = self.limits.down.piece();
+                            match body.read(&mut buf[..part]) {
+                                Ok(0) => break want.is_none_or(|w| w == at),
+                                Ok(n) => {
+                                    let old = skip.min(n as u64);
+                                    skip -= old;
+                                    to.write_all(&buf[old as usize..n])
+                                        .map_err(local)?;
+                                    at += n as u64 - old;
+                                    self.moved.store(at, Relaxed);
+                                    tell(at);
+                                    self.traffic.fetch_add(n as u64, Relaxed);
+                                    // What we do not read, Google cannot send:
+                                    // this slows down the connection itself.
+                                    self.limits
+                                        .down
+                                        .hold(n, || self.check_stop().is_err());
+                                }
+                                Err(_) => break false,
+                            }
+                        };
+                        if whole {
+                            return Ok(());
+                        }
+                    }
+                    401 if !renewed => {
+                        renewed = true;
+                        continue;
+                    }
+                    // There is nothing after the part we have. Start over.
+                    416 if md5.is_some() => return Ok(()),
+                    416 => at = 0,
+                    s => {
+                        let body =
+                            r.body_mut().read_to_vec().unwrap_or_default();
+                        if !worth_retrying(s, &body) {
+                            return Err(problem(s, &body));
+                        }
+                    }
+                },
+            }
+            // As long as something arrives, the tries start counting anew.
+            failed = if at > before { 1 } else { failed + 1 };
+            let soon = md5.is_some() && at == begin && !self.limited;
+            if failed >= if soon { SOON } else { TRIES } {
+                return Err(self.give_up());
+            }
+            self.wait(if soon { 0 } else { failed })?;
+        }
+    }
+}
+
+impl Remote for Google {
+    fn helper(&self, t: &Transfer) -> Box<dyn Remote + Send> {
+        Box::new(self.another(t))
     }
 
     fn root_id(&mut self) -> Result<String> {
@@ -782,84 +969,7 @@ impl Remote for Google {
     }
 
     fn download(&mut self, id: &str, to: &mut File) -> Result<()> {
-        let url = format!("{}/files/{}?alt=media", self.ep.api, encode(id));
-        let (mut at, mut failed, mut renewed) =
-            (to.metadata().map_err(local)?.len(), 0, false);
-        let mut buf = vec![0u8; PIECE];
-        self.moved.store(at, Relaxed);
-        loop {
-            self.check_stop()?;
-            let headers = if at > 0 {
-                vec![("Range", format!("bytes={at}-"))]
-            } else {
-                vec![]
-            };
-            let before = at;
-            match self.once(&Method::GET, &url, &headers, ()) {
-                Err(RemoteError::Offline) => {}
-                Err(e) => return Err(e),
-                Ok(mut r) => match r.status().as_u16() {
-                    s @ (200 | 206) => {
-                        // Google ignored the range and sends the file from the
-                        // start.
-                        if s == 200 {
-                            at = 0
-                        }
-                        to.set_len(at).map_err(local)?;
-                        to.seek(SeekFrom::Start(at)).map_err(local)?;
-                        let want = r
-                            .headers()
-                            .get("content-length")
-                            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                            .map(|n| at + n);
-                        let mut body = r.body_mut().as_reader();
-                        // Complete only if the promised number of bytes came
-                        // in.
-                        let whole = loop {
-                            self.check_stop()?;
-                            let part = self.limits.down.piece();
-                            match body.read(&mut buf[..part]) {
-                                Ok(0) => break want.is_none_or(|w| w == at),
-                                Ok(n) => {
-                                    to.write_all(&buf[..n]).map_err(local)?;
-                                    at += n as u64;
-                                    self.moved.store(at, Relaxed);
-                                    self.traffic.fetch_add(n as u64, Relaxed);
-                                    // What we do not read, Google cannot send:
-                                    // this slows down the connection itself.
-                                    self.limits
-                                        .down
-                                        .hold(n, || self.check_stop().is_err());
-                                }
-                                Err(_) => break false,
-                            }
-                        };
-                        if whole {
-                            return Ok(());
-                        }
-                    }
-                    401 if !renewed => {
-                        renewed = true;
-                        continue;
-                    }
-                    // There is nothing after the part we have. Start over.
-                    416 => at = 0,
-                    s => {
-                        let body =
-                            r.body_mut().read_to_vec().unwrap_or_default();
-                        if !worth_retrying(s, &body) {
-                            return Err(problem(s, &body));
-                        }
-                    }
-                },
-            }
-            // As long as something arrives, the tries start counting anew.
-            failed = if at > before { 1 } else { failed + 1 };
-            if failed >= TRIES {
-                return Err(self.give_up());
-            }
-            self.wait(failed)?;
-        }
+        self.receive(id, None, to, &mut |_| {})
     }
 
     fn new_id(&mut self) -> Result<String> {
