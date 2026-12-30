@@ -31,6 +31,8 @@ Two things about each release: what's new, and what's fixed.
 
 ### What's fixed
 
+- On FreeBSD and Linux, the window closed by itself when it was about to show a
+  notification. The sync went on (#97).
 - An edit that you had undone could come back if the connection was lost at the
   wrong moment (#92).
 - After a power cut, files that had just been downloaded could end up in Drive's
