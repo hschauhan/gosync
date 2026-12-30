@@ -22,6 +22,8 @@ pub use engine::{
     Report, SyncError, Whole,
 };
 pub use local::{Look, Looking};
-pub use plan::{Action, BothChanged, NameRules, OneSide, Picks, Rules};
+pub use plan::{
+    is_kept, Action, BothChanged, NameRules, OneSide, Picks, Rules,
+};
 pub use remote::{Changes, Kind, Remote, RemoteError, RemoteFile, Transfer};
 pub use unsent::{Sends, Unsent};

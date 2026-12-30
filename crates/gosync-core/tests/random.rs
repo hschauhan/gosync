@@ -13,7 +13,7 @@ use gosync_core::local::Mark;
 use gosync_core::{
     unsent, Deletes, Kind, Mode, RemoteError, Rules, Sends, SyncError,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -329,6 +329,7 @@ fn run(seed: u64, picky: bool, on_demand: bool) -> (usize, usize) {
     let story = Arc::new(Mutex::new(Vec::<String>::new()));
     let (mut crashes, mut outages) = (0, 0);
     let mut picks = gosync_core::Picks::default();
+    let mut keep = std::collections::HashSet::new();
     for _ in 0..3 + r.below(6) {
         if picky && r.one_in(2) {
             picks = choose(&w.drive.d(), &mut r);
@@ -350,6 +351,12 @@ fn run(seed: u64, picky: bool, on_demand: bool) -> (usize, usize) {
         e.options.rules = rules;
         // Sometimes it is switched off and on again.
         e.options.on_demand = on_demand && !r.one_in(6);
+        e.options.shown = on_demand;
+        // Sometimes other folders are always kept here.
+        if on_demand && r.one_in(4) {
+            keep = choose(&w.drive.d(), &mut r).on
+        }
+        e.options.keep = keep.clone();
         e.options.lanes = if seed % 3 == 0 { 3 } else { 1 }.into();
         w.drive.d().garble = if seed % 5 == 0 { r.below(3) } else { 0 };
         story.lock().unwrap().push(format!("PICKS {picks:?}"));
@@ -415,9 +422,25 @@ fn run(seed: u64, picky: bool, on_demand: bool) -> (usize, usize) {
         e.options.deletes = Deletes::Allow;
         e.options.rules = rules;
         e.options.on_demand = true;
+        e.options.keep = keep.clone();
         let rep = e.sync().unwrap();
         story.lock().unwrap().push(format!("DEMAND {rep:?}"));
         calm = rep.done.is_empty() && rep.failed.is_empty();
+    }
+    for (path, c) in w.tree() {
+        let id = c.and_then(|c| gosync_core::local::Mark::parse(&c));
+        let Some(id) = id.map(|m| m.id) else { continue };
+        let all: HashMap<_, _> = {
+            let d = w.drive.d();
+            d.items
+                .iter()
+                .map(|(k, v)| (k.clone(), v.0.clone()))
+                .collect()
+        };
+        assert!(
+            !gosync_core::plan::is_kept(&keep, &all, &id),
+            "seed {seed}: {path} is not here"
+        );
     }
     let mut marks = w.tree();
     for c in marks.values_mut().flatten() {

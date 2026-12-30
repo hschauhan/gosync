@@ -14,7 +14,7 @@ use crate::plan::{plan, Action, NameRules, OneSide, Picks, RemoteView, Rules};
 use crate::remote::{Kind, RemoteFile};
 use crate::store::{Base, BaseEntry};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// What would happen on Drive.
@@ -82,7 +82,7 @@ pub(crate) struct Paper<'a> {
     pub names: NameRules,
     pub picks: &'a Picks,
     pub rules: Rules,
-    pub on_demand: bool,
+    pub keep: Option<&'a HashSet<String>>,
     /// What gets a new name, and the one it has now.
     pub renamed: HashMap<String, String>,
 }
@@ -107,7 +107,7 @@ impl Paper<'_> {
                 &self.local,
                 self.root,
                 &self.rules,
-                self.on_demand,
+                self.keep,
             );
             // As in a pass: only the first stage with something to do.
             let stage = plan

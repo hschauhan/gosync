@@ -57,6 +57,11 @@ pub struct Options {
     /// Files that are not here yet get a mark only, see `local::Mark`. If this
     /// is off, all marks are replaced by the files.
     pub on_demand: bool,
+    /// Files and folders that are always here nevertheless, by ID.
+    pub keep: HashSet<String>,
+    /// Another program shows the folder. Also true while marks are still being
+    /// replaced after `on_demand` was switched off.
+    pub shown: bool,
 }
 
 /// The number of transfers at the same time. All copies share it, so it can be
@@ -144,6 +149,13 @@ pub struct Progress {
     pub active: Vec<Active>,
 }
 
+impl Options {
+    /// What the planner wants to know about marks.
+    fn keeps(&self) -> Option<&HashSet<String>> {
+        self.on_demand.then_some(&self.keep)
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Options {
@@ -159,6 +171,8 @@ impl Default for Options {
             picks: Picks::default(),
             keep_free: 500_000_000,
             on_demand: false,
+            keep: HashSet::new(),
+            shown: false,
         }
     }
 }
@@ -922,7 +936,7 @@ impl<R: Remote> Engine<R> {
             &now.local,
             &self.root_id,
             &self.options.rules,
-            self.options.on_demand,
+            self.options.keeps(),
         );
         // Many deletions at once are more likely an accident than a wish.
         let total = plan.deletions + pass.deleted;
@@ -999,23 +1013,6 @@ impl<R: Remote> Engine<R> {
                     }
                     a => a.chosen(&self.options.rules),
                 };
-                // Not now: count it, hold it back, or leave it for later.
-                // The content of a mark is only brought here to change Drive.
-                if (a.changes_remote() || matches!(a, Action::Bring { .. }))
-                    && self.options.mode == Mode::DownloadOnly
-                {
-                    pass.report.not_sent += 1;
-                    continue;
-                } else if deleting && matches!(a, Action::TrashRemote { .. }) {
-                    pass.report.fresh += 1;
-                    continue;
-                } else if a.deletes() && too_many {
-                    pass.report.held.push(a);
-                    continue;
-                } else if writing(&a) {
-                    pass.report.fresh += 1;
-                    continue;
-                }
                 // Only a mark is here, and Drive wants the content of it.
                 let a = match a {
                     Action::UploadNew { path }
@@ -1030,8 +1027,26 @@ impl<R: Remote> Engine<R> {
                     }
                     a => a,
                 };
-                let twice =
-                    matches!(a, Action::Bring { .. }) && todo.contains(&a);
+                // Not now: count it, hold it back, or leave it for later.
+                // The content of a mark is only brought here to change Drive,
+                // or because no marks are wanted any more.
+                let bring = matches!(a, Action::Bring { .. });
+                if (a.changes_remote() || bring && self.options.on_demand)
+                    && self.options.mode == Mode::DownloadOnly
+                {
+                    pass.report.not_sent += 1;
+                    continue;
+                } else if deleting && matches!(a, Action::TrashRemote { .. }) {
+                    pass.report.fresh += 1;
+                    continue;
+                } else if a.deletes() && too_many {
+                    pass.report.held.push(a);
+                    continue;
+                } else if writing(&a) {
+                    pass.report.fresh += 1;
+                    continue;
+                }
+                let twice = bring && todo.contains(&a);
                 if !twice && !pass.skip.contains(&format!("{a:?}")) {
                     match a {
                         a if current => todo.push(a),
@@ -1271,7 +1286,7 @@ impl<R: Remote> Engine<R> {
             names: self.options.names,
             picks: &self.options.picks,
             rules: self.options.rules,
-            on_demand: self.options.on_demand,
+            keep: self.options.keeps(),
             renamed: HashMap::new(),
         };
         let no_end = io::Error::other("the changes could not be listed");
@@ -1363,7 +1378,7 @@ impl<R: Remote> Engine<R> {
     /// shows the folder must not do anything. Without files on demand there is
     /// no such program.
     fn turn(&self) -> Result<Option<Turn>> {
-        Ok(if self.options.on_demand {
+        Ok(if self.options.on_demand || self.options.shown {
             Some(Turn::take(&self.root)?)
         } else {
             None

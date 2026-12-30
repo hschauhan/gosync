@@ -418,8 +418,8 @@ struct Planner<'a> {
     view: &'a RemoteView,
     local: &'a Local,
     root: &'a str,
-    /// Files that are not here yet get a mark only.
-    on_demand: bool,
+    /// If there are marks: the files and folders that are kept here, by ID.
+    keep: Option<&'a HashSet<String>>,
     /// Paths that are part of a local move being sent to Drive.
     moving: BTreeSet<String>,
 }
@@ -465,13 +465,19 @@ impl<'a> Planner<'a> {
         self.local.entries.get(path).filter(|e| !e.is_dir)
     }
 
+    /// Whether a mark is enough for this file.
+    fn may_be_away(&self, id: &str) -> bool {
+        self.keep
+            .is_some_and(|keep| !is_kept(keep, self.mirror, id))
+    }
+
     /// The step that brings a file from Drive to this path.
     fn get(&self, id: &str, path: &str) -> Action {
         let (id, to) = (id.to_string(), path.to_string());
         // What is here stays here, and gets the new version. A mark for an
         // empty file would save nothing.
         let real = self.local_file(path).is_some_and(|e| e.away.is_none());
-        if self.on_demand && !real && self.mirror[&id].size > 0 {
+        if !real && self.mirror[&id].size > 0 && self.may_be_away(&id) {
             Action::Show { id, path: to }
         } else {
             Action::Download { id, path: to }
@@ -538,6 +544,27 @@ impl<'a> Planner<'a> {
     }
 }
 
+/// Whether an item, or a folder that it is in, is one of these.
+pub fn is_kept(
+    keep: &HashSet<String>,
+    mirror: &HashMap<String, RemoteFile>,
+    id: &str,
+) -> bool {
+    if keep.is_empty() {
+        return false;
+    }
+    let mut at = Some(id);
+    // Not without end, whatever Drive says.
+    for _ in 0..1000 {
+        let Some(id) = at else { return false };
+        if keep.contains(id) {
+            return true;
+        }
+        at = mirror.get(id).and_then(|f| f.parent.as_deref());
+    }
+    false
+}
+
 /// Compares the two sides with the base and lists the steps that make them the
 /// same. When there is doubt, nothing is deleted.
 pub fn plan(
@@ -547,7 +574,7 @@ pub fn plan(
     local: &Local,
     root: &str,
     rules: &Rules,
-    on_demand: bool,
+    keep: Option<&HashSet<String>>,
 ) -> Plan {
     use Action::*;
     let mut p = Planner {
@@ -556,7 +583,7 @@ pub fn plan(
         view,
         local,
         root,
-        on_demand,
+        keep,
         moving: BTreeSet::new(),
     };
     let mut out = Plan::default();
@@ -820,10 +847,10 @@ pub fn plan(
                     }
                     Some(_) if edited_there => files.push(p.get(&id, &path)),
                     // The mark of another file with the same content, or an
-                    // old one. Or no marks are wanted any more.
+                    // old one. Or the file is wanted here.
                     Some(e)
                         if e.away.as_ref().is_some_and(|mark| {
-                            !on_demand || *mark != id || e.md5 != b.md5
+                            *mark != id || e.md5 != b.md5 || !p.may_be_away(&id)
                         }) =>
                     {
                         files.push(p.get(&id, &path))
