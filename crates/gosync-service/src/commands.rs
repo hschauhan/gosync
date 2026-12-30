@@ -1360,6 +1360,19 @@ mod tests {
         let (code, text) = go(&["free", &one]);
         assert!(code == 0 && text.contains("Freed: 1 file"), "{text}");
         assert!(away("Keep/a1.txt") && here("Keep/a2.txt"));
+        // The menu of a file manager: only what makes sense there.
+        let can_free = |all: &[&str]| {
+            let all: Vec<_> = all.iter().map(|p| path(p)).collect();
+            let ask = serde_json::json!({ "paths": all });
+            let menu = crate::link::call_with(env, &["menu"], ask).unwrap();
+            let menu = menu.to_string();
+            assert!(menu.contains("\"keep\""), "{menu}");
+            menu.contains("\"free\"")
+        };
+        assert!(!can_free(&["Keep/a1.txt"]) && can_free(&["Keep/a2.txt"]));
+        assert!(
+            can_free(&["Keep"]) && can_free(&["Keep/a1.txt", "Keep/a2.txt"])
+        );
         let (code, text) = go(&["free", &one]);
         assert!(code == 0 && text.contains("No space"), "{text}");
         assert_eq!(go(&["stop"]).0, 0);
