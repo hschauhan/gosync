@@ -131,11 +131,6 @@ pub enum Cmd {
     OnDemand(bool),
     /// Files and folders by ID that are always here, or not any more.
     Keep(Vec<String>, bool),
-    /// What the record says about these paths, for whoever wants to get or to
-    /// free them.
-    #[cfg(unix)]
-    #[serde(skip)]
-    Known(Vec<String>, Sender<Result<Found, String>>),
     /// Counts files and bytes in these places, and deletes them on Drive and
     /// here if the user has said so.
     #[serde(skip)]
@@ -165,14 +160,6 @@ pub enum Cmd {
     Changed,
     #[serde(skip)]
     Quit,
-}
-
-/// The answer to `Cmd::Known`.
-#[cfg(unix)]
-pub struct Found {
-    pub tree: gosync_folder::Tree,
-    /// For each path what is there and below it.
-    pub files: Vec<Vec<gosync_core::Known>>,
 }
 
 /// What the worker is doing, in one word.
@@ -477,6 +464,8 @@ pub struct Handle {
     over: Arc<AtomicBool>,
     /// Commands that wait. A pass makes way for them, and goes on after them.
     waiting: Arc<AtomicU64>,
+    /// Where the record is, for those who only want to look something up.
+    pub(crate) record: PathBuf,
     send: Sender<Cmd>,
     /// The worker is in another process, see `mirror`.
     far: bool,
@@ -584,6 +573,7 @@ impl Worker {
             halt: Default::default(),
             over: Default::default(),
             waiting: Default::default(),
+            record: Default::default(),
             send,
             far: false,
             wake: Arc::new(|| {}),
@@ -690,6 +680,7 @@ impl Worker {
             halt,
             over: Default::default(),
             waiting: Default::default(),
+            record: record.clone(),
             send,
             far: false,
             wake: wake.clone(),
@@ -745,6 +736,7 @@ impl Handle {
             halt: Default::default(),
             over: Default::default(),
             waiting: Default::default(),
+            record: Default::default(),
             send,
             far: true,
             wake: Arc::new(|| {}),
@@ -779,6 +771,27 @@ impl Handle {
                 self.view().notify = on;
                 c
             }
+            // The worker hears of it after the pass: what is on its way is not
+            // broken off.
+            Cmd::Keep(ref ids, on) if !self.far => {
+                let keep = {
+                    let keep = &mut self.view().keep;
+                    for id in ids {
+                        if on {
+                            keep.insert(id.clone());
+                        } else {
+                            keep.remove(id);
+                        }
+                    }
+                    keep.clone()
+                };
+                let at = Store::look(&self.record, |s| s.kept_paths(&keep));
+                if let Ok(at) = at {
+                    self.view().kept_paths = at
+                }
+                self.wake();
+                c
+            }
             Cmd::Pace { lanes, down, up } => {
                 let v = self.view();
                 v.pace
@@ -802,7 +815,7 @@ impl Handle {
             Cmd::Pause(on) => return self.pause(on),
             _ => {}
         }
-        if !matches!(c, Cmd::Sync) {
+        if !matches!(c, Cmd::Sync | Cmd::Keep(..)) {
             self.waiting.fetch_add(1, Relaxed);
         }
         let _ = self.send.send(c);
@@ -1109,7 +1122,7 @@ impl Loop {
                     continue;
                 }
                 due = Instant::now();
-                if !matches!(c, Cmd::Sync) {
+                if !matches!(c, Cmd::Sync | Cmd::Keep(..)) {
                     self.waiting.fetch_sub(1, Relaxed);
                 }
                 match c {
@@ -1132,23 +1145,16 @@ impl Loop {
                     Cmd::OnDemand(on) => self.want(&demand, &mut engine, on),
                     #[cfg(not(unix))]
                     Cmd::OnDemand(_) => {}
-                    Cmd::Keep(ids, on) => {
-                        let keep = &mut engine.options.keep;
-                        for id in ids {
-                            if on {
-                                keep.insert(id);
-                            } else {
-                                keep.remove(&id);
-                            }
-                        }
-                        let keep = keep.clone();
+                    // `Handle::send` has noted it.
+                    Cmd::Keep(..) => {
+                        let keep = self.view.lock().unwrap().keep.clone();
+                        engine.options.keep = keep;
                         let at = engine.kept_paths().unwrap_or_default();
-                        self.set(|v| (v.keep, v.kept_paths) = (keep, at))
-                    }
-                    #[cfg(unix)]
-                    Cmd::Known(paths, to) => {
-                        let _ = to.send(found(&demand, &engine, &paths));
-                        due = planned
+                        self.set(|v| {
+                            if v.keep == engine.options.keep {
+                                v.kept_paths = at
+                            }
+                        })
                     }
                     Cmd::Delete(paths, really, to) => {
                         let _ = to.send(delete(&mut engine, &paths, really));
@@ -1600,7 +1606,8 @@ impl Loop {
             if let Some(a) = about {
                 v.about = a
             }
-            if let Some(k) = kept {
+            // Unless there is a newer choice.
+            if let Some(k) = kept.filter(|_| v.keep == engine.options.keep) {
                 v.kept_paths = k
             }
             if let Some(f) = folders {
@@ -1670,24 +1677,6 @@ impl Loop {
             self.ask_again(engine);
         }
     }
-}
-
-#[cfg(unix)]
-fn found(
-    demand: &Demand,
-    engine: &Engine<Drive>,
-    paths: &[String],
-) -> Result<Found, String> {
-    let on = engine.options.on_demand;
-    let tree = demand.tree().filter(|_| on).ok_or(
-        "Files on demand are off. Switch them on with: gosync on-demand on",
-    )?;
-    let files = paths
-        .iter()
-        .map(|p| engine.known(p))
-        .collect::<Result<_, _>>();
-    let files = files.map_err(|e| e.to_string())?;
-    Ok(Found { tree, files })
 }
 
 /// See `Cmd::Delete`.
@@ -1875,6 +1864,70 @@ mod tests {
             let at = folder.join(name);
             assert_eq!(std::fs::read_to_string(at).unwrap(), name)
         }
+    }
+
+    /// To free a file or to keep it says nothing against what is on its way: a
+    /// large upload would start again.
+    #[test]
+    fn files_on_demand_break_nothing_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let drive = crate::demo::quick();
+        for name in ["one.txt", "two.txt"] {
+            drive.d().add("root", name, name);
+        }
+        let w = Worker::demo(drive.clone(), home, Arc::new(|| {}));
+        let idle = |v: &View| v.phase == Phase::Idle && v.synced_at.is_some();
+        until(&w, "the first sync", idle);
+        w.send(Cmd::OnDemand(true));
+        until(&w, "it is on", |v| v.on_demand && idle(v) && v.shown);
+        let folder = w.view().folder.clone();
+        let hidden = crate::demand::hidden(&folder);
+        let run = |how: &str, name: &str| {
+            let paths = serde_json::json!({ "paths": [folder.join(name)] });
+            crate::files::run(&w, how, &paths, &|_| Ok(())).unwrap()
+        };
+        let on_its_way = |v: &View| {
+            let rows = v.progress.iter().flat_map(|s| &s.rows);
+            rows.into_iter().any(|r| r.path == "large.bin")
+        };
+        drive.d().delay = Duration::from_millis(1500);
+        std::fs::write(hidden.join("large.bin"), "large").unwrap();
+        w.send(Cmd::Sync);
+        until(&w, "the upload", on_its_way);
+        // It is seen in the window all the time.
+        let (gaps, over) = (AtomicU64::new(0), AtomicBool::new(false));
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                while !over.load(Relaxed) {
+                    let seen = on_its_way(&w.view());
+                    if drive.d().tree().contains_key("large.bin") {
+                        return;
+                    }
+                    gaps.fetch_add(!seen as u64, Relaxed);
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+            });
+            run("keep", "two.txt");
+            assert!(w.view().kept_paths.contains("two.txt"));
+            run("free", "one.txt");
+            assert!(!hidden.join("one.txt").exists());
+            until(&w, "it is there", |_| {
+                drive.d().tree().contains_key("large.bin")
+            });
+            over.store(true, Relaxed)
+        });
+        assert_eq!((drive.d().broken, gaps.into_inner()), (0, 0));
+        drive.d().delay = Duration::ZERO;
+        until(&w, "a rest", idle);
+        assert!(w.view().kept_paths.contains("two.txt"));
+        // What is stopped is broken off. Otherwise this would prove nothing.
+        drive.d().delay = Duration::from_millis(1500);
+        std::fs::write(hidden.join("large.bin"), "larger").unwrap();
+        w.send(Cmd::Sync);
+        until(&w, "the upload", on_its_way);
+        w.pause(true);
+        until(&w, "it was broken off", |_| drive.d().broken > 0);
     }
 
     /// The files cannot be shown, so nothing may be synced: what is missing in

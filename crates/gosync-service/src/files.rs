@@ -6,10 +6,13 @@
 
 use crate::demand::KEEP_FREE;
 use crate::words::{count, months, size, DELETE, FREE, OFFLINE};
-use crate::worker::{Cmd, Found, Handle, Note, Question};
+use crate::worker::{Cmd, Handle, Note, Question};
 pub use crate::worker::{Far, Outcome};
 use gosync_core::local::{Mark, OWN_DIR};
+use gosync_core::store::Store;
+use gosync_core::Known;
 use gosync_folder::tree::Freed;
+use gosync_folder::Tree;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -130,13 +133,35 @@ fn reason(e: &io::Error) -> String {
     }
 }
 
-/// Asks the worker what the record says.
+/// The folder, and what the record says.
+struct Found {
+    tree: Tree,
+    /// For each path what is there and below it.
+    files: Vec<Vec<Known>>,
+}
+
+/// Looks into the record. A sync goes on meanwhile: a large file that is on its
+/// way would have to start again.
 fn known(w: &Handle, paths: &[String]) -> Result<Found, String> {
-    let (to, answer) = channel();
-    w.send(Cmd::Known(paths.to_vec(), to));
-    let found = answer
-        .recv_timeout(Duration::from_secs(120))
-        .map_err(|_| "GoSync does not answer.")??;
+    let (tree, keep) = {
+        let v = w.view();
+        if !v.on_demand {
+            return Err(
+                "Files on demand are off. Switch them on with: gosync \
+                on-demand on"
+                    .into(),
+            );
+        }
+        (v.tree.get(), v.keep.clone())
+    };
+    let tree = tree.ok_or("GoSync is just starting. Please try again.")?;
+    let files = Store::look(&w.record, |s| {
+        paths.iter().map(|p| s.known(&keep, p)).collect()
+    });
+    let found = Found {
+        tree,
+        files: files.map_err(|e| e.to_string())?,
+    };
     for (p, f) in paths.iter().zip(&found.files) {
         if f.is_empty() {
             return Err(format!(

@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What is on the pretend Drive, and which faults it should have.
 #[derive(Default)]
@@ -42,6 +43,8 @@ pub struct Drive {
     pub garble: usize,
     /// Bytes handed out in downloads.
     pub sent: usize,
+    /// Transfers that were broken off on their way.
+    pub broken: usize,
 }
 
 /// The checksum, as Drive gives it.
@@ -253,7 +256,7 @@ impl Drive {
 
 /// A connection to the pretend Drive. Copies lead to the same one.
 #[derive(Clone, Default)]
-pub struct Fake(pub Arc<Mutex<Drive>>);
+pub struct Fake(pub Arc<Mutex<Drive>>, Transfer);
 
 impl Fake {
     /// Direct access, to change things behind GoSync's back.
@@ -280,7 +283,15 @@ impl Fake {
         f: impl FnOnce(&mut Drive) -> Result<T>,
     ) -> Result<T> {
         let delay = self.d().delay;
-        std::thread::sleep(delay);
+        let end = Instant::now() + delay;
+        while Instant::now() < end {
+            if self.1.cancel.load(Relaxed) {
+                self.d().broken += 1;
+                return Err(RemoteError::Stopped);
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            std::thread::sleep(left.min(Duration::from_millis(20)))
+        }
         let mut d = self.d();
         let failing = match &mut d.fail_in {
             Some(0) => true,
@@ -304,8 +315,8 @@ impl Fake {
 }
 
 impl Remote for Fake {
-    fn helper(&self, _: &Transfer) -> Box<dyn Remote + Send> {
-        Box::new(self.clone())
+    fn helper(&self, t: &Transfer) -> Box<dyn Remote + Send> {
+        Box::new(Fake(self.0.clone(), t.clone()))
     }
 
     fn root_id(&mut self) -> Result<String> {
