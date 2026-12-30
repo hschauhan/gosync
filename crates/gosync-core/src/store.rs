@@ -4,7 +4,7 @@
 //! The local record (SQLite): Drive as last seen, and the base.
 
 use crate::remote::{Kind, RemoteFile};
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -132,6 +132,21 @@ impl Store {
             tx.commit()?;
         }
         Ok(s)
+    }
+
+    /// Only to look, while somebody else may be writing: he is not disturbed,
+    /// and what is read is from one moment.
+    pub fn look<T>(
+        path: &Path,
+        ask: impl FnOnce(&Store) -> Result<T>,
+    ) -> Result<T> {
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch("BEGIN")?;
+        ask(&Store { db })
     }
 
     /// A single value, if it was ever set.

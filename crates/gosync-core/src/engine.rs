@@ -9,7 +9,7 @@ use crate::local::{
 };
 use crate::plan::{plan, Action, NameRules, Picks, RemoteView, Rules};
 use crate::remote::{Remote, RemoteError, RemoteFile, Transfer};
-use crate::store::{Base, BaseEntry, Store};
+use crate::store::{self, Base, BaseEntry, Store};
 use crate::turn::Turn;
 use crate::unsent::{Paper, Unsent};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -680,6 +680,73 @@ fn fetch_file(remote: &mut dyn Remote, job: &Fetch) -> Result<String> {
     )?;
     f.sync_all()?;
     Ok(local::hash_file(&job.tmp)?)
+}
+
+/// What the record says to those who only ask.
+impl Store {
+    /// Where the files and folders are that are always kept here.
+    pub fn kept_paths(
+        &self,
+        keep: &HashSet<String>,
+    ) -> store::Result<HashSet<String>> {
+        if keep.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut out: HashSet<_> = self
+            .base()?
+            .by_path
+            .values()
+            .filter(|b| keep.contains(&b.id))
+            .map(|b| b.path.clone())
+            .collect();
+        if self.meta("root")?.is_some_and(|r| keep.contains(&r)) {
+            out.insert(String::new());
+        }
+        Ok(out)
+    }
+
+    /// What the record says about a path and everything below it. An empty path
+    /// is the whole folder.
+    pub fn known(
+        &self,
+        keep: &HashSet<String>,
+        path: &str,
+    ) -> store::Result<Vec<Known>> {
+        let (base, mirror) = (self.base()?, self.remote()?);
+        let start = format!("{path}/");
+        let mut out = vec![];
+        if path.is_empty() {
+            if let Some(id) = self.meta("root")? {
+                out.push(Known {
+                    id,
+                    ..Default::default()
+                })
+            }
+        }
+        out.extend(
+            base.by_path
+                .values()
+                .filter(|b| {
+                    path.is_empty()
+                        || b.path == path
+                        || b.path.starts_with(&start)
+                })
+                .map(|b| Known {
+                    path: b.path.clone(),
+                    id: b.id.clone(),
+                    kept: crate::plan::is_kept(keep, &mirror, &b.id),
+                    mark: (!b.is_dir).then(|| Mark {
+                        id: b.id.clone(),
+                        md5: b.md5.clone(),
+                        size: b.size,
+                        modified_ms: mirror
+                            .get(&b.id)
+                            .map_or(0, |f| f.modified_ms),
+                    }),
+                }),
+        );
+        Ok(out)
+    }
 }
 
 impl<R: Remote> Engine<R> {
@@ -1362,67 +1429,14 @@ impl<R: Remote> Engine<R> {
         Ok(all.iter().filter(|k| k.mark.is_some()).count())
     }
 
-    /// Where the files and folders are that are always kept here.
+    /// See `Store::kept_paths`.
     pub fn kept_paths(&self) -> Result<HashSet<String>> {
-        let keep = &self.options.keep;
-        if keep.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let mut out: HashSet<_> = self
-            .store
-            .base()?
-            .by_path
-            .values()
-            .filter(|b| keep.contains(&b.id))
-            .map(|b| b.path.clone())
-            .collect();
-        if self.store.meta("root")?.is_some_and(|r| keep.contains(&r)) {
-            out.insert(String::new());
-        }
-        Ok(out)
+        Ok(self.store.kept_paths(&self.options.keep)?)
     }
 
-    /// What the record says about a path and everything below it. An empty path
-    /// is the whole folder.
+    /// See `Store::known`.
     pub fn known(&self, path: &str) -> Result<Vec<Known>> {
-        let (base, mirror) = (self.store.base()?, self.store.remote()?);
-        let start = format!("{path}/");
-        let mut out = vec![];
-        if path.is_empty() {
-            if let Some(id) = self.store.meta("root")? {
-                out.push(Known {
-                    id,
-                    ..Default::default()
-                })
-            }
-        }
-        out.extend(
-            base.by_path
-                .values()
-                .filter(|b| {
-                    path.is_empty()
-                        || b.path == path
-                        || b.path.starts_with(&start)
-                })
-                .map(|b| Known {
-                    path: b.path.clone(),
-                    id: b.id.clone(),
-                    kept: crate::plan::is_kept(
-                        &self.options.keep,
-                        &mirror,
-                        &b.id,
-                    ),
-                    mark: (!b.is_dir).then(|| Mark {
-                        id: b.id.clone(),
-                        md5: b.md5.clone(),
-                        size: b.size,
-                        modified_ms: mirror
-                            .get(&b.id)
-                            .map_or(0, |f| f.modified_ms),
-                    }),
-                }),
-        );
-        Ok(out)
+        Ok(self.store.known(&self.options.keep, path)?)
     }
 
     /// Every file on Drive that is not in its trash: name, size, and whether it
