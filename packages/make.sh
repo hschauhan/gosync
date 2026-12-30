@@ -34,7 +34,8 @@ terminal, for example over ssh. The package gosync also has a window."
     ;;
 *) fail "$usage" ;;
 esac
-for f in $programs; do
+menu=libgosync_menu.so
+for f in $programs $menu; do
     [ -x "$built/$f" ] || fail "Build it first: cargo build --release"
 done
 
@@ -47,7 +48,7 @@ trap 'rm -rf "$root"' EXIT
 mkdir -p "$out"
 
 # Puts all files below $root$1, for example /usr. $2 is the folder of the
-# licenses there.
+# licenses there, and $lib the one of the libraries.
 files() {
     p=$root$1
     install -d "$p/bin" "$p/$2"
@@ -67,6 +68,15 @@ files() {
         ;;
     esac
     [ $name = gosync ] || return 0
+    # The right-click menu: one file for all file managers. Each looks for it in
+    # a folder of its own.
+    install -d "$p/$lib/gosync"
+    install -m 755 "$built/$menu" "$p/$lib/gosync/"
+    strip "$p/$lib/gosync/$menu"
+    for at in thunarx-3 nautilus/extensions-4 nautilus/extensions-3.0; do
+        install -d "$p/$lib/$at"
+        ln -s "$1/$lib/gosync/$menu" "$p/$lib/$at/gosync-menu.so"
+    done
     install -m 644 assets/fonts/OFL.txt "$p/$2/LICENSE-FONTS"
     install -d "$p/share/applications"
     install -m 644 assets/gosync.desktop "$p/share/applications/"
@@ -82,11 +92,12 @@ files() {
 
 # The oldest glibc that has all GoSync needs.
 glibc() {
-    for f in $programs; do objdump -T "$built/$f"; done | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1 |
+    for f in $programs $menu; do objdump -T "$built/$f"; done | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1 |
         cut -d_ -f2
 }
 
 freebsd() {
+    lib=lib
     files /usr/local share/licenses/$name
     meta=$root/meta
     mkdir "$meta"
@@ -132,7 +143,7 @@ EOS
 }]
 END
     } > "$meta/+MANIFEST"
-    (cd "$root" && find usr -type f | sed 's,^,/,') > "$root/plist"
+    (cd "$root" && find usr -type f -o -type l | sed 's,^,/,') > "$root/plist"
     pkg create -q -m "$meta" -r "$root" -p "$root/plist" -o "$out"
 }
 
@@ -164,6 +175,7 @@ END
 }
 
 debian() {
+    lib=lib/$(uname -m)-linux-gnu
     files /usr share/doc/$name
     mkdir "$root/DEBIAN"
     v=$(echo "$version" | sed 's/-/~/')-1
@@ -217,6 +229,7 @@ END
 }
 
 fedora() {
+    lib=lib64
     files /usr share/licenses/$name
     v=$(echo "$version" | sed 's/-/~/')
     needs="Recommends: fuse3" license="MIT OR Apache-2.0"
@@ -244,7 +257,10 @@ Recommends: xdg-utils"
         license="(MIT OR Apache-2.0) AND OFL-1.1"
         more="/usr/bin/gosync-window
 /usr/share/applications/gosync.desktop
-/usr/share/icons/hicolor/*/apps/gosync.*"
+/usr/share/icons/hicolor/*/apps/gosync.*
+/usr/$lib/gosync
+/usr/$lib/thunarx-3/gosync-menu.so
+/usr/$lib/nautilus/extensions-*/gosync-menu.so"
     }
     cat > "$root.spec" <<END
 Name: $name
