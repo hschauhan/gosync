@@ -3,6 +3,8 @@
 
 //! Runs the sync engine on its own thread and tells the window about it.
 
+#[cfg(unix)]
+use crate::demand::{Demand, Trouble};
 #[cfg(any(test, feature = "pretend", debug_assertions))]
 use crate::demo::{self, DemoOp};
 use crate::drives::Drive;
@@ -78,6 +80,15 @@ pub enum Cmd {
     /// Minutes between two passes.
     Every(u64),
     Notify(bool),
+    /// Download files when they are opened, or all of them.
+    OnDemand(bool),
+    /// Files and folders by ID that are always here, or not any more.
+    Keep(Vec<String>, bool),
+    /// What the record says about these paths, for whoever wants to get or to
+    /// free them.
+    #[cfg(unix)]
+    #[serde(skip)]
+    Known(Vec<String>, Sender<Result<Found, String>>),
     /// How much of the connection to use, in bytes a second.
     Pace {
         lanes: usize,
@@ -99,6 +110,14 @@ pub enum Cmd {
     Changed,
     #[serde(skip)]
     Quit,
+}
+
+/// The answer to `Cmd::Known`.
+#[cfg(unix)]
+pub struct Found {
+    pub tree: gosync_folder::Tree,
+    /// For each path what is there and below it.
+    pub files: Vec<Vec<gosync_core::Known>>,
 }
 
 /// What the worker is doing, in one word.
@@ -335,6 +354,17 @@ pub struct View {
     pub rules: Rules,
     pub two_way: bool,
     pub notify: bool,
+    /// Files are downloaded when they are opened.
+    pub on_demand: bool,
+    /// The files are in the hidden folder, and programs see them in the synced
+    /// one.
+    pub shown: bool,
+    /// That was switched off, but not everything is here yet.
+    pub leaving: bool,
+    /// Why it could not be switched on or off.
+    pub demand_trouble: String,
+    /// Files and folders that are always here nevertheless, by ID.
+    pub keep: HashSet<String>,
     pub every_min: u64,
     pub pace: Pace,
     pub folder: PathBuf,
@@ -417,6 +447,7 @@ impl View {
             self.ready,
             self.rules,
         );
+        (s.on_demand, s.always_here) = (self.on_demand, self.keep.clone());
         s.lanes = self.pace.lanes.get();
         s.limit_down = self.pace.limits.down.get();
         s.limit_up = self.pace.limits.up.get();
@@ -527,6 +558,8 @@ impl Worker {
             ready: s.ready,
             folder: s.folder.clone(),
             notify: s.notify,
+            on_demand: s.on_demand,
+            keep: s.always_here.clone(),
             every_min: s.every_min,
             pace,
             picks: Picks {
@@ -751,6 +784,8 @@ struct Loop {
 #[derive(Default)]
 struct Ears {
     watch: Option<Watch>,
+    /// The folder.
+    at: PathBuf,
     /// A report is on its way already.
     told: Arc<AtomicBool>,
     /// Why it does not work, as said in the log.
@@ -764,9 +799,10 @@ impl Ears {
 
     /// Listens, or tries it again.
     fn open(&mut self, folder: &std::path::Path, send: &Sender<Cmd>) {
-        if self.work() {
+        if self.work() && self.at == folder {
             return;
         }
+        self.at = folder.into();
         self.watch = None;
         let (send, told) = (send.clone(), self.told.clone());
         let watch = Watch::new(folder, move || {
@@ -810,6 +846,7 @@ impl Loop {
             },
             picks: v.picks.clone(),
             rules: v.rules,
+            keep: v.keep.clone(),
             lanes: v.pace.lanes.clone(),
             calm: CALM,
             ..Default::default()
@@ -869,18 +906,23 @@ impl Loop {
         let (mut seen, mut look_at) = (0, Instant::now());
         // Looking at very many files takes a while, so there is a rest between.
         let (mut ears, mut rested) = (Ears::default(), Instant::now());
+        #[cfg(unix)]
+        let mut demand = Demand::new(show());
         loop {
             if Instant::now() >= due {
-                if !self.paused.load(Relaxed) {
-                    let (ready, folder) = {
-                        let v = self.view.lock().unwrap();
-                        (v.ready, v.folder.clone())
-                    };
-                    if ready {
+                // The folder is shown also while nothing is synced.
+                #[cfg(unix)]
+                let shown = self.arrange(&mut demand, &mut engine);
+                #[cfg(not(unix))]
+                let shown = true;
+                if !self.paused.load(Relaxed) && shown {
+                    if self.view.lock().unwrap().ready {
                         // Before the pass, or a change after it would be
                         // missed.
-                        ears.open(&folder, &self.send);
-                        self.pass(&mut engine)
+                        ears.open(engine.folder(), &self.send);
+                        self.pass(&mut engine);
+                        #[cfg(unix)]
+                        self.leave(&mut demand, &mut engine)
                     } else {
                         self.prepare(&mut engine)
                     }
@@ -900,7 +942,7 @@ impl Loop {
                 };
                 let wait = if v.phase == Phase::Stuck {
                     AGAIN
-                } else if v.fresh {
+                } else if v.fresh || v.leaving && v.phase == Phase::Idle {
                     CALM + CALM / 4
                 } else {
                     Duration::from_secs(wait)
@@ -966,6 +1008,27 @@ impl Loop {
                         }
                     }
                     Cmd::Send(seen) => self.both_ways(&mut engine, Some(seen)),
+                    #[cfg(unix)]
+                    Cmd::OnDemand(on) => self.want(&demand, on),
+                    #[cfg(not(unix))]
+                    Cmd::OnDemand(_) => {}
+                    Cmd::Keep(ids, on) => {
+                        let keep = &mut engine.options.keep;
+                        for id in ids {
+                            if on {
+                                keep.insert(id);
+                            } else {
+                                keep.remove(&id);
+                            }
+                        }
+                        let keep = keep.clone();
+                        self.set(|v| v.keep = keep)
+                    }
+                    #[cfg(unix)]
+                    Cmd::Known(paths, to) => {
+                        let _ = to.send(found(&demand, &engine, &paths));
+                        due = planned
+                    }
                     Cmd::Rules(r) => {
                         engine.options.rules = r;
                         self.set(|v| v.rules = r);
@@ -1053,6 +1116,96 @@ impl Loop {
                 }
             }
         }
+    }
+
+    /// Before each pass: is the folder shown, if it should be? If not, nothing
+    /// may be synced.
+    #[cfg(unix)]
+    fn arrange(&self, demand: &mut Demand, engine: &mut Engine<Drive>) -> bool {
+        let (ready, folder, want) = {
+            let v = self.view.lock().unwrap();
+            (v.ready, v.folder.clone(), v.on_demand)
+        };
+        if !ready {
+            return true;
+        }
+        let trouble = demand.arrange(engine, &folder, want).err();
+        let shown = trouble.is_none() && engine.options.shown;
+        self.view.lock().unwrap().shown = shown;
+        let leaving = !want && engine.options.shown;
+        match trouble {
+            None => {
+                self.set(|v| v.leaving = leaving);
+                true
+            }
+            Some(Trouble::Undone(why)) => {
+                engine.options.on_demand = false;
+                self.set(|v| (v.on_demand, v.demand_trouble) = (false, why));
+                true
+            }
+            Some(Trouble::Stuck(why)) => {
+                self.set(|v| {
+                    (v.phase, v.error, v.leaving) = (Phase::Stuck, why, leaving)
+                });
+                false
+            }
+        }
+    }
+
+    /// After each pass: files on demand may be over now.
+    #[cfg(unix)]
+    fn leave(&self, demand: &mut Demand, engine: &mut Engine<Drive>) {
+        let folder = {
+            let v = self.view.lock().unwrap();
+            if !v.leaving || v.phase != Phase::Idle || !v.held.is_empty() {
+                return;
+            }
+            v.folder.clone()
+        };
+        let go_on = || !self.halt.load(Relaxed);
+        match demand.finish(engine, &folder, &go_on) {
+            Ok(false) if !go_on() => {}
+            Ok(true) => self.set(|v| {
+                (v.leaving, v.shown) = (false, false);
+                v.demand_trouble.clear()
+            }),
+            Ok(false) => self.set(|v| {
+                v.demand_trouble = "A program is using the folder. Files on \
+                    demand end when it is closed."
+                    .into()
+            }),
+            Err(why) => self.set(|v| {
+                (v.on_demand, v.leaving) = (true, false);
+                v.demand_trouble = why
+            }),
+        }
+    }
+
+    /// The switch in the window. What can be known now is said now.
+    #[cfg(unix)]
+    fn want(&self, demand: &Demand, on: bool) {
+        let folder = self.view.lock().unwrap().folder.clone();
+        let no = if on {
+            demand.ready().err()
+        } else if crate::demand::is_moved(&folder) {
+            match crate::demand::room_for_all(&folder) {
+                Ok(Ok(())) => None,
+                Ok(Err(missing)) => Some(format!(
+                    "Not everything has room on this computer. {} more are \
+                        needed.",
+                    crate::words::size(missing)
+                )),
+                Err(e) => Some(e.to_string()),
+            }
+        } else {
+            None
+        };
+        self.set(|v| {
+            if no.is_none() {
+                v.on_demand = on
+            }
+            v.demand_trouble = no.unwrap_or_default()
+        })
     }
 
     /// Changes to both ways if there is nothing to send, or if the user has
@@ -1313,6 +1466,33 @@ impl Loop {
     }
 }
 
+#[cfg(unix)]
+fn found(
+    demand: &Demand,
+    engine: &Engine<Drive>,
+    paths: &[String],
+) -> Result<Found, String> {
+    let on = engine.options.on_demand;
+    let tree = demand.tree().filter(|_| on).ok_or(
+        "Files on demand are off. Switch them on with: gosync on-demand on",
+    )?;
+    let files = paths
+        .iter()
+        .map(|p| engine.known(p))
+        .collect::<Result<_, _>>();
+    let files = files.map_err(|e| e.to_string())?;
+    Ok(Found { tree, files })
+}
+
+/// How the folder is shown. Tests on a computer that may not do it pretend.
+#[cfg(unix)]
+fn show() -> Box<dyn crate::demand::Show> {
+    #[cfg(test)]
+    return Box::new(crate::demand::pretend::Nothing);
+    #[cfg(not(test))]
+    Box::new(crate::demand::Fuse)
+}
+
 /// The two reasons for a notification.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
@@ -1363,6 +1543,86 @@ mod tests {
         });
         assert_eq!(w.view().error, "");
     }
+    /// On, one file always here, and off again.
+    #[test]
+    fn files_on_demand_from_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let drive = crate::demo::quick();
+        let start =
+            || Worker::demo(drive.clone(), home.clone(), Arc::new(|| {}));
+        let idle = |v: &View| v.phase == Phase::Idle && v.synced_at.is_some();
+        let w = start();
+        until(&w, "the first sync", idle);
+        let folder = w.view().folder.clone();
+        let hidden = crate::demand::hidden(&folder);
+        w.send(Cmd::OnDemand(true));
+        until(&w, "it is on", |v| v.on_demand && idle(v) && v.shown);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        let new = |name: &str| {
+            drive.d().add("root", name, name);
+            w.send(Cmd::Sync);
+            until(&w, name, |_| hidden.join(name).symlink_metadata().is_ok());
+            hidden.join(name).exists()
+        };
+        assert!(!new("one.txt") && !new("two.txt"));
+        let id = {
+            let d = drive.d();
+            let mut all = d.items.values();
+            all.find(|f| f.0.name == "one.txt").unwrap().0.id.clone()
+        };
+        w.send(Cmd::Keep(vec![id.clone()], true));
+        until(&w, "it is here", |_| hidden.join("one.txt").exists());
+        assert!(!hidden.join("two.txt").exists());
+        let mut s = Settings::default();
+        w.view().keep(&mut s);
+        assert!(s.on_demand && s.always_here.contains(&id));
+        // Stopped, and still shown. What was asked for is not forgotten.
+        w.pause(true);
+        w.send(Cmd::OnDemand(false));
+        until(&w, "it waits", |v| v.leaving);
+        assert!(hidden.is_dir());
+        w.pause(false);
+        until(&w, "it is off", |v| !v.on_demand && !v.leaving && idle(v));
+        assert!(!hidden.exists());
+        for name in ["one.txt", "two.txt"] {
+            let at = folder.join(name);
+            assert_eq!(std::fs::read_to_string(at).unwrap(), name)
+        }
+    }
+
+    /// The files cannot be shown, so nothing may be synced: what is missing in
+    /// the folder would look deleted.
+    #[test]
+    fn what_is_not_shown_is_not_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let drive = crate::demo::quick();
+        let start =
+            || Worker::demo(drive.clone(), home.clone(), Arc::new(|| {}));
+        let w = start();
+        until(&w, "the first sync", |v| v.synced_at.is_some());
+        let folder = w.view().folder.clone();
+        let hidden = crate::demand::hidden(&folder);
+        drop(w);
+        // As after a crash, and somebody has put a file there.
+        std::fs::rename(&folder, &hidden).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("mine.txt"), "mine").unwrap();
+        drive.d().add("root", "new.txt", "new");
+        let before = drive.d().tree();
+        let w = start();
+        until(&w, "it says so", |v| v.phase == Phase::Stuck);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(w.view().error.contains("do not belong"));
+        assert!(!hidden.join("new.txt").exists());
+        assert_eq!(drive.d().tree(), before);
+        std::fs::remove_file(folder.join("mine.txt")).unwrap();
+        until(&w, "it goes on", |v| v.phase == Phase::Idle && !v.leaving);
+        assert!(folder.join("new.txt").exists() && !hidden.exists());
+        assert_eq!(drive.d().tree(), before);
+    }
+
     /// Something stops a sync, for example a full disk. When that is over, it
     /// goes on soon, and not only when the next sync is due.
     #[test]

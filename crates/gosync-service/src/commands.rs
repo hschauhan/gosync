@@ -6,13 +6,14 @@
 use crate::account::{free_space, read_key};
 use crate::autostart;
 use crate::control::{Choices, Status};
+use crate::files::{Far, Outcome};
 use crate::link::{call, call_with, stop_old, Link};
 use crate::place::{meaning, Place};
 use crate::questions::{self, Answers, Choice, Step, WAYS};
 use crate::settings::{Env, Settings};
 use crate::to_send::ToSend;
 use crate::tree::{pick, Chosen};
-use crate::words::size;
+use crate::words::{count, size};
 use crate::worker::FolderRow;
 use gosync_core::Picks;
 use serde_json::{json, Value};
@@ -136,7 +137,8 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
             | ["login", "--key", _]
             | ["setup" | "logout" | "start" | "stop" | "pause" | "resume"]
             | ["sync" | "log" | "autostart" | "limit" | "deletions", ..]
-            | ["folders" | "status", ..]
+            | ["folders" | "status" | "on-demand", ..]
+            | ["fetch" | "keep" | "free", ..]
     );
     // gosyncd knows everything, so it has to be there before it is asked.
     if known {
@@ -171,6 +173,12 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
             }
         }
         ["status", "--watch"] => return watch(env, io),
+        ["keep", "--off", paths @ ..] => {
+            return on_files(env, io, "unkeep", paths)
+        }
+        [how @ ("fetch" | "keep" | "free"), paths @ ..] => {
+            return on_files(env, io, how, paths)
+        }
         ["status", ..] => Err("please run: gosync --help".into()),
         _ if known => ask(env, io, words),
         _ => {
@@ -256,6 +264,81 @@ fn ask(env: &Env, io: &Io, words: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// `gosync fetch`, `keep` and `free`. The exit code tells scripts whether all of
+/// it was done.
+fn on_files(env: &Env, io: &Io, how: &str, paths: &[&str]) -> i32 {
+    let go = || -> Result<Outcome, String> {
+        let paths: Vec<PathBuf> =
+            paths.iter().map(|p| full(p)).collect::<Result<_, _>>()?;
+        let lost = |e: io::Error| unreachable(&e);
+        let mut l = Link::open(env).map_err(lost)?;
+        l.patient().map_err(lost)?;
+        l.ask(&["files", how], json!({ "paths": paths }))
+            .map_err(lost)?;
+        let (shows, mut shown) = (io::stdout().is_terminal(), false);
+        loop {
+            let mut v = l.next().map_err(lost)?;
+            if let Ok(f) = serde_json::from_value::<Far>(v["far"].take()) {
+                if shows && f.of > 0 {
+                    print!(
+                        "\r\x1b[K{} of {}, {} of {}",
+                        f.files,
+                        count(f.of, "file", "files"),
+                        size(f.bytes),
+                        size(f.of_bytes)
+                    );
+                    let _ = io::stdout().flush();
+                    shown = true
+                }
+                continue;
+            }
+            if shown {
+                print!("\r\x1b[K")
+            }
+            if let Some(e) = v["error"].as_str() {
+                return Err(e.into());
+            }
+            return serde_json::from_value(v["done"].take())
+                .map_err(|e| e.to_string());
+        }
+    };
+    match go() {
+        Ok(o) => {
+            for (path, why) in &o.skipped {
+                io.say(&format!("Not done: {path}: {why}"))
+            }
+            io.say(&o.text);
+            !o.skipped.is_empty() as i32
+        }
+        Err(e) => {
+            io.say(&format!("gosync: {e}"));
+            1
+        }
+    }
+}
+
+/// A path from the terminal, without following it at the end.
+fn full(path: &str) -> Result<PathBuf, String> {
+    let p = std::path::Path::new(path);
+    let bad = |e: io::Error| format!("{path}: {e}");
+    match (p.parent(), p.file_name()) {
+        (Some(up), Some(name)) => {
+            let up = if up.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                up
+            };
+            match up.canonicalize() {
+                Ok(up) => Ok(up.join(name)),
+                // gosyncd knows better what is wrong with it.
+                Err(_) if p.is_absolute() => Ok(p.into()),
+                Err(e) => Err(bad(e)),
+            }
+        }
+        _ => p.canonicalize().map_err(bad),
+    }
+}
+
 /// `gosync status`
 fn status(env: &Env, io: &Io) -> i32 {
     match call(env, &["status"]).and_then(|v| Ok(serde_json::from_value(v)?)) {
@@ -334,10 +417,11 @@ fn show(s: &Status, io: &Io) -> i32 {
             "\n{}   {}   {}",
             s.account,
             s.folder.display(),
-            if s.two_way {
-                "both ways"
-            } else {
-                "download only"
+            match (s.two_way, s.on_demand) {
+                (true, false) => "both ways",
+                (false, false) => "download only",
+                (true, true) => "both ways, files on demand",
+                (false, true) => "download only, files on demand",
             }
         ));
     }
@@ -1181,6 +1265,7 @@ mod tests {
             until("the later file on Drive", || {
                 s.drive.d().tree().contains_key("Keep/later.txt")
             });
+            on_demand(&s, e);
             assert_eq!(go(e, &["logout"], &[]).0, 0);
             paper.wait("Waiting for a sign-in");
             assert_eq!(go(e, &["logout"], &[]).0, 1);
@@ -1193,6 +1278,107 @@ mod tests {
                 && s.state.lock().unwrap().revoked
                 && env.folder.join("Keep/a0.txt").exists()
         );
+    }
+
+    /// Files on demand, with the commands. Nothing is shown here, so the files
+    /// are looked at where they really are.
+    fn on_demand(s: &Server, env: &Env) {
+        let go = |words: &[&str]| go(env, words, &[]);
+        let real = crate::demand::hidden(&env.folder);
+        let here = |p: &str| real.join(p).exists();
+        let away =
+            |p: &str| gosync_core::local::Mark::read(&real.join(p)).is_some();
+        let path = |p: &str| env.folder.join(p).to_str().unwrap().to_string();
+        let (one, dir) = (path("Keep/a1.txt"), path("Keep"));
+        let (code, text) = go(&["free", &one]);
+        assert!(code == 1 && text.contains("on-demand on"), "{text}");
+        assert!(go(&["on-demand"]).1.contains("are off"));
+        let (code, text) = go(&["on-demand", "on"]);
+        assert!(code == 0 && text.contains("are on"), "{text}");
+        assert!(go(&["on-demand", "on"]).1.contains("on already"));
+        let settled =
+            || until("it is idle", || go(&["status"]).1.contains("up to date"));
+        settled();
+        assert!(go(&["status"]).1.contains("files on demand"));
+        assert!(here("Keep/a1.txt") && !env.folder.join("Keep").exists());
+
+        // One file, and then the folder with a file that Drive does not have.
+        let before = s.drive.d().tree();
+        let (code, text) = go(&["free", &one]);
+        assert!(code == 0 && text.contains("Freed: 1 file"), "{text}");
+        assert!(away("Keep/a1.txt") && here("Keep/a2.txt"));
+        let (code, text) = go(&["free", &one]);
+        assert!(code == 0 && text.contains("No space"), "{text}");
+        assert_eq!(go(&["stop"]).0, 0);
+        std::fs::write(real.join("Keep/unsent.txt"), "unsent").unwrap();
+        std::fs::write(real.join("Keep/a2.txt"), "edit").unwrap();
+        let (code, text) = go(&["free", &dir]);
+        assert!(
+            code == 1
+                && text.contains("Keep/unsent.txt: it is not on Drive yet")
+                && text.contains("Keep/a2.txt: it has changes"),
+            "{text}"
+        );
+        assert!(here("Keep/unsent.txt") && here("Keep/a2.txt"));
+        assert!(away("Keep/a0.txt") && away("Keep/a9.txt"));
+        assert_eq!(s.drive.d().tree(), before);
+
+        // Also while nothing is synced.
+        let (code, text) = go(&["fetch", &one]);
+        assert!(code == 0 && text.contains("Downloaded: 1 file"), "{text}");
+        let read = |p: &str| std::fs::read_to_string(real.join(p)).unwrap();
+        assert_eq!(read("Keep/a1.txt"), "aaa1");
+        assert!(go(&["fetch", &one]).1.contains("here already"));
+        for (bad, why) in [
+            (dir_beside(env), "is not in"),
+            (env.folder.join("nope"), "not synced yet"),
+            (env.folder.join(".gosync"), "is not on Drive"),
+        ] {
+            let (code, text) = go(&["fetch", bad.to_str().unwrap()]);
+            assert!(code == 1 && text.contains(why), "{text}");
+        }
+        assert_eq!(go(&["fetch"]).0, 1);
+
+        // Always here, with what comes later.
+        let (code, text) = go(&["keep", &dir]);
+        assert!(code == 0 && text.contains("stays here"), "{text}");
+        assert!(here("Keep/a0.txt") && here("Keep/a9.txt"));
+        until("it is known", || {
+            !env.load_settings().always_here.is_empty()
+        });
+        let (code, text) = go(&["free", &one]);
+        assert!(code == 1 && text.contains("always kept"), "{text}");
+        let (code, text) = go(&["keep", "--off", &one]);
+        assert!(code == 1 && text.contains("in a folder"), "{text}");
+        assert_eq!(go(&["start"]).0, 0);
+        let new = |name: &str| {
+            let mut d = s.drive.d();
+            let all = d.items.values();
+            let up = all.map(|f| &f.0).find(|f| f.name == "Keep");
+            let up = up.unwrap().id.clone();
+            d.add(&up, name, name);
+            drop(d);
+            go(&["sync"]);
+        };
+        new("kept.txt");
+        until("the new file", || here("Keep/kept.txt"));
+        assert_eq!(go(&["keep", "--off", &dir]).0, 0);
+        new("late.txt");
+        until("its mark", || away("Keep/late.txt"));
+
+        // Nobody signs out while something is only on Drive.
+        let (code, text) = go(&["logout"]);
+        assert!(code == 1 && text.contains("on-demand off"), "{text}");
+        assert!(env.load_account().is_some());
+        let (code, text) = go(&["on-demand", "off"]);
+        assert!(code == 0 && text.contains("downloaded"), "{text}");
+        until("it is off", || !real.exists());
+        settled();
+        assert_eq!(
+            std::fs::read_to_string(env.folder.join("Keep/late.txt")).unwrap(),
+            "late.txt"
+        );
+        assert_eq!(s.drive.d().tree()["Keep/a2.txt"].as_deref(), Some("edit"));
     }
 
     /// Signs in and chooses, while gosyncd is running.

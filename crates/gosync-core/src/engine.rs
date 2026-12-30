@@ -64,6 +64,18 @@ pub struct Options {
     pub shown: bool,
 }
 
+/// A file or folder that is the same on both sides, says the record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Known {
+    /// Empty for the whole folder.
+    pub path: String,
+    pub id: String,
+    /// See `Options::keep`.
+    pub kept: bool,
+    /// What stands for a file. None for a folder.
+    pub mark: Option<Mark>,
+}
+
 /// The number of transfers at the same time. All copies share it, so it can be
 /// changed while a pass runs: files that are on their way are finished first.
 #[derive(Clone, Debug)]
@@ -688,7 +700,12 @@ impl<R: Remote> Engine<R> {
         }
     }
 
-    /// Before the first pass only: where the files go.
+    /// Where the files are.
+    pub fn folder(&self) -> &Path {
+        &self.root
+    }
+
+    /// Between two passes only: the files are somewhere else now.
     pub fn set_folder(&mut self, folder: &Path) {
         self.root = folder.to_path_buf();
     }
@@ -1126,7 +1143,7 @@ impl<R: Remote> Engine<R> {
 
     /// An unmounted disk looks like an empty folder. The marker tells them
     /// apart.
-    fn check_folder(&mut self) -> Result<()> {
+    pub fn check_folder(&mut self) -> Result<()> {
         let marker = self.root.join(OWN_DIR).join("marker");
         let found = fs::read_to_string(&marker).ok().filter(|s| !s.is_empty());
         match (self.store.meta("marker")?, found) {
@@ -1201,6 +1218,49 @@ impl<R: Remote> Engine<R> {
                 out[*i].bytes += mirror[id].size;
             }
         }
+        Ok(out)
+    }
+
+    /// What the record says about a path and everything below it. An empty path
+    /// is the whole folder.
+    pub fn known(&self, path: &str) -> Result<Vec<Known>> {
+        let (base, mirror) = (self.store.base()?, self.store.remote()?);
+        let start = format!("{path}/");
+        let mut out = vec![];
+        if path.is_empty() {
+            if let Some(id) = self.store.meta("root")? {
+                out.push(Known {
+                    id,
+                    ..Default::default()
+                })
+            }
+        }
+        out.extend(
+            base.by_path
+                .values()
+                .filter(|b| {
+                    path.is_empty()
+                        || b.path == path
+                        || b.path.starts_with(&start)
+                })
+                .map(|b| Known {
+                    path: b.path.clone(),
+                    id: b.id.clone(),
+                    kept: crate::plan::is_kept(
+                        &self.options.keep,
+                        &mirror,
+                        &b.id,
+                    ),
+                    mark: (!b.is_dir).then(|| Mark {
+                        id: b.id.clone(),
+                        md5: b.md5.clone(),
+                        size: b.size,
+                        modified_ms: mirror
+                            .get(&b.id)
+                            .map_or(0, |f| f.modified_ms),
+                    }),
+                }),
+        );
         Ok(out)
     }
 

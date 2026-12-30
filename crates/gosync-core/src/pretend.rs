@@ -261,6 +261,18 @@ impl Fake {
         self.0.lock().unwrap()
     }
 
+    /// The content of a file in exactly this version.
+    pub fn version(&self, id: &str, md5: &str) -> Result<Vec<u8>> {
+        self.call(false, |d| {
+            let found = d.items.get(id).map(|f| f.1.clone());
+            let data =
+                found.filter(|_| d.items[id].0.md5.as_deref() == Some(md5));
+            let data = data.ok_or(RemoteError::NotFound)?;
+            d.sent += data.len();
+            Ok(data)
+        })
+    }
+
     /// Carries out a request with the delays and faults that were asked for.
     fn call<T>(
         &self,

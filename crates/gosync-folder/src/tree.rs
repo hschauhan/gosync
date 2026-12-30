@@ -18,7 +18,7 @@ use std::os::unix::fs::{
     DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -145,6 +145,8 @@ struct Inner {
     looked_at: Mutex<VecDeque<Arc<Way>>>,
     next: AtomicU64,
     keep_free: u64,
+    /// See `free_nothing`.
+    no_free: AtomicBool,
     /// Only one program may show this folder.
     _only: File,
 }
@@ -337,6 +339,7 @@ impl Tree {
             } else {
                 KEEP_FREE
             },
+            no_free: AtomicBool::new(false),
             _only: only,
         })))
     }
@@ -616,7 +619,7 @@ impl Tree {
                 if way.only_a_look(from, len) {
                     self.remember(way)
                 } else {
-                    self.fetch(way)
+                    self.begin(way)
                 }
                 way.read(&*self.0.source, from, len)
             }
@@ -669,7 +672,7 @@ impl Tree {
         let Some(way) = &h.way else {
             return err(libc::EBADF);
         };
-        self.fetch(way);
+        self.begin(way);
         way.wait()?;
         if h.file.lock().unwrap().is_none() {
             self.brought(h.ino, &way.mark)?
@@ -683,7 +686,7 @@ impl Tree {
     }
 
     /// Begins to get the whole file, if nobody has yet.
-    fn fetch(&self, way: &Arc<Way>) {
+    fn begin(&self, way: &Arc<Way>) {
         if !way.begin() {
             return;
         }
@@ -876,6 +879,9 @@ impl Tree {
         let _ = fs::remove_file(&new);
         // From here on nobody can open, rename or change it.
         let _turn = Turn::take(&self.0.root)?;
+        if self.0.no_free.load(Relaxed) {
+            return err(libc::ECANCELED);
+        }
         let mut nodes = self.0.nodes.lock().unwrap();
         if self.open_at(&nodes, path) {
             return Ok(Freed::Open);
@@ -893,6 +899,81 @@ impl Tree {
             nodes.all.get_mut(&ino).unwrap().who = Who::Mark(mark.clone())
         }
         Ok(Freed::Yes(mark.size))
+    }
+
+    /// The mark at this path, if the file is only on Drive.
+    pub fn away(&self, path: &Path) -> Option<Mark> {
+        Mark::read(&self.full(path))
+    }
+
+    /// The files that are here, at this path or below it.
+    pub fn files(&self, path: &Path) -> io::Result<Vec<PathBuf>> {
+        let m = fs::symlink_metadata(self.full(path))?;
+        if !m.is_dir() {
+            return Ok(m.is_file().then(|| path.into()).into_iter().collect());
+        }
+        let (mut out, mut todo) = (vec![], vec![path.to_path_buf()]);
+        while let Some(dir) = todo.pop() {
+            for e in fs::read_dir(self.full(&dir))? {
+                let e = e?;
+                let (p, kind) = (dir.join(e.file_name()), e.file_type()?);
+                if p == Path::new(OWN_DIR) {
+                    continue;
+                } else if kind.is_dir() {
+                    todo.push(p)
+                } else if kind.is_file() {
+                    out.push(p)
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Bytes that are free on the disk of the hidden folder.
+    pub fn free_space(&self) -> io::Result<u64> {
+        fs4::available_space(&self.0.root)
+    }
+
+    /// While this is on, no file becomes a mark.
+    pub fn free_nothing(&self, on: bool) -> io::Result<()> {
+        // Whoever is about to do it has finished then.
+        let _turn = Turn::take(&self.0.root)?;
+        self.0.no_free.store(on, Relaxed);
+        Ok(())
+    }
+
+    /// Gets a whole file, if it is not here yet, and waits for it. `tell` hears
+    /// how many bytes of how many are here, and can end the waiting.
+    pub fn fetch(
+        &self,
+        path: &Path,
+        tell: &dyn Fn(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        let ino = self.number(path, 1)?.ino;
+        let done = self.open(ino, false).and_then(|fh| {
+            let done = self.fetch_open(fh, tell);
+            self.close(fh);
+            done
+        });
+        self.forget(ino, 1);
+        done
+    }
+
+    fn fetch_open(
+        &self,
+        fh: u64,
+        tell: &dyn Fn(u64, u64) -> bool,
+    ) -> io::Result<()> {
+        let h = self.handle(fh)?;
+        if let Some(way) = &h.way {
+            self.begin(way);
+            while !way.is_over() {
+                if !tell(way.have(), way.mark.size) {
+                    return err(libc::ECANCELED);
+                }
+            }
+        }
+        self.content(&h).map(|_| ())
     }
 
     fn is_open(&self, path: &Path) -> bool {

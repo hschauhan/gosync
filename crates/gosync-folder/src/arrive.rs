@@ -155,6 +155,26 @@ impl Way {
         self.news.notify_all()
     }
 
+    /// So many bytes are here. Also a moment later, if nothing arrives.
+    pub fn have(&self) -> u64 {
+        let s = self.state.lock().unwrap();
+        let (s, _) = self
+            .news
+            .wait_timeout(s, Duration::from_millis(200))
+            .unwrap();
+        match &s.whole {
+            Whole::Coming(n, _) => *n,
+            Whole::Here(_) => self.mark.size,
+            _ => 0,
+        }
+    }
+
+    /// Whether it has ended, good or bad.
+    pub fn is_over(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        matches!(s.whole, Whole::Here(_) | Whole::Failed(_))
+    }
+
     /// Waits for all of it.
     pub fn wait(&self) -> io::Result<Arc<File>> {
         let mut s = self.state.lock().unwrap();

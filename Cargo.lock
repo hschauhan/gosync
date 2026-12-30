@@ -1759,6 +1759,7 @@ dependencies = [
  "dirs",
  "fs4",
  "gosync-core",
+ "gosync-folder",
  "gosync-google",
  "libc",
  "open",

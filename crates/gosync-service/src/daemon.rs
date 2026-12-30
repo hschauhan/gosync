@@ -250,6 +250,12 @@ impl Daemon {
         let who = env.load_account().ok_or("nobody is signed in")?;
         {
             let mut st = self.state();
+            // Nobody could get the files then that are only on Drive.
+            if crate::demand::is_moved(&st.saved.folder) {
+                return Err("some files may be on Drive only. Please switch \
+                    files on demand off first: gosync on-demand off"
+                    .into());
+            }
             set(None);
             st.worker = None;
             st.turn += 1;

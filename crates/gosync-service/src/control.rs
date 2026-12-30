@@ -5,6 +5,7 @@
 
 use crate::autostart;
 use crate::daemon::{Daemon, CALM};
+use crate::files;
 use crate::link::{read, socket, PROTOCOL};
 use crate::mirror::Teller;
 use crate::place;
@@ -61,6 +62,8 @@ pub struct Status {
     pub account: String,
     pub folder: PathBuf,
     pub two_way: bool,
+    /// Files are downloaded when they are opened.
+    pub on_demand: bool,
     /// Bytes that count against the storage of the account. None until Google
     /// has said it.
     pub drive_used: Option<u64>,
@@ -261,6 +264,13 @@ impl Control {
                     return end(
                         d.login(from, &v["with"], &tell, |h| self.set(h))
                     )
+                }
+                ["files", how] => {
+                    let r = match self.handle() {
+                        Some(w) => files::run(&w, how, &v["with"], &tell),
+                        None => Err("Nobody is signed in.".into()),
+                    };
+                    end(r)?
                 }
                 ["logout"] => end(d.logout(|h| self.set(h)))?,
                 _ => end(self.answer(&words, &v["with"]))?,
@@ -569,6 +579,19 @@ impl Control {
                     format!("{n} items are brought back.")
                 })
             }
+            ["on-demand"] => {
+                let v = w.view();
+                json!(match (v.on_demand, v.leaving) {
+                    (true, _) => "Files on demand are on.",
+                    (_, true) => {
+                        "Files on demand end when everything is downloaded."
+                    }
+                    _ => "Files on demand are off.",
+                })
+            }
+            ["on-demand", on @ ("on" | "off")] => {
+                json!(files::switch(&w, *on == "on")?)
+            }
             ["limit"] => {
                 let pace = w.view().pace.clone();
                 json!([
@@ -742,6 +765,7 @@ impl Control {
             account: v.about.email.clone(),
             folder: v.folder.clone(),
             two_way: v.two_way,
+            on_demand: v.on_demand,
             // The same as in the window.
             drive_used: (v.about.used > 0 || v.about.limit.is_some())
                 .then(|| v.about.used.max(v.usage.files())),

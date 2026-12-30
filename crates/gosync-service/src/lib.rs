@@ -16,9 +16,13 @@ pub mod commands;
 pub mod control;
 #[cfg(unix)]
 pub mod daemon;
+#[cfg(unix)]
+pub mod demand;
 #[cfg(any(test, feature = "pretend", debug_assertions))]
 pub mod demo;
 mod drives;
+#[cfg(unix)]
+pub mod files;
 #[cfg(unix)]
 pub mod link;
 #[cfg(unix)]
@@ -60,6 +64,10 @@ without a window:
   gosync status [--watch | --json]      what is going on
   gosync sync                           look for changes at once
   gosync folders [add | remove PATH]    show or change what is synced
+  gosync on-demand [on | off]           download files when they are opened
+  gosync fetch PATH...                  download these now
+  gosync keep [--off] PATH...           always keep these on this computer
+  gosync free PATH...                   have these on Drive only
   gosync limit [down | up SPEED]        slow it down: 500K, 2M or off
   gosync limit files NUMBER             downloads at the same time, 1 to 10
   gosync deletions [allow | restore]    a large deletion that waits for you

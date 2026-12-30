@@ -18,7 +18,7 @@ pub mod turn;
 pub mod unsent;
 
 pub use engine::{
-    Active, Deletes, Engine, FolderInfo, Lanes, Mode, Options, Progress,
+    Active, Deletes, Engine, FolderInfo, Known, Lanes, Mode, Options, Progress,
     Report, SyncError, Whole,
 };
 pub use local::{Look, Looking};

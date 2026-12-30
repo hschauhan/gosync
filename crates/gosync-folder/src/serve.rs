@@ -30,6 +30,9 @@ const NO_NUMBER: u64 = 0xffff_ffff;
 
 type Listing = Arc<Vec<(OsString, What)>>;
 
+/// Serves the folder until it is dropped.
+pub type Session = BackgroundSession;
+
 struct Shown {
     tree: Tree,
     /// Folders that are being listed, as they were at the beginning.
