@@ -15,6 +15,55 @@ pub fn nobody_asked(name: &str) -> bool {
         || PART.iter().any(|p| name.contains(p))
 }
 
+/// Helpers of KDE. They have one name for all they do, also for copying. What it
+/// is stands in the first arguments.
+const HELPERS: [&str; 2] = ["kioworker", "kioslave5"];
+
+fn draws_previews(args: &[u8]) -> bool {
+    let mut first = args.split(|b| *b == 0).take(3);
+    // The last is the socket, which has the name of the file manager in it.
+    first.any(|a| a == b"thumbnail" || a.ends_with(b"/thumbnail.so"))
+}
+
+/// Whether this program reads files without being asked to.
+pub fn by_itself(pid: u32) -> bool {
+    let Some(name) = name(pid) else { return false };
+    nobody_asked(&name)
+        || HELPERS.contains(&&*name)
+            && args(pid).is_some_and(|a| draws_previews(&a))
+}
+
+/// The arguments of a program that runs, each with a zero at its end.
+#[cfg(target_os = "freebsd")]
+fn args(pid: u32) -> Option<Vec<u8>> {
+    let what = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_ARGS,
+        pid.try_into().ok()?,
+    ];
+    let mut out = vec![0; 4096];
+    let mut size = out.len();
+    // SAFETY: the sizes belong to the places that are read and filled in.
+    let r = unsafe {
+        libc::sysctl(
+            what.as_ptr(),
+            what.len() as u32,
+            out.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null(),
+            0,
+        )
+    };
+    out.truncate(size);
+    (r == 0).then_some(out)
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn args(pid: u32) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+}
+
 /// The name of a program that runs.
 #[cfg(target_os = "freebsd")]
 pub fn name(pid: u32) -> Option<String> {
@@ -84,6 +133,21 @@ mod tests {
         for n in ["thunar", "nautilus", "cp", "evince", "firefox", "mpv"] {
             assert!(!nobody_asked(n), "{n}")
         }
+    }
+
+    #[test]
+    fn what_helpers_of_kde_do() {
+        let of = |s: &str| draws_previews(s.replace(' ', "\0").as_bytes());
+        let dir = "/usr/lib/kf6/kioworker /usr/lib/qt6/plugins/kf6/kio/";
+        let to = "local:/run/user/1/dolphin.1.kioworker.socket";
+        assert!(of(&format!("{dir}thumbnail.so thumbnail {to}")));
+        assert!(!of(&format!("{dir}file.so file {to}")));
+        assert!(!of(&format!("{dir}file.so file local:/run/thumbnail.so")));
+        assert!(!of(""));
+        let mine = args(std::process::id()).unwrap();
+        let first = mine.split(|b| *b == 0).next().unwrap();
+        let me = std::env::args().next().unwrap();
+        assert_eq!(first, me.as_bytes());
     }
 
     #[test]
