@@ -302,6 +302,8 @@ fn a_day_with_files_on_demand() {
     });
     std::thread::sleep(Duration::from_secs(2));
     assert!(is_moved(&w.e.folder), "it waits for the program");
+    let why = w.status()["on_demand_ends"].to_string();
+    assert!(why.contains("A program is using the folder"), "{why}");
     same("still shown", &read(&w.e.folder), &want);
     drop(f);
     until(&w, "it is off", || !is_moved(&w.e.folder));

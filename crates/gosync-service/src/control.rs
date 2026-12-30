@@ -64,6 +64,8 @@ pub struct Status {
     pub two_way: bool,
     /// Files are downloaded when they are opened.
     pub on_demand: bool,
+    /// What files on demand wait for before they are off. Empty: nothing.
+    pub on_demand_ends: String,
     /// Bytes that count against the storage of the account. None until Google
     /// has said it.
     pub drive_used: Option<u64>,
@@ -87,6 +89,15 @@ pub struct Choices {
     pub rows: Vec<FolderRow>,
     /// Why there are no rows yet.
     pub trouble: String,
+}
+
+/// They are switched off, but not off yet: what is missing.
+fn ends(leaving: bool, trouble: &str) -> String {
+    match (leaving, trouble) {
+        (false, _) => String::new(),
+        (_, "") => "Files on demand end when everything is downloaded.".into(),
+        (_, why) => why.into(),
+    }
 }
 
 /// Starts to sync with these choices, or goes on with them.
@@ -606,11 +617,9 @@ impl Control {
             ["on-demand"] => {
                 let v = w.view();
                 json!(match (v.on_demand, v.leaving) {
-                    (true, _) => "Files on demand are on.",
-                    (_, true) => {
-                        "Files on demand end when everything is downloaded."
-                    }
-                    _ => "Files on demand are off.",
+                    (true, _) => "Files on demand are on.".into(),
+                    (_, true) => ends(true, &v.demand_trouble),
+                    _ => "Files on demand are off.".into(),
                 })
             }
             ["free-after", rest @ ..] => {
@@ -818,6 +827,7 @@ impl Control {
             folder: v.folder.clone(),
             two_way: v.two_way,
             on_demand: v.on_demand,
+            on_demand_ends: ends(v.leaving, &v.demand_trouble),
             // The same as in the window.
             drive_used: (v.about.used > 0 || v.about.limit.is_some())
                 .then(|| v.about.used.max(v.usage.files())),

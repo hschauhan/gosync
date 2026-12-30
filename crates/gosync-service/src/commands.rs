@@ -445,6 +445,9 @@ fn show(s: &Status, io: &Io) -> i32 {
             }
         ));
     }
+    if !s.on_demand_ends.is_empty() {
+        io.say(&s.on_demand_ends)
+    }
     match (s.drive_used, s.drive_limit) {
         (Some(used), Some(limit)) => io.say(&format!(
             "Drive storage: {} of {} used",
