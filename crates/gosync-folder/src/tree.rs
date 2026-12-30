@@ -139,6 +139,9 @@ struct Handle {
 /// Hears that a folder was looked into, or that a file came or went.
 type News = Box<dyn Fn() + Send + Sync>;
 
+/// So often a file is looked at, if the system moves its times meanwhile.
+const LOOKS: usize = 5;
+
 /// So many folders are remembered: about what is on the screen.
 const LISTED: usize = 8;
 
@@ -238,10 +241,13 @@ fn who(m: &Metadata) -> Who {
 /// Nobody has changed anything. The system sets the time of the last change
 /// itself, and no program can set it back.
 fn untouched(a: &Metadata, b: &Metadata) -> bool {
-    let all = |m: &Metadata| {
-        let times = [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()];
-        (m.len(), m.mode(), times)
-    };
+    let time = |m: &Metadata| (m.ctime(), m.ctime_nsec());
+    looks_untouched(a, b) && time(a) == time(b)
+}
+
+/// The same, as far as a program can set it.
+fn looks_untouched(a: &Metadata, b: &Metadata) -> bool {
+    let all = |m: &Metadata| (m.len(), m.mode(), m.mtime(), m.mtime_nsec());
     all(a) == all(b)
 }
 
@@ -1063,25 +1069,41 @@ impl Tree {
     /// In doubt, the file stays. `path` is a file in the hidden folder, and
     /// `mark` says what GoSync knows to be on Drive.
     pub fn free(&self, path: &Path, mark: &Mark) -> io::Result<Freed> {
+        for _ in 0..LOOKS {
+            if let Some(end) = self.try_to_free(path, mark)? {
+                return Ok(end);
+            }
+        }
+        Ok(Freed::Changed)
+    }
+
+    /// None: only the time of the last change is another one. UFS sets it when
+    /// it writes out a rename, some seconds after that. But it could also be
+    /// somebody who has set the date back, so all of it has to be read again.
+    fn try_to_free(
+        &self,
+        path: &Path,
+        mark: &Mark,
+    ) -> io::Result<Option<Freed>> {
         let before = match self.see(path)? {
-            (Who::Mark(_), _) => return Ok(Freed::Already),
+            (Who::Mark(_), _) => return Ok(Some(Freed::Already)),
             (_, m) => m,
         };
         if !before.is_file() || before.len() != mark.size {
-            return Ok(Freed::Changed);
+            return Ok(Some(Freed::Changed));
         }
         if before.mode() & 0o111 != 0 {
-            return Ok(Freed::Program);
+            return Ok(Some(Freed::Program));
         }
         if self.is_open(path) {
-            return Ok(Freed::Open);
+            return Ok(Some(Freed::Open));
         }
         // What is in it now, and not what was noted at some time.
         if hash_file(&self.full(path))? != mark.md5 {
-            return Ok(Freed::Changed);
+            return Ok(Some(Freed::Changed));
         }
         if !self.0.source.safe(mark)? {
-            return Ok(Freed::NotOnDrive);
+            return Ok(Some(Freed::NotOnDrive));
         }
         let n = self.0.next.fetch_add(1, Relaxed);
         let new = self.0.root.join(OWN_DIR).join("open");
@@ -1094,11 +1116,14 @@ impl Tree {
         }
         let mut nodes = self.0.nodes.lock().unwrap();
         if self.open_at(&nodes, path) {
-            return Ok(Freed::Open);
+            return Ok(Some(Freed::Open));
         }
         let (now, m) = self.see(path)?;
-        if now != who(&before) || !untouched(&before, &m) {
-            return Ok(Freed::Changed);
+        if now != who(&before) || !looks_untouched(&before, &m) {
+            return Ok(Some(Freed::Changed));
+        }
+        if !untouched(&before, &m) {
+            return Ok(None);
         }
         mark.write(&new)?;
         if let Err(e) = fs::rename(&new, self.full(path)) {
@@ -1109,7 +1134,7 @@ impl Tree {
             nodes.all.get_mut(&ino).unwrap().who = Who::Mark(mark.clone())
         }
         self.news();
-        Ok(Freed::Yes(mark.size))
+        Ok(Some(Freed::Yes(mark.size)))
     }
 
     /// The mark at this path, if the file is only on Drive.
