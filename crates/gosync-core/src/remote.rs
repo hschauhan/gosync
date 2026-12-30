@@ -105,6 +105,9 @@ pub struct Transfer {
     pub moved: Arc<AtomicU64>,
     /// Set to break it off.
     pub cancel: Arc<AtomicBool>,
+    /// The checksum of what is sent. With it, an upload that was broken off
+    /// can go on. Empty: it is not known.
+    pub md5: String,
 }
 
 /// A cloud drive. Google Drive is one, and the pretend one for tests another.

@@ -35,6 +35,9 @@ Two things about each release: what's new, and what's fixed.
 
 ### What's fixed
 
+- A large upload goes on where it stopped, also after a restart (#100). Before, it
+  began again after each stop, and after many changes in the settings. If the file
+  has changed meanwhile, all of it is sent.
 - On FreeBSD and Linux, the window closed by itself when it was about to show a
   notification. The sync went on (#97).
 - An edit that you had undone could come back if the connection was lost at the

@@ -945,7 +945,14 @@ impl<R: Remote> Engine<R> {
                     Ok(Some(job)) => {
                         // A download that goes on starts with what is there
                         // already.
-                        let t = Transfer::default();
+                        let md5 = match &job {
+                            Job::Post(s) => s.seen.md5.clone(),
+                            Job::Fetch(_) => String::new(),
+                        };
+                        let t = Transfer {
+                            md5,
+                            ..Default::default()
+                        };
                         if let Job::Fetch(f) = &job {
                             t.moved.store(
                                 if f.have > size { 0 } else { f.have },

@@ -661,3 +661,202 @@ fn without_a_connection_nobody_waits_long() {
     // With the usual patience, not the short one of the tests.
     assert!(begin.elapsed() < Duration::from_secs(4));
 }
+
+/// An upload that is broken off in the middle.
+struct Cut {
+    s: Server,
+    dir: tempfile::TempDir,
+    data: Vec<u8>,
+}
+
+impl Cut {
+    const SIZE: usize = 26_000_001;
+
+    fn new() -> Cut {
+        let dir = tempfile::tempdir().unwrap();
+        let data = film(Self::SIZE);
+        fs::write(dir.path().join("big"), &data).unwrap();
+        let s = Server::start();
+        Cut { s, dir, data }
+    }
+
+    /// As after a start of GoSync.
+    fn google(&self) -> Google {
+        let mut g = drive(&self.s);
+        g.remember(&self.dir.path().join("list"));
+        let mut md5 = gosync_core::pretend::Sum::default();
+        md5.add(&fs::read(self.dir.path().join("big")).unwrap());
+        g.another(&gosync_core::Transfer {
+            md5: md5.text(),
+            ..Default::default()
+        })
+    }
+
+    fn send(&self, g: &mut Google, id: &str) -> Result<String, RemoteError> {
+        let at = self.dir.path().join("big");
+        let got = if self.s.drive.d().items.contains_key(id) {
+            g.update_file(id, &at)
+        } else {
+            g.create_file(id, "root", "big", &at)
+        };
+        got.map(|f| f.md5.unwrap())
+    }
+
+    /// Two pieces are through, and a part of the third.
+    fn cut(&self, id: &str) {
+        let mut g = self.google();
+        g.limits.up.set(20_000_000);
+        let (moved, stop) = (g.moved.clone(), g.stop.clone());
+        let t = std::thread::spawn(move || {
+            while moved.load(Relaxed) < 18_000_000 {
+                std::thread::sleep(Duration::from_millis(2))
+            }
+            stop.store(true, Relaxed)
+        });
+        assert_eq!(self.send(&mut g, id), Err(RemoteError::Stopped));
+        t.join().unwrap()
+    }
+
+    fn is_there(&self, id: &str, data: &[u8]) {
+        assert!(self.s.drive.d().items[id].1 == data)
+    }
+}
+
+/// What has arrived is not sent again, for a new file and for an edit.
+#[test]
+fn a_large_upload_goes_on_after_a_restart() {
+    let c = Cut::new();
+    let old = c.s.drive.d().add("root", "old", "old");
+    for id in ["new", &old] {
+        c.cut(id);
+        let mut g = c.google();
+        let sent = c.send(&mut g, id).unwrap();
+        c.is_there(id, &c.data);
+        assert_eq!(c.s.drive.d().items[id].0.md5, Some(sent));
+        let again = g.traffic.load(Relaxed) as usize;
+        assert!(again <= Cut::SIZE - (16 << 20), "{again}");
+        assert_eq!(g.moved.load(Relaxed) as usize, Cut::SIZE);
+    }
+    // Nothing is left of it, and the next one is whole.
+    let mut g = c.google();
+    c.send(&mut g, &old).unwrap();
+    assert_eq!(g.traffic.load(Relaxed) as usize, Cut::SIZE);
+}
+
+#[test]
+fn a_file_that_changed_is_sent_from_the_start() {
+    let c = Cut::new();
+    c.cut("x");
+    // The same size and the same time.
+    let at = c.dir.path().join("big");
+    let time = fs::metadata(&at).unwrap().modified().unwrap();
+    let mut data = c.data.clone();
+    data[5] ^= 1;
+    fs::write(&at, &data).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&at)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let mut g = c.google();
+    c.send(&mut g, "x").unwrap();
+    c.is_there("x", &data);
+    assert_eq!(g.traffic.load(Relaxed) as usize, Cut::SIZE);
+}
+
+#[test]
+fn an_upload_that_google_forgot_starts_again() {
+    let c = Cut::new();
+    c.cut("x");
+    c.s.state.lock().unwrap().end_uploads();
+    let mut g = c.google();
+    c.send(&mut g, "x").unwrap();
+    c.is_there("x", &c.data);
+    assert_eq!(g.traffic.load(Relaxed) as usize, Cut::SIZE);
+}
+
+/// All of it arrived, and then the power failed. Meanwhile the file was changed
+/// on Drive: the old answer must not count.
+#[test]
+fn a_complete_upload_is_looked_at_again() {
+    let c = Cut::new();
+    let id = c.s.drive.d().add("root", "old", "old");
+    c.cut(&id);
+    let list = c.dir.path().join("list");
+    let noted = fs::read(&list).unwrap();
+    let sent = c.send(&mut c.google(), &id).unwrap();
+    fs::write(&list, &noted).unwrap();
+    assert_eq!(c.send(&mut c.google(), &id).as_ref(), Ok(&sent));
+    fs::write(&list, &noted).unwrap();
+    c.s.drive.d().edit(&id, b"edited there");
+    assert_ne!(c.send(&mut c.google(), &id).as_ref(), Ok(&sent));
+    c.is_there(&id, b"edited there");
+}
+
+/// The list decides where the user's token goes.
+#[test]
+fn a_foreign_address_is_not_used() {
+    let c = Cut::new();
+    c.cut("x");
+    let list = c.dir.path().join("list");
+    let text = fs::read_to_string(&list).unwrap();
+    let host = c.s.at.split("://").nth(1).unwrap();
+    let i = text.find("\"to\"").unwrap();
+    let bad = text[i..].replace(host, "127.0.0.1:9");
+    fs::write(&list, format!("{}{bad}", &text[..i])).unwrap();
+    let mut g = c.google();
+    c.send(&mut g, "x").unwrap();
+    assert_eq!(g.traffic.load(Relaxed) as usize, Cut::SIZE);
+}
+
+/// The same with everything around it: a sync that is stopped, and another one
+/// after a restart. An edit after that is sent from the start.
+#[test]
+fn a_sync_goes_on_with_a_large_upload() {
+    let s = Server::start();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("sync");
+    fs::create_dir(&root).unwrap();
+    let mut data = film(Cut::SIZE);
+    let engine = || {
+        let mut g = drive(&s);
+        g.remember(&dir.path().join("record.uploads"));
+        let o = Options {
+            mode: Mode::TwoWay,
+            ..Default::default()
+        };
+        let record = dir.path().join("record.db");
+        Engine::new(g, &record, &root, o).unwrap()
+    };
+    let at = root.join("big.bin");
+    for round in 0..2 {
+        fs::write(&at, &data).unwrap();
+        let mut e = engine();
+        e.remote.limits.up.set(20_000_000);
+        let (sent, stop) = (e.remote.traffic.clone(), e.remote.stop.clone());
+        let t = std::thread::spawn(move || {
+            while sent.load(Relaxed) < 18_000_000 {
+                std::thread::sleep(Duration::from_millis(2))
+            }
+            stop.store(true, Relaxed)
+        });
+        let _ = e.sync();
+        t.join().unwrap();
+        drop(e);
+        let there = |s: &Server| {
+            let d = s.drive.d();
+            let mut all = d.items.values();
+            all.find(|f| f.0.name == "big.bin").map(|f| f.1.clone())
+        };
+        assert!(there(&s).as_ref() != Some(&data), "it was broken off");
+        let mut e = engine();
+        let r = e.sync().unwrap();
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert!(there(&s).as_ref() == Some(&data), "round {round}");
+        let sent = e.remote.traffic.load(Relaxed) as usize;
+        assert!(sent <= Cut::SIZE - (16 << 20), "{sent}");
+        assert!(e.sync().unwrap().done.is_empty());
+        data[7] ^= 1;
+    }
+}

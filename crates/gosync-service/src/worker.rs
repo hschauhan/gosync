@@ -616,6 +616,8 @@ impl Worker {
         wake: Wake,
     ) -> Worker {
         let mut g = Google::new(who.account.clone(), env.google.clone());
+        let record = env.record(&who.email);
+        g.remember(&record.with_extension("uploads"));
         let pace = Pace::new(s);
         g.limits = pace.limits.clone();
         let (halt, moved, traffic) =
@@ -646,7 +648,7 @@ impl Worker {
         };
         Worker::start(
             Drive::Google(Box::new(g)),
-            env.record(&who.email),
+            record,
             View {
                 phase: if paused { Phase::Paused } else { view.phase },
                 ..view
