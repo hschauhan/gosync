@@ -194,6 +194,19 @@ pub fn ignored(name: &str) -> bool {
     IGNORED.contains(&name)
 }
 
+/// Whether a program makes such a file next to a document only while it is
+/// open: LibreOffice, Microsoft Office, vim, and programs of GNOME.
+pub fn is_lock(path: &str) -> bool {
+    let n = name(path);
+    let vim = n.rsplit_once(".sw").is_some_and(|(of, end)| {
+        of.len() > 1 && of.starts_with('.') && matches!(end, "p" | "o" | "x")
+    });
+    n.starts_with(".~lock.") && n.ends_with('#')
+        || n.starts_with("~$")
+        || n.starts_with(".goutputstream-")
+        || vim
+}
+
 /// The path on disk for a path in the synced folder.
 pub fn full(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();

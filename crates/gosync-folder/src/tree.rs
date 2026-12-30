@@ -6,6 +6,7 @@
 //! back that could get lost.
 
 use crate::arrive::{read_at, Source, Way};
+use crate::opened::{day, Day, Opened};
 use gosync_core::engine::part_name;
 use gosync_core::local::{hash_file, Mark, OWN_DIR};
 use gosync_core::turn::Turn;
@@ -147,6 +148,7 @@ struct Inner {
     keep_free: u64,
     /// See `free_nothing`.
     no_free: AtomicBool,
+    opened: Mutex<Opened>,
     /// Only one program may show this folder.
     _only: File,
 }
@@ -167,6 +169,29 @@ fn time(s: i64, ns: i64) -> SystemTime {
         UNIX_EPOCH.checked_add(Duration::from_secs(s as u64))
     };
     t.unwrap_or(UNIX_EPOCH) + Duration::from_nanos(ns.max(0) as u64)
+}
+
+/// Tests can go into the future with this.
+#[cfg(any(test, feature = "pretend"))]
+pub static DAYS_AHEAD: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+fn today() -> Day {
+    let today = day(SystemTime::now());
+    #[cfg(any(test, feature = "pretend"))]
+    let today = today + DAYS_AHEAD.load(Relaxed);
+    today
+}
+
+/// File managers take the shown folder for a disk of its own, and make a trash
+/// at its top. What they put there would be moved on Drive too. Without one,
+/// they offer to delete the file, or use the trash of the user.
+fn no_trash(path: &Path) -> io::Result<()> {
+    let name = path.as_os_str().as_bytes();
+    if name == b".Trash" || name.starts_with(b".Trash-") {
+        return err(libc::EPERM);
+    }
+    Ok(())
 }
 
 fn who(m: &Metadata) -> Who {
@@ -340,6 +365,10 @@ impl Tree {
                 KEEP_FREE
             },
             no_free: AtomicBool::new(false),
+            opened: Mutex::new(Opened::new(
+                root.join(OWN_DIR).join("opened"),
+                today(),
+            )),
             _only: only,
         })))
     }
@@ -554,6 +583,7 @@ impl Tree {
             _ if !m.is_file() => err(libc::ELOOP),
             _ => {
                 let f = self.open_here(&path, write)?;
+                self.used(&f);
                 Ok(self.add(ino, Some(Arc::new(f)), None))
             }
         }
@@ -644,6 +674,10 @@ impl Tree {
     pub fn close(&self, fh: u64) {
         let mut open = self.0.open.lock().unwrap();
         let Some(h) = open.remove(&fh) else { return };
+        // It may have been open for months.
+        if let Some(f) = &*h.file.lock().unwrap() {
+            self.used(f)
+        }
         if let Some(way) = &h.way {
             let used = |o: &Arc<Handle>| {
                 o.way.as_ref().is_some_and(|w| Arc::ptr_eq(w, way))
@@ -929,6 +963,25 @@ impl Tree {
         Ok(out)
     }
 
+    fn used(&self, f: &File) {
+        if let Ok(m) = f.metadata() {
+            self.0.opened.lock().unwrap().note(m.ino(), today())
+        }
+    }
+
+    /// Whether this file was neither opened nor changed for so many days.
+    pub fn is_unused(&self, path: &Path, days: Day) -> io::Result<bool> {
+        let m = fs::symlink_metadata(self.full(path))?;
+        // A program cannot set this time, and a new file has it from today.
+        let changed = day(time(m.ctime(), m.ctime_nsec()));
+        let opened = self.0.opened.lock().unwrap().last(m.ino());
+        let last = changed.max(opened);
+        Ok(m.is_file()
+            && m.len() > 0
+            && last.saturating_add(days) <= today()
+            && !self.is_open(path))
+    }
+
     /// Bytes that are free on the disk of the hidden folder.
     pub fn free_space(&self) -> io::Result<u64> {
         fs4::available_space(&self.0.root)
@@ -1049,6 +1102,7 @@ impl Tree {
         mode: u32,
     ) -> io::Result<Attr> {
         let path = self.child(up, name)?;
+        no_trash(&path)?;
         fs::DirBuilder::new()
             .mode(mode & 0o777)
             .create(self.full(&path))?;
@@ -1108,6 +1162,7 @@ impl Tree {
     ) -> io::Result<()> {
         let from = self.child(from.0, from.1)?;
         let to = self.child(to.0, to.1)?;
+        no_trash(&to)?;
         let turn = Turn::take(&self.0.root)?;
         let mut nodes = self.0.nodes.lock().unwrap();
         fs::symlink_metadata(self.full(&from))?;

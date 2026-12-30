@@ -179,9 +179,9 @@ Your Drive is larger than your disk? Then switch this on. All files show up in t
 folder with their real size, but take no space until you open them.
 
 In the window, the switch is in the settings. After that, each folder in "What to
-sync?" has a menu with **Always available offline** and **Free up space**. The same
-two are in the right-click menu of Thunar (Xfce) and Nautilus (GNOME), for files
-too. They come with the packages; start the file manager again after the
+sync?" has a menu with **Always available offline**, **Free up space** and **Delete
+from Google Drive**. The same three are in the right-click menu of Thunar (Xfce)
+and Nautilus (GNOME), for files too. They come with the packages; start the file manager again after the
 installation. Other file managers, such as Dolphin, do not have them yet.
 
 In the terminal:
@@ -191,6 +191,8 @@ In the terminal:
     gosync keep Documents        # always keep it here, also what is added later
     gosync keep --off Documents
     gosync free Videos           # have it on Drive only
+    gosync free --auto 3         # do that by itself: not opened for 3 months
+    gosync delete --remote Old   # delete it here and on Drive
     gosync on-demand off         # downloads everything that is missing
 
 **FreeBSD** has to allow it once. As root:
@@ -205,7 +207,18 @@ GoSync. **Linux** needs the package `fuse3`, which comes with GoSync's packages.
 
 Good to know:
 
-- What you have opened stays here until you free it.
+- **Deleting in the folder deletes nothing on Drive.** It only makes room here: the
+  file shows up again and takes no space. To delete it on Drive too, choose
+  "Delete from Google Drive" or run `gosync delete --remote PATH`. It asks first,
+  and Google keeps the file in Drive's trash for 30 days. After you switch files
+  on demand off, deleting still leaves Drive alone, until you change that in the
+  settings.
+- What you have opened stays here until you free it. GoSync can do that by itself
+  with files that were not opened for 1, 3, 6 or 12 months: see "Free up space by
+  itself" in the settings. It counts from the day files on demand were switched
+  on. A backup or a search opens files too.
+- Lock files that programs make next to an open document are not sent.
+- The folder has no trash of its own.
 - Without a connection, everything that is here works. Opening anything else gives
   an error at once.
 - `gosync free` removes a file only if Drive has exactly the same one at that

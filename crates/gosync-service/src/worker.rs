@@ -66,8 +66,29 @@ pub struct Far {
 #[serde(default)]
 pub struct Outcome {
     pub text: String,
+    /// How many files were freed.
+    pub freed: usize,
     /// What was not done: which file, and why.
     pub skipped: Vec<(String, String)>,
+}
+
+/// Something that waits for a yes in the window.
+#[derive(
+    Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize,
+)]
+#[serde(default)]
+pub struct Question {
+    /// Another number for each question.
+    pub asked: usize,
+    /// What a yes does, for `Handle::files`.
+    pub how: String,
+    pub paths: Vec<PathBuf>,
+    /// As people know them.
+    pub names: Vec<String>,
+    pub files: usize,
+    pub bytes: u64,
+    /// For so many months nobody opened them.
+    pub months: u32,
 }
 
 /// What the window can ask for.
@@ -112,6 +133,12 @@ pub enum Cmd {
     #[cfg(unix)]
     #[serde(skip)]
     Known(Vec<String>, Sender<Result<Found, String>>),
+    /// Counts files and bytes in these places, and deletes them on Drive and
+    /// here if the user has said so.
+    #[serde(skip)]
+    Delete(Vec<String>, bool, Sender<Result<(usize, u64), String>>),
+    /// Free up space by itself after so many months. 0: never.
+    FreeAfter(u32),
     /// How much of the connection to use, in bytes a second.
     Pace {
         lanes: usize,
@@ -301,6 +328,9 @@ const AGAIN: Duration =
         30_000
     });
 
+/// So often it looks for files that nobody has opened for long.
+const A_DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How long a file must rest before it is uploaded.
 const CALM: Duration =
     Duration::from_millis(if cfg!(any(test, feature = "pretend")) {
@@ -381,6 +411,10 @@ pub struct View {
     pub notify: bool,
     /// Files are downloaded when they are opened.
     pub on_demand: bool,
+    /// Files that were not opened for so many months are freed. 0: never.
+    pub free_after: u32,
+    /// The window asks this.
+    pub question: Option<Question>,
     /// The files are in the hidden folder, and programs see them in the synced
     /// one.
     pub shown: bool,
@@ -481,6 +515,7 @@ impl View {
             self.rules,
         );
         s.on_demand = Some(self.on_demand);
+        s.free_after = self.free_after;
         s.always_here = self.keep.clone();
         s.lanes = self.pace.lanes.get();
         s.limit_down = self.pace.limits.down.get();
@@ -595,6 +630,7 @@ impl Worker {
             notify: s.notify,
             on_demand: s.on_demand.unwrap_or_else(|| was_on(&s.folder)),
             keep: s.always_here.clone(),
+            free_after: s.free_after,
             every_min: s.every_min,
             pace,
             picks: Picks {
@@ -649,10 +685,11 @@ impl Worker {
             far: false,
         };
         let waiting = handle.waiting.clone();
-        let send = handle.send.clone();
+        let (send, own) = (handle.send.clone(), handle.clone());
         let (paused, halt) = (handle.paused.clone(), handle.halt.clone());
         let thread = Some(std::thread::spawn(move || {
             Loop {
+                handle: own,
                 record,
                 view,
                 #[cfg(any(test, feature = "pretend", debug_assertions))]
@@ -835,6 +872,8 @@ struct Loop {
     wake: Wake,
     /// To itself, for what the system reports.
     send: Sender<Cmd>,
+    /// For work in the background.
+    handle: Handle,
 }
 
 /// Hears of changes in the folder, where that is possible.
@@ -965,6 +1004,8 @@ impl Loop {
         let (mut ears, mut rested) = (Ears::default(), Instant::now());
         #[cfg(unix)]
         let mut demand = Demand::new(show());
+        // When files were last freed by itself.
+        let mut freed: Option<Instant> = None;
         loop {
             if Instant::now() >= due {
                 // The folder is shown also while nothing is synced.
@@ -979,7 +1020,13 @@ impl Loop {
                         ears.open(engine.folder(), &self.send);
                         self.pass(&mut engine);
                         #[cfg(unix)]
-                        self.leave(&mut demand, &mut engine)
+                        self.leave(&mut demand, &mut engine);
+                        #[cfg(unix)]
+                        if freed.is_none_or(|t| t.elapsed() > A_DAY)
+                            && self.free_unused()
+                        {
+                            freed = Some(Instant::now())
+                        }
                     } else {
                         self.prepare(&mut engine)
                     }
@@ -1066,7 +1113,7 @@ impl Loop {
                     }
                     Cmd::Send(seen) => self.both_ways(&mut engine, Some(seen)),
                     #[cfg(unix)]
-                    Cmd::OnDemand(on) => self.want(&demand, on),
+                    Cmd::OnDemand(on) => self.want(&demand, &mut engine, on),
                     #[cfg(not(unix))]
                     Cmd::OnDemand(_) => {}
                     Cmd::Keep(ids, on) => {
@@ -1086,6 +1133,16 @@ impl Loop {
                     Cmd::Known(paths, to) => {
                         let _ = to.send(found(&demand, &engine, &paths));
                         due = planned
+                    }
+                    Cmd::Delete(paths, really, to) => {
+                        let _ = to.send(delete(&mut engine, &paths, really));
+                        if !really {
+                            due = planned
+                        }
+                    }
+                    Cmd::FreeAfter(n) => {
+                        self.set(|v| v.free_after = n);
+                        freed = None;
                     }
                     Cmd::Rules(r) => {
                         engine.options.rules = r;
@@ -1240,9 +1297,27 @@ impl Loop {
         }
     }
 
+    /// Frees what was not opened for long, if the user wants that. False: not
+    /// now.
+    #[cfg(unix)]
+    fn free_unused(&self) -> bool {
+        {
+            let v = self.view.lock().unwrap();
+            if v.free_after == 0
+                || !v.on_demand
+                || !v.shown
+                || v.phase != Phase::Idle
+            {
+                return false;
+            }
+        }
+        let how = crate::files::AUTO.to_string();
+        crate::files::later(&self.handle, how, vec![], false).is_ok()
+    }
+
     /// The switch in the window. What can be known now is said now.
     #[cfg(unix)]
-    fn want(&self, demand: &Demand, on: bool) {
+    fn want(&self, demand: &Demand, engine: &mut Engine<Drive>, on: bool) {
         let folder = self.view.lock().unwrap().folder.clone();
         let no = if on {
             demand.ready().err()
@@ -1259,9 +1334,15 @@ impl Loop {
         } else {
             None
         };
+        // Deleting here only makes room from now on. The engine makes sure of
+        // that as long as they are on. This is for the time after.
+        if on && no.is_none() {
+            engine.options.rules.deleted_here = gosync_core::OneSide::BringBack
+        }
+        let rules = engine.options.rules;
         self.set(|v| {
             if no.is_none() {
-                v.on_demand = on
+                (v.on_demand, v.rules) = (on, rules)
             }
             v.demand_trouble = no.unwrap_or_default()
         })
@@ -1545,6 +1626,44 @@ fn found(
         .collect::<Result<_, _>>();
     let files = files.map_err(|e| e.to_string())?;
     Ok(Found { tree, files })
+}
+
+/// See `Cmd::Delete`.
+fn delete(
+    engine: &mut Engine<Drive>,
+    paths: &[String],
+    really: bool,
+) -> Result<(usize, u64), String> {
+    if engine.options.mode == Mode::DownloadOnly {
+        return Err("GoSync only downloads, and never changes Drive. To \
+            delete something there, change to both ways first."
+            .into());
+    }
+    let mut sum = (0, 0);
+    for p in paths {
+        if p.is_empty() {
+            return Err("This is the whole folder.".into());
+        }
+        let all = engine.known(p).map_err(|e| e.to_string())?;
+        if all.is_empty() {
+            return Err(format!(
+                "\"{p}\" is not on Drive, or was not synced yet."
+            ));
+        }
+        for m in all.iter().filter_map(|k| k.mark.as_ref()) {
+            sum = (sum.0 + 1, sum.1 + m.size)
+        }
+    }
+    if really {
+        for p in paths {
+            // It may have been in the folder before it.
+            if engine.known(p).is_ok_and(|k| k.is_empty()) {
+                continue;
+            }
+            engine.delete(p).map_err(|e| format!("\"{p}\": {e}"))?;
+        }
+    }
+    Ok(sum)
 }
 
 /// Whether files on demand were on, if the settings do not say it.

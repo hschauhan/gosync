@@ -34,6 +34,15 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// After how many months without use files are freed.
+pub fn months(n: u32) -> String {
+    match n {
+        0 => "Never".into(),
+        12 => "1 year".into(),
+        n => count(n as usize, "month", "months"),
+    }
+}
+
 /// What to say before the first step of a pass. A quick answer from Google is
 /// not worth a new headline.
 pub fn looking(l: gosync_core::Look) -> (String, String) {
@@ -127,3 +136,4 @@ pub fn headline(v: &View) -> (String, String) {
 /// The same in the window and in the menus of file managers.
 pub const OFFLINE: &str = "Always available offline";
 pub const FREE: &str = "Free up space";
+pub const DELETE: &str = "Delete from Google Drive…";

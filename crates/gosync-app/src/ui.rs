@@ -19,7 +19,7 @@ use gosync_core::{Action, Deletes, Mode};
 #[cfg(any(test, debug_assertions))]
 use gosync_service::demo::{DemoOp, OPS};
 use gosync_service::mirror::Far;
-use gosync_service::settings::{Env, MOST_LANES};
+use gosync_service::settings::{Env, MONTHS, MOST_LANES};
 pub use gosync_service::words::*;
 use gosync_service::worker::{describe, Cmd, Phase, Wake, Worker};
 use std::collections::HashSet;
@@ -72,6 +72,8 @@ pub struct Gui {
     syncing: (bool, Option<Instant>),
     /// The last question about sending that was answered here.
     answered: usize,
+    /// The last of the other questions.
+    said: usize,
     /// Shown in a card until the user presses OK.
     pub problem: String,
     /// On the page for the user's own Google key.
@@ -141,6 +143,7 @@ impl Gui {
             drive_off: None,
             chooser: None,
             answered: 0,
+            said: 0,
             syncing: (false, None),
             problem: String::new(),
             own_key: false,
@@ -317,6 +320,7 @@ impl Gui {
     pub fn draw(&mut self, ui: &mut Ui) {
         self.pages(ui);
         self.ask_to_send(ui.ctx());
+        self.ask(ui.ctx());
         // eframe leaves links alone unless it brings its own way to open them.
         ui.ctx().output_mut(|o| {
             o.commands.retain(|c| match c {
@@ -904,6 +908,7 @@ impl Gui {
             let offline = on_demand.then_some(Offline {
                 kept: &kept,
                 busy,
+                two_way: self.w().view().two_way,
                 chosen: None,
             });
             let open = &mut self.open;
@@ -946,8 +951,10 @@ impl Gui {
             if let Some((how, far)) = now {
                 let what = match how.as_str() {
                     "free" => "Making room",
-                    "unkeep" => "One moment",
-                    _ => "Downloading",
+                    "unused" => "Making room",
+                    "delete" => "Deleting",
+                    "fetch" | "keep" => "Downloading",
+                    _ => "One moment",
                 };
                 heading(ui, what);
                 if far.of > 0 {
@@ -1244,6 +1251,48 @@ impl Gui {
             if !trouble.is_empty() {
                 ui.add(Label::new(trouble).wrap().selectable(true));
             }
+            if !on {
+                return;
+            }
+            line(ui);
+            let was = self.w().view().free_after;
+            let mut after = was;
+            let words = |n| match n {
+                0 => months(n),
+                n => format!("Not opened for {}", months(n)),
+            };
+            row(
+                ui,
+                "Free up space by itself",
+                "Files that nobody opened for a while stay on Drive only. It \
+                    counts since files on demand are on.",
+                |ui| {
+                    let list = ComboBox::from_id_salt("free after")
+                        .width(200.0)
+                        .selected_text(words(after))
+                        .show_ui(ui, |ui| {
+                            for n in MONTHS {
+                                ui.selectable_value(&mut after, n, words(n));
+                            }
+                        });
+                    list.response.widget_info(|| {
+                        let name = "When to free up space";
+                        WidgetInfo::labeled(Role::ComboBox, true, name)
+                    });
+                },
+            );
+            if after != was {
+                self.w().send(Cmd::FreeAfter(after))
+            }
+            if after > 0 {
+                let busy = self.w().view().handling.is_some();
+                ui.add_enabled_ui(!busy, |ui| {
+                    if ui.button("Free up space now…").clicked() {
+                        self.w().files("ask-unused", vec![])
+                    }
+                });
+                self.files_card(ui)
+            }
         });
         card(ui, |ui| {
             /// The limits to choose from, in thousands of bytes a second.
@@ -1347,7 +1396,13 @@ impl Gui {
                 ui,
                 "Deleted on this computer",
                 "The file is still on Drive.",
-                |ui| choice(ui, "here", &mut r.deleted_here, DELETED_HERE),
+                |ui| {
+                    if self.w().view().on_demand {
+                        ui.label("It stays on Drive");
+                    } else {
+                        choice(ui, "here", &mut r.deleted_here, DELETED_HERE)
+                    }
+                },
             );
             line(ui);
             row(
@@ -1499,6 +1554,23 @@ impl eframe::App for Gui {
 }
 
 impl Gui {
+    /// The question before something is deleted on Drive or freed.
+    fn ask(&mut self, ctx: &Context) {
+        let Some(w) = &self.worker else { return };
+        let Some(q) = w.view().question.clone() else {
+            return;
+        };
+        if self.said == q.asked {
+            return;
+        }
+        let Some(yes) = crate::question::show(ctx, &q) else {
+            return;
+        };
+        let how = if yes { q.how.as_str() } else { "no" };
+        w.files(how, q.paths);
+        self.said = q.asked
+    }
+
     /// The question before changes from here are sent, while it is open.
     fn ask_to_send(&mut self, ctx: &Context) {
         let Some(w) = &self.worker else { return };
@@ -1883,6 +1955,7 @@ mod tests {
         let file = real(&a).join("Photos/Lisbon/Tram.jpg");
         let is_mark =
             |f: &std::path::Path| f.symlink_metadata().unwrap().is_symlink();
+        let is_mark_there = |f: &std::path::Path| f.symlink_metadata().is_ok();
         assert!(file.exists() && !is_mark(&file));
 
         a.click("Menu for Photos");
@@ -1913,7 +1986,33 @@ mod tests {
             v.keep.is_empty() && v.kept_paths.is_empty()
         });
 
+        a.click("OK");
+
+        // On Drive only after a yes.
+        a.click("Menu for Lisbon");
+        a.click(DELETE);
+        a.shows("Delete from Google Drive?");
+        a.shows("Photos/Lisbon");
+        a.click("Cancel");
+        a.wait("no question", |v| v.question.is_none());
+        a.draw_until("closed", |a| !a.sees("Delete from Google Drive?"));
+        assert!(file.exists());
+        a.click("Menu for Lisbon");
+        a.click(DELETE);
+        a.shows("Delete from Google Drive?");
+        a.click("Delete");
+        a.shows("Deleted: ");
+        assert!(!file.exists() && !is_mark_there(&file));
+        a.click("OK");
+
         a.click("Settings");
+        a.shows("It stays on Drive");
+        a.click("When to free up space");
+        a.click("Not opened for 3 months");
+        a.wait("chosen", |v| v.free_after == 3);
+        a.click("Free up space now…");
+        a.shows("Every file was opened");
+        a.click("OK");
         a.h.get_by_role_and_label(Role::Switch, "Files on demand")
             .click();
         a.h.run_steps(3);

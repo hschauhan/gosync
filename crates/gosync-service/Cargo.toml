@@ -7,7 +7,7 @@ description = "GoSync without a window: gosyncd and the commands for a terminal"
 
 [features]
 # A pretended Drive and short waits, for tests.
-pretend = ["gosync-core/pretend"]
+pretend = ["gosync-core/pretend", "gosync-folder/pretend"]
 
 [dependencies]
 dirs = "7.0.0"
@@ -24,6 +24,7 @@ libc = "0.2"
 
 [dev-dependencies]
 gosync-core = { path = "../gosync-core", features = ["pretend"] }
+gosync-folder = { path = "../gosync-folder", features = ["pretend"] }
 base64 = "0.23.1"
 sha2 = "0.11.3"
 tempfile = "3.27.0"

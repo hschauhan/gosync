@@ -236,11 +236,26 @@ struct Chosen {
     paths: Vec<String>,
 }
 
+/// Opens the window, or brings the one to the front that is there.
+fn show_window() {
+    use std::process::{Command, Stdio};
+    let mut c = Command::new("gosync");
+    c.stdin(Stdio::null()).stdout(Stdio::null());
+    if let Ok(mut child) = c.stderr(Stdio::null()).spawn() {
+        // Somebody has to wait for it, or its number stays taken.
+        std::thread::spawn(move || child.wait());
+    }
+}
+
 unsafe extern "C" fn activate(_: Ptr, what: Ptr) {
     let what = &*(what as *const Chosen);
     let _ = catch_unwind(|| {
         if let Some(at) = ask::socket() {
-            ask::chosen(&at, &what.how, &what.paths);
+            let heard = ask::chosen(&at, &what.how, &what.paths);
+            // The question is in the window of GoSync.
+            if heard && what.how.starts_with("ask-") {
+                show_window()
+            }
         }
     });
 }

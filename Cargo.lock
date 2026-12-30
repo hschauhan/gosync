@@ -1733,6 +1733,7 @@ dependencies = [
  "fs4",
  "fuser",
  "gosync-core",
+ "gosync-folder",
  "libc",
  "tempfile",
 ]

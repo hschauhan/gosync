@@ -12,6 +12,7 @@
 use crate::drives::Drive;
 use gosync_core::local::{Mark, OWN_DIR};
 use gosync_core::{Engine, Remote, RemoteError};
+use gosync_folder::opened::Opened;
 use gosync_folder::{serve, Source, Tree};
 use std::fs::{self, File};
 use std::io;
@@ -338,6 +339,8 @@ fn move_away(folder: &Path) -> io::Result<()> {
 /// The last step of switching off. This replaces the folder only if there is
 /// nothing in it.
 fn move_back(folder: &Path) -> io::Result<()> {
+    // Nobody notes from now on what is opened.
+    Opened::forget(&hidden(folder));
     lock(folder, false);
     let done = fs::rename(hidden(folder), folder);
     if done.is_err() {
