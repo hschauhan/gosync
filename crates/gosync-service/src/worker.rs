@@ -47,6 +47,29 @@ pub enum Icon {
     Question,
 }
 
+/// How far it is. The front end gets one of these every now and then.
+#[derive(
+    Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize,
+)]
+#[serde(default)]
+pub struct Far {
+    pub files: usize,
+    pub of: usize,
+    pub bytes: u64,
+    pub of_bytes: u64,
+}
+
+/// What came out of it.
+#[derive(
+    Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize,
+)]
+#[serde(default)]
+pub struct Outcome {
+    pub text: String,
+    /// What was not done: which file, and why.
+    pub skipped: Vec<(String, String)>,
+}
+
 /// What the window can ask for.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Cmd {
@@ -95,6 +118,8 @@ pub enum Cmd {
         down: u64,
         up: u64,
     },
+    /// `fetch`, `keep`, `unkeep` or `free` for these paths, in the background.
+    Files(String, Vec<PathBuf>),
     /// How the window looks, and which browser it opens. gosyncd only keeps
     /// that.
     Looks {
@@ -365,6 +390,12 @@ pub struct View {
     pub demand_trouble: String,
     /// Files and folders that are always here nevertheless, by ID.
     pub keep: HashSet<String>,
+    /// Where they are.
+    pub kept_paths: HashSet<String>,
+    /// What `Cmd::Files` is doing, and how far it is.
+    pub handling: Option<(String, Far)>,
+    /// What came out of the last one, and how many there were.
+    pub handled: Option<(usize, Outcome)>,
     pub every_min: u64,
     pub pace: Pace,
     pub folder: PathBuf,
@@ -402,6 +433,8 @@ pub struct Handle {
     paused: Arc<AtomicBool>,
     /// Breaks off whatever is being transferred.
     halt: Arc<AtomicBool>,
+    /// The worker is ending.
+    over: Arc<AtomicBool>,
     /// Commands that wait. A pass makes way for them, and goes on after them.
     waiting: Arc<AtomicU64>,
     send: Sender<Cmd>,
@@ -505,6 +538,7 @@ impl Worker {
             view: Arc::new(Mutex::new(view)),
             paused: Default::default(),
             halt: Default::default(),
+            over: Default::default(),
             waiting: Default::default(),
             send,
             far: false,
@@ -608,6 +642,7 @@ impl Worker {
             view: view.clone(),
             paused: Arc::new(AtomicBool::new(paused)),
             halt,
+            over: Default::default(),
             waiting: Default::default(),
             send,
             far: false,
@@ -660,6 +695,7 @@ impl Handle {
             view: Default::default(),
             paused: Default::default(),
             halt: Default::default(),
+            over: Default::default(),
             waiting: Default::default(),
             send,
             far: true,
@@ -705,7 +741,10 @@ impl Handle {
             return;
         }
         match c {
-            Cmd::Notify(_) | Cmd::Pace { .. } | Cmd::Looks { .. } => return,
+            Cmd::Notify(_)
+            | Cmd::Pace { .. }
+            | Cmd::Files(..)
+            | Cmd::Looks { .. } => return,
             Cmd::Pause(on) => return self.pause(on),
             _ => {}
         }
@@ -713,6 +752,22 @@ impl Handle {
             self.waiting.fetch_add(1, Relaxed);
         }
         let _ = self.send.send(c);
+    }
+
+    /// `fetch`, `keep`, `unkeep` or `free`, in the background. The view tells
+    /// what becomes of it.
+    pub fn files(&self, how: &str, paths: Vec<PathBuf>) {
+        if self.far {
+            return self.send(Cmd::Files(how.into(), paths));
+        }
+        // Without a wait, so there is nothing to say if one is on its way.
+        #[cfg(unix)]
+        let _ = crate::files::later(self, how.into(), paths, false);
+    }
+
+    /// Whether the worker is ending, so that nobody should wait for it.
+    pub(crate) fn over(&self) -> bool {
+        self.over.load(Relaxed)
     }
 
     /// Whether the user has paused syncing.
@@ -760,6 +815,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         if let Some(t) = self.thread.take() {
             self.halt.store(true, Relaxed);
+            self.over.store(true, Relaxed);
             self.send(Cmd::Quit);
             let _ = t.join();
         }
@@ -1022,7 +1078,8 @@ impl Loop {
                             }
                         }
                         let keep = keep.clone();
-                        self.set(|v| v.keep = keep)
+                        let at = engine.kept_paths().unwrap_or_default();
+                        self.set(|v| (v.keep, v.kept_paths) = (keep, at))
                     }
                     #[cfg(unix)]
                     Cmd::Known(paths, to) => {
@@ -1112,6 +1169,7 @@ impl Loop {
                     | Cmd::Every(_)
                     | Cmd::Notify(_)
                     | Cmd::Pace { .. }
+                    | Cmd::Files(..)
                     | Cmd::Looks { .. } => {}
                 }
             }
@@ -1390,12 +1448,16 @@ impl Loop {
             None
         };
         let usage = count_up(engine);
+        let kept = engine.kept_paths().ok();
         let (mut message, mut ok) = (None, false);
         self.set(|v| {
             (v.progress, v.running) = (None, false);
             v.error.clear();
             if let Some(a) = about {
                 v.about = a
+            }
+            if let Some(k) = kept {
+                v.kept_paths = k
             }
             if let Some(f) = folders {
                 v.usage = usage;
@@ -1487,7 +1549,7 @@ fn found(
 /// How the folder is shown. Tests on a computer that may not do it pretend.
 #[cfg(unix)]
 fn show() -> Box<dyn crate::demand::Show> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "pretend"))]
     if std::env::var_os("GOSYNC_FUSE").is_none() {
         return Box::new(crate::demand::pretend::Nothing);
     }
@@ -1501,6 +1563,8 @@ fn show() -> Box<dyn crate::demand::Show> {
 pub enum Note {
     Deletion,
     Conflict,
+    /// What came out of a click in a file manager.
+    Files,
 }
 
 #[cfg(test)]

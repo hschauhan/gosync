@@ -123,3 +123,7 @@ pub fn headline(v: &View) -> (String, String) {
         ),
     }
 }
+
+/// The same in the window and in the menus of file managers.
+pub const OFFLINE: &str = "Always available offline";
+pub const FREE: &str = "Free up space";

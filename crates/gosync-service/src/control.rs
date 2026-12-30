@@ -374,6 +374,7 @@ impl Control {
                     }
                 }
             }
+            Cmd::Files(how, paths) => files::later(&w, how, paths, false)?,
             c => w.send(c),
         }
         Ok(())
@@ -578,6 +579,14 @@ impl Control {
                 } else {
                     format!("{n} items are brought back.")
                 })
+            }
+            // Asked by file managers, before they show a menu.
+            ["menu"] => json!(files::menu(&w, with)),
+            ["menu", how] => {
+                let paths = serde_json::from_value(with["paths"].clone())
+                    .map_err(|e| e.to_string())?;
+                files::later(&w, how.to_string(), paths, true)?;
+                Value::Null
             }
             ["on-demand"] => {
                 let v = w.view();

@@ -12,7 +12,7 @@ use crate::transfer::{
     summary, Speed,
 };
 use crate::tray::{Look, Tray, TrayEvent};
-use crate::tree::folder_tree;
+use crate::tree::{folder_tree, Offline};
 use crate::welcome::{DriveOff, Signing};
 use eframe::egui::{self, *};
 use gosync_core::{Action, Deletes, Mode};
@@ -95,6 +95,8 @@ pub struct Gui {
     confirm_out: bool,
     /// The colours as gosyncd knows them. None: not heard yet.
     theme: Option<String>,
+    /// What came out of a download or making room, up to this one, was read.
+    read: Option<usize>,
     /// The notifications that were shown already.
     noted: Option<usize>,
     pub page: Page,
@@ -152,6 +154,7 @@ impl Gui {
             demo_home: None,
             confirm_out: false,
             theme: None,
+            read: None,
             noted: None,
             page: Page::Status,
             events,
@@ -881,10 +884,15 @@ impl Gui {
             "Tick a folder, or only some of the folders in it. Unticked ones \
                 stop syncing; copies already on this computer are kept.",
         );
-        let (folders, now) = {
+        let (folders, now, on_demand, kept, busy) = {
             let v = self.w().view();
-            (v.folders.clone(), v.picks.clone())
+            let on_demand = v.on_demand;
+            let kept = v.kept_paths.clone();
+            let busy = v.handling.is_some();
+            (v.folders.clone(), v.picks.clone(), on_demand, kept, busy)
         };
+        self.files_card(ui);
+        let mut chosen = None;
         let mut draft = self.draft.take().unwrap_or_else(|| now.clone());
         card(ui, |ui| {
             if folders.len() < 2 {
@@ -893,8 +901,18 @@ impl Gui {
                     "Your Drive folders show up here after the first sync.",
                 );
             }
-            folder_tree(ui, &folders, &mut draft, &mut self.open);
+            let offline = on_demand.then_some(Offline {
+                kept: &kept,
+                busy,
+                chosen: None,
+            });
+            let open = &mut self.open;
+            chosen = folder_tree(ui, &folders, &mut draft, open, offline);
         });
+        if let Some((how, path)) = chosen {
+            let path = self.w().view().folder.join(path);
+            self.w().files(how, vec![path])
+        }
         let changed = draft != now;
         ui.horizontal(|ui| {
             ui.add_enabled_ui(changed, |ui| {
@@ -912,6 +930,60 @@ impl Gui {
         if draft != now {
             self.draft = Some(draft)
         }
+    }
+
+    /// How far a download or making room is, and what came out of it.
+    fn files_card(&mut self, ui: &mut Ui) {
+        let (now, done) = {
+            let v = self.w().view();
+            (v.handling.clone(), v.handled.clone())
+        };
+        let done = done.filter(|d| self.read != Some(d.0));
+        if now.is_none() && done.is_none() {
+            return;
+        }
+        card(ui, |ui| {
+            if let Some((how, far)) = now {
+                let what = match how.as_str() {
+                    "free" => "Making room",
+                    "unkeep" => "One moment",
+                    _ => "Downloading",
+                };
+                heading(ui, what);
+                if far.of > 0 {
+                    dim(
+                        ui,
+                        format!(
+                            "{} of {}, {} of {}",
+                            far.files,
+                            count(far.of, "file", "files"),
+                            size(far.bytes),
+                            size(far.of_bytes)
+                        ),
+                    )
+                }
+            } else if let Some((n, done)) = done {
+                ui.horizontal(|ui| {
+                    let right = Layout::right_to_left(Align::Center);
+                    ui.with_layout(right, |ui| {
+                        if ui.button("OK").clicked() {
+                            self.read = Some(n)
+                        }
+                        let left = Layout::left_to_right(Align::Center);
+                        ui.with_layout(left, |ui| {
+                            ui.add(Label::new(&done.text).wrap())
+                        });
+                    });
+                });
+                for (path, why) in done.skipped.iter().take(5) {
+                    dim(ui, format!("Not done: {path}: {why}"))
+                }
+                if done.skipped.len() > 5 {
+                    let more = done.skipped.len() - 5;
+                    dim(ui, format!("and {}", count(more, "more", "more")))
+                }
+            }
+        });
     }
 
     /// The profile picture, decoded once.
@@ -1153,6 +1225,25 @@ impl Gui {
                     self.open_folder()
                 }
             });
+            line(ui);
+            let (mut on, leaving, trouble) = {
+                let v = self.w().view();
+                (v.on_demand, v.leaving, v.demand_trouble.clone())
+            };
+            let about = if leaving {
+                "Downloading what is missing. Then it is off."
+            } else {
+                "See all files, and download them when you open them. Saves \
+                    space on this computer."
+            };
+            row(ui, "Files on demand", about, |ui| {
+                if switch(ui, &mut on, "Files on demand").clicked() {
+                    self.w().send(Cmd::OnDemand(on))
+                }
+            });
+            if !trouble.is_empty() {
+                ui.add(Label::new(trouble).wrap().selectable(true));
+            }
         });
         card(ui, |ui| {
             /// The limits to choose from, in thousands of bytes a second.
@@ -1770,6 +1861,64 @@ mod tests {
             (s.lanes, s.limit_down, s.limit_up),
             (7, 2_000_000, 2_000_000)
         );
+    }
+
+    #[test]
+    fn files_on_demand_from_switch_to_menu() {
+        let mut a = app();
+        let real = |a: &App| {
+            let shown = a.h.state().w().view().folder.clone();
+            gosync_service::demand::hidden(&shown)
+        };
+        // Off: no menu.
+        a.click("What to sync?");
+        a.shows("Photos");
+        assert!(!a.sees("Menu for"));
+        a.click("Settings");
+        a.h.get_by_role_and_label(Role::Switch, "Files on demand")
+            .click();
+        a.h.run_steps(3);
+        a.wait("it is on", |v| v.on_demand && v.shown);
+        a.click("What to sync?");
+        let file = real(&a).join("Photos/Lisbon/Tram.jpg");
+        let is_mark =
+            |f: &std::path::Path| f.symlink_metadata().unwrap().is_symlink();
+        assert!(file.exists() && !is_mark(&file));
+
+        a.click("Menu for Photos");
+        a.click(FREE);
+        a.shows("Freed: 11 files");
+        assert!(is_mark(&file));
+        assert!(!is_mark(&real(&a).join("Documents/Notes.txt")));
+        a.click("OK");
+        a.draw_until("read", |a| !a.sees("Freed"));
+
+        a.click("Menu for Photos");
+        a.click(OFFLINE);
+        a.shows("From now on it stays here");
+        assert!(!is_mark(&file));
+        a.wait("kept", |v| v.kept_paths.contains("Photos"));
+        a.click("OK");
+        // What is in it can only be changed there, and it cannot be freed.
+        a.click("Menu for Lisbon");
+        a.shows("The folder it is in is always");
+        assert!(!a.sees(FREE));
+        a.h.key_press(Key::Escape);
+        a.h.run_steps(3);
+        a.click("Menu for Photos");
+        assert!(!a.sees(FREE));
+        a.click(OFFLINE);
+        a.shows("It is still here");
+        a.wait("no longer", |v| {
+            v.keep.is_empty() && v.kept_paths.is_empty()
+        });
+
+        a.click("Settings");
+        a.h.get_by_role_and_label(Role::Switch, "Files on demand")
+            .click();
+        a.h.run_steps(3);
+        a.wait("it is off", |v| !v.on_demand && !v.leaving && !v.shown);
+        assert!(!real(&a).exists());
     }
 
     #[test]

@@ -1221,6 +1221,26 @@ impl<R: Remote> Engine<R> {
         Ok(out)
     }
 
+    /// Where the files and folders are that are always kept here.
+    pub fn kept_paths(&self) -> Result<HashSet<String>> {
+        let keep = &self.options.keep;
+        if keep.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut out: HashSet<_> = self
+            .store
+            .base()?
+            .by_path
+            .values()
+            .filter(|b| keep.contains(&b.id))
+            .map(|b| b.path.clone())
+            .collect();
+        if self.store.meta("root")?.is_some_and(|r| keep.contains(&r)) {
+            out.insert(String::new());
+        }
+        Ok(out)
+    }
+
     /// What the record says about a path and everything below it. An empty path
     /// is the whole folder.
     pub fn known(&self, path: &str) -> Result<Vec<Known>> {

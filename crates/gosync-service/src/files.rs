@@ -5,8 +5,9 @@
 #![cfg(unix)]
 
 use crate::demand::KEEP_FREE;
-use crate::words::{count, size};
-use crate::worker::{Cmd, Found, Handle};
+use crate::words::{count, size, FREE, OFFLINE};
+use crate::worker::{Cmd, Found, Handle, Note};
+pub use crate::worker::{Far, Outcome};
 use gosync_core::local::{Mark, OWN_DIR};
 use gosync_folder::tree::Freed;
 use serde::{Deserialize, Serialize};
@@ -21,25 +22,6 @@ use std::time::Duration;
 
 /// How often the front end hears how far it is.
 const NEWS: Duration = Duration::from_millis(500);
-
-/// How far it is. The front end gets one of these every now and then.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Far {
-    pub files: usize,
-    pub of: usize,
-    pub bytes: u64,
-    pub of_bytes: u64,
-}
-
-/// What came out of it.
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Outcome {
-    pub text: String,
-    /// What was not done: which file, and why.
-    pub skipped: Vec<(String, String)>,
-}
 
 type Tell<'a> = &'a (dyn Fn(Value) -> io::Result<()> + Sync);
 
@@ -327,6 +309,115 @@ pub fn run(
         _ => return Err("Please run: gosync --help".into()),
     };
     Ok(json!(done))
+}
+
+/// An entry in the menu of a file manager.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    /// What to ask for when it is chosen, after "menu".
+    pub how: String,
+    pub text: String,
+    /// It holds already, and choosing it ends that.
+    pub on: bool,
+}
+
+/// The entries for these paths. None at all, unless every one of them is in the
+/// folder and files on demand are on. A file manager waits for this, so nothing
+/// is asked that takes time.
+pub fn menu(w: &Handle, with: &Value) -> Vec<Entry> {
+    let paths: Vec<PathBuf> =
+        serde_json::from_value(with["paths"].clone()).unwrap_or_default();
+    let (folder, kept) = {
+        let v = w.view();
+        if !v.on_demand || !v.shown {
+            return vec![];
+        }
+        (v.folder.clone(), v.kept_paths.clone())
+    };
+    let paths: Result<Vec<_>, _> =
+        paths.iter().map(|p| below(&folder, p)).collect();
+    let paths = paths.unwrap_or_default();
+    if paths.is_empty() {
+        return vec![];
+    }
+    let entry = |how: &str, text: &str, on| Entry {
+        how: how.into(),
+        text: text.into(),
+        on,
+    };
+    let own = |p: &String| kept.contains(p);
+    let above = |p: &String| {
+        let up = |k: &String| k.is_empty() || p.starts_with(&format!("{k}/"));
+        !p.is_empty() && kept.iter().any(up)
+    };
+    // What is in a folder that is kept can only be changed there.
+    if paths.iter().any(above) {
+        return vec![];
+    }
+    if paths.iter().all(own) {
+        return vec![entry("unkeep", OFFLINE, true)];
+    }
+    vec![entry("keep", OFFLINE, false), entry("free", FREE, false)]
+}
+
+/// The same as `run`, but nobody waits for it: the view tells how far it is.
+/// `notify`: the end is told on the desktop.
+pub fn later(
+    w: &Handle,
+    how: String,
+    paths: Vec<PathBuf>,
+    notify: bool,
+) -> Result<(), String> {
+    {
+        let mut v = w.view();
+        if v.handling.is_some() {
+            return Err("GoSync is still busy with other files.".into());
+        }
+        v.handling = Some((how.clone(), Far::default()));
+    }
+    let w = w.clone();
+    std::thread::spawn(move || {
+        let tell = |mut n: Value| {
+            if let Ok(f) = serde_json::from_value(n["far"].take()) {
+                w.view().handling = Some((how.clone(), f))
+            }
+            // The worker is about to end.
+            if w.over() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        };
+        let done = run(&w, &how, &json!({ "paths": paths }), &tell);
+        let done = match done {
+            Ok(d) => serde_json::from_value(d).unwrap_or_default(),
+            Err(text) => Outcome {
+                text,
+                ..Default::default()
+            },
+        };
+        let mut done = done;
+        if how == "unkeep" && done.skipped.is_empty() {
+            // Not in the words of the terminal.
+            done.text = format!("It is still here. \"{FREE}\" removes it.")
+        }
+        let mut v = w.view();
+        v.handling = None;
+        if notify {
+            let mut text = done.text.clone();
+            if let Some((path, why)) = done.skipped.first() {
+                let n = done.skipped.len();
+                text += &format!("\nNot done: {path}: {why}");
+                if n > 1 {
+                    text += &format!(", and {} more", n - 1)
+                }
+            }
+            let n = v.note.as_ref().map_or(0, |n| n.0);
+            v.note = Some((n + 1, Note::Files, text))
+        }
+        let n = v.handled.as_ref().map_or(0, |h| h.0);
+        v.handled = Some((n + 1, done));
+    });
+    Ok(())
 }
 
 /// `gosync on-demand on` and `off`

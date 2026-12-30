@@ -174,6 +174,14 @@ fn main() -> eframe::Result {
                     "account" => gui.page = ui::Page::Account,
                     "settings" => gui.page = ui::Page::Settings,
                     "key" => gui.own_key = true,
+                    // Files on demand, with one folder that is always here.
+                    "demand" => {
+                        let mut v = gui.w().view();
+                        (v.on_demand, v.shown) = (true, true);
+                        let at = v.folders.iter().map(|f| f.path.clone());
+                        let one = at.skip(1).find(|p| !p.contains('/'));
+                        v.kept_paths = one.into_iter().collect()
+                    }
                     "choose" => gui.choose_file(),
                     "enable" => gui.show_step_three(false),
                     "enabling" => gui.show_step_three(true),
