@@ -7,14 +7,14 @@
 mod server;
 
 use gosync_core::{
-    Action, Engine, Mode, Options, Remote, RemoteError, SyncError,
+    Action, Engine, Kind, Mode, Options, Remote, RemoteError, SyncError,
 };
 use gosync_google::{
     auth, sign_in, About, Account, ClientKey, Google, SignInError,
 };
 use server::{pairs, Server};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -554,4 +554,110 @@ fn a_refusal_is_not_the_end_of_the_sign_in() {
     assert_eq!(g.download(&file, &mut to), Err(RemoteError::Offline));
     s.state.lock().unwrap().revoked = true;
     assert_eq!(g.get(&id), Err(RemoteError::SignedOut));
+}
+
+/// A file on Drive with this content: its ID and checksum.
+fn put(s: &Server, data: &[u8]) -> (String, String) {
+    let id = s.drive.d().fresh_id();
+    let f = s.drive.d().put(&id, "root", "film", Kind::File, data);
+    (id, f.md5.unwrap())
+}
+
+/// Bytes that are different everywhere.
+fn film(n: usize) -> Vec<u8> {
+    let mut b = vec![0; n];
+    server::stuff(0, &mut b);
+    b
+}
+
+#[test]
+fn a_piece_is_exactly_what_was_asked_for() {
+    let s = Server::start();
+    let data = film(3_000_000);
+    let (id, md5) = put(&s, &data);
+    let mut g = drive(&s);
+    for (from, len) in [(0, 1), (0, 262_144), (1_234_567, 999_999), (5, 0)] {
+        let p = g.piece(&id, &md5, from, len).unwrap();
+        assert!(p == data[from as usize..(from + len) as usize])
+    }
+    assert_eq!(g.piece(&id, &md5, 2_999_999, 1).unwrap(), data[2_999_999..]);
+    // Beyond the end, or the whole file instead of a part.
+    let gone = Err(RemoteError::NotFound);
+    assert_eq!(g.piece(&id, &md5, 3_000_000, 1), gone);
+    s.state.lock().unwrap().no_parts = true;
+    assert_eq!(g.piece(&id, &md5, 5, 10), gone);
+}
+
+#[test]
+fn a_piece_is_never_from_another_version() {
+    let s = Server::start();
+    let (data, new) = (film(100_000), vec![7; 100_000]);
+    let (id, md5) = put(&s, &data);
+    let mut g = drive(&s);
+    s.drive.d().edit(&id, &new);
+    let gone = Err(RemoteError::NotFound);
+    assert_eq!(g.piece(&id, &md5, 0, 100), gone);
+    // It was the right one, but nobody can know that afterwards.
+    s.drive.d().edit(&id, &data);
+    s.state.lock().unwrap().surprise = vec![(false, Some(new))];
+    assert_eq!(g.piece(&id, &md5, 0, 100), gone);
+}
+
+#[test]
+fn a_whole_file_in_one_version() {
+    let s = Server::start();
+    let data = film(3_000_000);
+    let (id, md5) = put(&s, &data);
+    let mut g = drive(&s);
+    let get = |g: &mut Google, begin: &[u8]| {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(begin).unwrap();
+        let mut told = vec![];
+        let end = g.version(&id, &md5, &mut f, &mut |n| told.push(n));
+        let mut all = vec![];
+        f.rewind().unwrap();
+        f.read_to_end(&mut all).unwrap();
+        assert!(told.is_sorted(), "what was there must not vanish");
+        (end, all, told.last().copied())
+    };
+    let good = (Ok(()), data.clone(), Some(3_000_000));
+    assert!(get(&mut g, b"") == good);
+    assert!(get(&mut g, &data[..1_000_001]) == good);
+    // It was complete already.
+    assert_eq!(get(&mut g, &data).0, Ok(()));
+    // The connection breaks, and it goes on; also if Google starts again.
+    s.state.lock().unwrap().surprise = vec![(true, None)];
+    assert!(get(&mut g, b"") == good);
+    s.state.lock().unwrap().surprise = vec![(true, None)];
+    s.state.lock().unwrap().no_parts = true;
+    assert!(get(&mut g, b"") == good);
+    s.state.lock().unwrap().no_parts = false;
+    // It breaks, and then there is a new version: never both in one file.
+    s.state.lock().unwrap().surprise = vec![(true, Some(vec![7; 3_000_000]))];
+    let (end, all, _) = get(&mut g, b"");
+    assert_eq!(end, Err(RemoteError::NotFound));
+    assert!(all.len() < 3_000_000 && data.starts_with(&all));
+    // Then nothing of the new one arrives.
+    let (end, all, _) = get(&mut g, b"");
+    assert!(end == Err(RemoteError::NotFound) && all.is_empty());
+}
+
+#[test]
+fn without_a_connection_nobody_waits_long() {
+    let s = Server::start();
+    let (id, md5) = put(&s, &film(1000));
+    let mut nowhere = s.endpoints();
+    nowhere.api = "http://127.0.0.1:1".into();
+    let account = Account {
+        key: key(),
+        refresh_token: "refresh-1".into(),
+    };
+    let mut g = Google::new(account, nowhere);
+    let begin = Instant::now();
+    assert_eq!(g.piece(&id, &md5, 0, 9), Err(RemoteError::Offline));
+    let mut f = tempfile::tempfile().unwrap();
+    let end = g.version(&id, &md5, &mut f, &mut |_| {});
+    assert_eq!(end, Err(RemoteError::Offline));
+    // With the usual patience, not the short one of the tests.
+    assert!(begin.elapsed() < Duration::from_secs(4));
 }
