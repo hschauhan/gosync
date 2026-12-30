@@ -6,6 +6,16 @@ Two things about each release: what's new, and what's fixed.
 
 ### What's new
 
+- **Files on demand** (#91): all your files show up in the folder with their real
+  size, but take no space until you open them. A program gets each part as soon
+  as it has arrived, so a film can start while it is still being downloaded.
+  It is off until you switch it on: `gosync on-demand on`. FreeBSD has to allow
+  it once; GoSync says how.
+  - `gosync fetch PATH` downloads files or folders now.
+  - `gosync keep PATH` always keeps them on this computer, with everything that is
+    added to them later.
+  - `gosync free PATH` makes room. A file is only removed from this computer if
+    Drive has exactly the same one at that moment, and no program is using it.
 - `gosync --version` and the settings name the commit that GoSync was built from,
   also in released versions (#89).
 

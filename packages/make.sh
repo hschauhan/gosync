@@ -178,11 +178,13 @@ The fonts inside the program are under the SIL Open Font License, see
 LICENSE-FONTS here.
 END
     needs="libc6 (>= $(glibc)), libgcc-s1"
+    # For files on demand.
+    likes="fuse3"
     # The libraries are loaded when the window opens. No tool finds them.
     [ $name != gosync ] || needs="$needs, libx11-6, libx11-xcb1, libxcb1,
  libxcursor1, libxi6, libxrender1, libxkbcommon0, libxkbcommon-x11-0,
- libwayland-client0, libwayland-egl1, libegl1, libgl1
-Recommends: xdg-utils"
+ libwayland-client0, libwayland-egl1, libegl1, libgl1"
+    [ $name != gosync ] || likes="$likes, xdg-utils"
     cat > "$root/DEBIAN/control" <<END
 Package: $name
 Version: $v
@@ -190,6 +192,7 @@ Architecture: $(dpkg --print-architecture)
 Maintainer: $who
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Depends: $needs
+Recommends: $likes
 Conflicts: $other
 Replaces: $other
 Section: net
@@ -216,7 +219,7 @@ END
 fedora() {
     files /usr share/licenses/$name
     v=$(echo "$version" | sed 's/-/~/')
-    needs= license="MIT OR Apache-2.0"
+    needs="Recommends: fuse3" license="MIT OR Apache-2.0"
     more=
     # posttrans: at the change from gosync to gosync-server or back, the old
     # package goes after post, and switches the service off.
@@ -230,7 +233,8 @@ $(cat packages/service.sh)
 "
     # Fedora and openSUSE name packages differently, but not the files in them.
     [ $name != gosync ] || {
-        needs="Requires: libX11.so.6()(64bit) libX11-xcb.so.1()(64bit)
+        needs="$needs
+Requires: libX11.so.6()(64bit) libX11-xcb.so.1()(64bit)
 Requires: libxcb.so.1()(64bit) libXcursor.so.1()(64bit)
 Requires: libXi.so.6()(64bit) libXrender.so.1()(64bit)
 Requires: libxkbcommon.so.0()(64bit) libxkbcommon-x11.so.0()(64bit)

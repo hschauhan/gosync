@@ -173,6 +173,42 @@ These work while the window is open too:
 
 `gosync --help` lists all commands.
 
+## Files on demand
+
+Your Drive is larger than your disk? Then switch this on. All files show up in the
+folder with their real size, but take no space until you open them.
+
+    gosync on-demand on
+    gosync fetch Videos/2025     # download it now
+    gosync keep Documents        # always keep it here, also what is added later
+    gosync keep --off Documents
+    gosync free Videos           # have it on Drive only
+    gosync on-demand off         # downloads everything that is missing
+
+**FreeBSD** has to allow it once. As root:
+
+    sysrc kld_list+=fusefs
+    kldload -n fusefs
+    echo vfs.usermount=1 >> /etc/sysctl.conf
+    sysctl vfs.usermount=1
+
+The last two lines let every user of this computer mount file systems, not only
+GoSync. **Linux** needs the package `fuse3`, which comes with GoSync's packages.
+
+Good to know:
+
+- What you have opened stays here until you free it.
+- Without a connection, everything that is here works. Opening anything else gives
+  an error at once.
+- `gosync free` removes a file only if Drive has exactly the same one at that
+  moment, and no program is using it. Otherwise it stays, and GoSync says why.
+- Programs that read every file download every file: searching inside files,
+  backups, and previews of pictures in a file manager.
+- The real files are in a hidden folder beside the synced one, for example in
+  `~/.Google Drive.gosync`. Do not change anything there. While `gosyncd` is not
+  running, the synced folder is empty; your files are safe in the hidden one.
+- Before you sign out or remove GoSync, run `gosync on-demand off`.
+
 ## How it keeps files safe
 
 - It remembers how every file looked when both sides last agreed, so it can tell
@@ -231,6 +267,7 @@ anything from `~/.config/gosync`.
 |---|---|
 | `crates/gosync-core` | the sync engine; knows nothing about Google |
 | `crates/gosync-google` | sign-in and Drive API v3 |
+| `crates/gosync-folder` | Files on demand: shows files that are only on Drive |
 | `crates/gosync-service` | `gosyncd` and the commands of `gosync`; knows nothing about windows |
 | `crates/gosync-app` | `gosync-window`: window and tray icon |
 
