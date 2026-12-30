@@ -601,6 +601,19 @@ impl Tree {
         Ok(out)
     }
 
+    /// The same for one file or folder. None: there is too much in it.
+    pub fn near_one(&self, path: &Path, mut most: usize) -> Option<Near> {
+        let full = self.full(path);
+        let kind = fs::symlink_metadata(&full).ok()?.file_type();
+        let mut near = Near::default();
+        if !kind.is_dir() {
+            near.add(&full, kind);
+            return Some(near);
+        }
+        let whole = self.look(full, &mut near, &mut most).ok()?;
+        (whole || near.here).then_some(near)
+    }
+
     /// False: there is too much in it.
     fn look(
         &self,

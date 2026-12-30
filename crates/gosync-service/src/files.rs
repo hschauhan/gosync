@@ -458,18 +458,23 @@ pub struct Entry {
     pub on: bool,
 }
 
+/// The menu looks at so many files in a folder, and at so many chosen ones.
+const MOST: usize = 1000;
+const LOOK: usize = 50;
+
 /// The entries for these paths. None at all, unless every one of them is in the
 /// folder and files on demand are on. A file manager waits for this, so nothing
 /// is asked that takes time.
 pub fn menu(w: &Handle, with: &Value) -> Vec<Entry> {
     let paths: Vec<PathBuf> =
         serde_json::from_value(with["paths"].clone()).unwrap_or_default();
-    let (folder, kept, two_way) = {
+    let (folder, kept, two_way, tree) = {
         let v = w.view();
         if !v.on_demand || !v.shown {
             return vec![];
         }
-        (v.folder.clone(), v.kept_paths.clone(), v.two_way)
+        let tree = v.tree.get();
+        (v.folder.clone(), v.kept_paths.clone(), v.two_way, tree)
     };
     let paths: Result<Vec<_>, _> =
         paths.iter().map(|p| below(&folder, p)).collect();
@@ -493,7 +498,17 @@ pub fn menu(w: &Handle, with: &Value) -> Vec<Entry> {
     } else if paths.iter().all(own) {
         vec![entry("unkeep", OFFLINE, true)]
     } else {
-        vec![entry("keep", OFFLINE, false), entry("free", FREE, false)]
+        let mut all = vec![entry("keep", OFFLINE, false)];
+        // Not for what is only on Drive already. The menu waits for this, so
+        // a large folder is not looked through: there it may be offered.
+        let here = |p: &String| {
+            let near = tree.as_ref().and_then(|t| t.near_one(p.as_ref(), MOST));
+            near.is_none_or(|n| n.here)
+        };
+        if paths.iter().take(LOOK).any(here) || paths.len() > LOOK {
+            all.push(entry("free", FREE, false))
+        }
+        all
     };
     if two_way && !paths.iter().any(String::is_empty) {
         all.push(entry("ask-delete", DELETE, false))
