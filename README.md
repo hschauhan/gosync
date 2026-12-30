@@ -214,7 +214,7 @@ Good to know:
   and Google keeps the file in Drive's trash for 30 days. After you switch files
   on demand off, deleting still leaves Drive alone, until you change that in the
   settings.
-- In Thunar and Nautilus, a small cloud on the icon means that a file is only on
+- In Thunar and Nautilus, a small dashed cloud on the icon means that a file is only on
   Drive. A green tick means "Always available offline". A folder has the cloud if
   nothing in it is here.
 - Files that are only on Drive have no preview picture, and a search of the desktop
