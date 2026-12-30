@@ -526,69 +526,77 @@ pub fn later(
     }
     let w = w.clone();
     std::thread::spawn(move || {
-        let tell = |mut n: Value| {
-            if let Ok(f) = serde_json::from_value(n["far"].take()) {
-                w.view().handling = Some((how.clone(), f))
-            }
-            // The worker is about to end.
-            if w.over() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            Ok(())
-        };
-        let done = run(&w, &how, &json!({ "paths": paths }), &tell);
-        let done = match done {
-            Ok(q) if how.starts_with(ASK) => {
-                let q = serde_json::from_value::<Question>(q).ok();
-                let mut v = w.view();
-                v.handling = None;
-                if q.as_ref().is_some_and(|q| q.how != UNUSED || q.files > 0) {
-                    v.question = q;
-                    return;
-                }
-                Outcome {
-                    text: format!(
-                        "Every file was opened or changed in the last {}, or \
-                            GoSync does not know it yet: it counts since \
-                            files on demand are on.",
-                        months_long(v.free_after)
-                    ),
-                    ..Default::default()
-                }
-            }
-            Ok(d) => serde_json::from_value(d).unwrap_or_default(),
-            Err(text) => Outcome {
-                text,
-                ..Default::default()
-            },
-        };
-        let mut done = done;
-        if how == "unkeep" && done.skipped.is_empty() {
-            // Not in the words of the terminal.
-            done.text = format!("It is still here. \"{FREE}\" removes it.")
-        }
-        let mut v = w.view();
-        v.handling = None;
-        // Nobody waits for this.
-        if how == AUTO && done.freed == 0 {
-            return;
-        }
-        if notify {
-            let mut text = done.text.clone();
-            if let Some((path, why)) = done.skipped.first() {
-                let n = done.skipped.len();
-                text += &format!("\nNot done: {path}: {why}");
-                if n > 1 {
-                    text += &format!(", and {} more", n - 1)
-                }
-            }
-            let n = v.note.as_ref().map_or(0, |n| n.0);
-            v.note = Some((n + 1, Note::Files, text))
-        }
-        let n = v.handled.as_ref().map_or(0, |h| h.0);
-        v.handled = Some((n + 1, done));
+        work(&w, how, paths, notify);
+        // Or a window would show for an hour that it is still busy.
+        w.wake()
     });
     Ok(())
+}
+
+/// The part in the background.
+fn work(w: &Handle, how: String, paths: Vec<PathBuf>, notify: bool) {
+    let tell = |mut n: Value| {
+        if let Ok(f) = serde_json::from_value(n["far"].take()) {
+            w.view().handling = Some((how.clone(), f));
+            w.wake()
+        }
+        // The worker is about to end.
+        if w.over() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    };
+    let done = run(w, &how, &json!({ "paths": paths }), &tell);
+    let done = match done {
+        Ok(q) if how.starts_with(ASK) => {
+            let q = serde_json::from_value::<Question>(q).ok();
+            let mut v = w.view();
+            v.handling = None;
+            if q.as_ref().is_some_and(|q| q.how != UNUSED || q.files > 0) {
+                v.question = q;
+                return;
+            }
+            Outcome {
+                text: format!(
+                    "Every file was opened or changed in the last {}, or \
+                            GoSync does not know it yet: it counts since \
+                            files on demand are on.",
+                    months_long(v.free_after)
+                ),
+                ..Default::default()
+            }
+        }
+        Ok(d) => serde_json::from_value(d).unwrap_or_default(),
+        Err(text) => Outcome {
+            text,
+            ..Default::default()
+        },
+    };
+    let mut done = done;
+    if how == "unkeep" && done.skipped.is_empty() {
+        // Not in the words of the terminal.
+        done.text = format!("It is still here. \"{FREE}\" removes it.")
+    }
+    let mut v = w.view();
+    v.handling = None;
+    // Nobody waits for this.
+    if how == AUTO && done.freed == 0 {
+        return;
+    }
+    if notify {
+        let mut text = done.text.clone();
+        if let Some((path, why)) = done.skipped.first() {
+            let n = done.skipped.len();
+            text += &format!("\nNot done: {path}: {why}");
+            if n > 1 {
+                text += &format!(", and {} more", n - 1)
+            }
+        }
+        let n = v.note.as_ref().map_or(0, |n| n.0);
+        v.note = Some((n + 1, Note::Files, text))
+    }
+    let n = v.handled.as_ref().map_or(0, |h| h.0);
+    v.handled = Some((n + 1, done));
 }
 
 /// `gosync on-demand on` and `off`

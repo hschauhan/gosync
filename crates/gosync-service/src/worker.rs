@@ -474,6 +474,8 @@ pub struct Handle {
     send: Sender<Cmd>,
     /// The worker is in another process, see `mirror`.
     far: bool,
+    /// Tells whoever shows the view that there is something new.
+    wake: Wake,
 }
 
 /// The thread that syncs. Dropping it ends the thread.
@@ -578,6 +580,7 @@ impl Worker {
             waiting: Default::default(),
             send,
             far: false,
+            wake: Arc::new(|| {}),
         };
         let thread = Some(std::thread::spawn(move || {
             crate::scene::play(scene, rows, traffic, recv)
@@ -683,6 +686,7 @@ impl Worker {
             waiting: Default::default(),
             send,
             far: false,
+            wake: wake.clone(),
         };
         let waiting = handle.waiting.clone();
         let (send, own) = (handle.send.clone(), handle.clone());
@@ -737,8 +741,14 @@ impl Handle {
             waiting: Default::default(),
             send,
             far: true,
+            wake: Arc::new(|| {}),
         };
         (handle, orders)
+    }
+
+    /// The view was changed by somebody else than the worker.
+    pub(crate) fn wake(&self) {
+        (self.wake)()
     }
 
     /// Only what is shown: the worker somewhere else is paused already.
