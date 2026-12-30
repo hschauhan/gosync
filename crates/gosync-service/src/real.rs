@@ -70,11 +70,21 @@ fn same(what: &str, a: &Files, b: &Files) {
     }
 }
 
+/// Seconds. More for many files.
+fn patience() -> u64 {
+    let many = std::env::var_os("GOSYNC_MANY");
+    if many.is_some() {
+        600
+    } else {
+        60
+    }
+}
+
 fn until(w: &World, what: &str, ok: impl Fn() -> bool) {
     let begin = Instant::now();
     while !ok() {
         assert!(
-            begin.elapsed().as_secs() < 60,
+            begin.elapsed().as_secs() < patience(),
             "waited too long: {what}\n{}",
             w.status()
         );
@@ -143,6 +153,15 @@ fn world() -> World {
         add(&mut d, &deep, "नमस्ते.txt", "नमस्ते".as_bytes());
         add(&mut d, "root", "big.bin", &bytes(7, 60 * MB));
         add(&mut d, "root", "empty", b"");
+        // GOSYNC_MANY: so many small files more.
+        let many = std::env::var("GOSYNC_MANY").ok();
+        let many: usize = many.and_then(|n| n.parse().ok()).unwrap_or(0);
+        for i in 0..many.div_ceil(200) {
+            let up = d.mkdir("root", &format!("many {i}"));
+            for j in 0..200 {
+                add(&mut d, &up, &format!("{j}.txt"), &bytes(i + j, 90))
+            }
+        }
     }
     w
 }
@@ -234,6 +253,116 @@ fn a_day_with_files_on_demand() {
     idle(&w);
     assert!(on_drive(&w) == want);
     assert_eq!(ask(&w, &["quit"]), "GoSync ends.");
+}
+
+/// Somebody who has used alpha.3 installs this version over it, and switches
+/// files on demand on. Then alpha.3 again for a while, as with two boot
+/// environments, and this version once more. GOSYNC_OLD is the test program of
+/// alpha.3.
+#[test]
+#[ignore]
+fn from_alpha_3_and_back() {
+    use std::os::unix::fs::MetadataExt;
+    let old = std::env::var_os("GOSYNC_OLD").expect("GOSYNC_OLD");
+    let mut w = world();
+    let count = |w: &World| {
+        let d = w.s.drive.d();
+        (d.sent, d.writes)
+    };
+    let quit = |w: &mut World| {
+        assert_eq!(ask(w, &["quit"]), "GoSync ends.");
+        assert!(w.run.take().unwrap().wait().unwrap().success());
+    };
+    w.start_with(&old);
+    until(&w, "the first sync", || {
+        w.status()["state"] == "idle" && w.at("big.bin").exists()
+    });
+    assert!(w.status()["version"].as_str().unwrap().contains("alpha.3"));
+    fs::write(w.at("docs/3.bin"), "edited with alpha.3").unwrap();
+    fs::write(w.at("new.txt"), "new with alpha.3").unwrap();
+    until(&w, "it is sent", || on_drive(&w) == read(&w.e.folder));
+    idle(&w);
+    quit(&mut w);
+
+    // Something happens on both sides while none is running.
+    fs::write(w.at("docs/4.bin"), "edited in between").unwrap();
+    add(&mut w.s.drive.d(), "root", "from elsewhere", b"hello");
+    let mut all = read(&w.e.folder);
+    all.insert("from elsewhere".into(), b"hello".to_vec());
+    let before = count(&w);
+    w.start();
+    until(&w, "both changes", || on_drive(&w) == all);
+    until(&w, "both changes", || w.at("from elsewhere").exists());
+    idle(&w);
+    let now = count(&w);
+    assert_eq!(now.0 - before.0, 5, "only the new file was downloaded");
+    assert_eq!(now.1 - before.1, 1, "only the edit was sent");
+    assert!(w.status()["on_demand"] == false && !is_moved(&w.e.folder));
+
+    // The switch: the same files on the disk, and nothing goes anywhere.
+    let number = |p: &Path| fs::metadata(p).unwrap().ino();
+    let numbers: Vec<_> = all.keys().map(|p| number(&w.at(p))).collect();
+    let begin = Instant::now();
+    ask(&w, &["on-demand", "on"]);
+    shown(&w);
+    println!("switched on: {:?}", begin.elapsed());
+    ask(&w, &["sync"]);
+    idle(&w);
+    let begin = Instant::now();
+    same("switched on", &read(&w.e.folder), &all);
+    println!("{} files read: {:?}", all.len(), begin.elapsed());
+    let real = hidden(&w.e.folder);
+    let same_ones = |real: &Path| {
+        let now: Vec<_> = all.keys().map(|p| number(&real.join(p))).collect();
+        assert_eq!(now, numbers, "the files on the disk are others")
+    };
+    same_ones(&real);
+    assert_eq!(count(&w), now, "something was sent or downloaded");
+    assert!(files(&w, "free", "docs").unwrap().skipped.is_empty());
+    let marks = crate::demand::marks(&real).unwrap().len();
+    assert!(marks >= 40, "{marks}");
+    quit(&mut w);
+
+    // alpha.3 finds an empty folder. It must not take that for a deletion.
+    w.start_with(&old);
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = call(&w.e, &["sync"]);
+    // It saves the settings, and does not know all of them.
+    ask(&w, &["limit", "down", "5M"]);
+    std::thread::sleep(Duration::from_secs(3));
+    let s = w.status();
+    println!("alpha.3 says: {} {}", s["state"], s["headline"]);
+    println!("{}", s["detail"]);
+    assert_ne!(s["state"], "idle");
+    assert_eq!(count(&w), now, "alpha.3 has sent or downloaded something");
+    assert!(on_drive(&w) == all && is_moved(&w.e.folder));
+    assert_eq!(crate::demand::marks(&real).unwrap().len(), marks);
+    let _ = call(&w.e, &["quit"]);
+    w.kill();
+
+    // And on as if nothing had been.
+    w.start();
+    shown(&w);
+    idle(&w);
+    assert_eq!(w.status()["on_demand"], true, "{}", w.status());
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(crate::demand::marks(&real).unwrap().len(), marks);
+    assert_eq!(count(&w), now);
+    same("after alpha.3", &read(&w.e.folder), &all);
+    // Off again: the folder is an ordinary one.
+    ask(&w, &["on-demand", "off"]);
+    until(&w, "it is off", || !is_moved(&w.e.folder));
+    same("switched off", &read(&w.e.folder), &all);
+    idle(&w);
+    quit(&mut w);
+    // Now alpha.3 can go on with it.
+    let now = count(&w);
+    w.start_with(&old);
+    std::thread::sleep(Duration::from_secs(1));
+    idle(&w);
+    same("alpha.3 at the end", &read(&w.e.folder), &all);
+    assert_eq!(count(&w), now);
+    assert!(on_drive(&w) == all);
 }
 
 /// Killed again and again, in the middle of everything. Nothing on either side

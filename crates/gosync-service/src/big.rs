@@ -114,7 +114,12 @@ fn heat() -> Option<f64> {
 
 impl World {
     pub fn start(&mut self) {
-        let c = Command::new(std::env::current_exe().unwrap())
+        self.start_with(std::env::current_exe().unwrap().as_os_str())
+    }
+
+    /// The test program of another version.
+    pub fn start_with(&mut self, program: &std::ffi::OsStr) {
+        let c = Command::new(program)
             .args(["big::child", "--exact", "--ignored", "--nocapture"])
             .env("GOSYNC_BIG_AT", &self.s.at)
             .env("GOSYNC_BIG_DIR", self.dir.path())

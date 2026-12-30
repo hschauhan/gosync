@@ -480,7 +480,8 @@ impl View {
             self.ready,
             self.rules,
         );
-        (s.on_demand, s.always_here) = (self.on_demand, self.keep.clone());
+        s.on_demand = Some(self.on_demand);
+        s.always_here = self.keep.clone();
         s.lanes = self.pace.lanes.get();
         s.limit_down = self.pace.limits.down.get();
         s.limit_up = self.pace.limits.up.get();
@@ -592,7 +593,7 @@ impl Worker {
             ready: s.ready,
             folder: s.folder.clone(),
             notify: s.notify,
-            on_demand: s.on_demand,
+            on_demand: s.on_demand.unwrap_or_else(|| was_on(&s.folder)),
             keep: s.always_here.clone(),
             every_min: s.every_min,
             pace,
@@ -1546,6 +1547,17 @@ fn found(
     Ok(Found { tree, files })
 }
 
+/// Whether files on demand were on, if the settings do not say it.
+fn was_on(folder: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    return crate::demand::is_moved(folder);
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        false
+    }
+}
+
 /// How the folder is shown. Tests on a computer that may not do it pretend.
 #[cfg(unix)]
 fn show() -> Box<dyn crate::demand::Show> {
@@ -1641,7 +1653,7 @@ mod tests {
         assert!(!hidden.join("two.txt").exists());
         let mut s = Settings::default();
         w.view().keep(&mut s);
-        assert!(s.on_demand && s.always_here.contains(&id));
+        assert!(s.on_demand == Some(true) && s.always_here.contains(&id));
         // Stopped, and still shown. What was asked for is not forgotten.
         w.pause(true);
         w.send(Cmd::OnDemand(false));

@@ -130,8 +130,9 @@ pub struct Settings {
     pub excluded: HashSet<String>,
     pub included: HashSet<String>,
     pub rules: gosync_core::Rules,
-    /// Files are downloaded when they are opened.
-    pub on_demand: bool,
+    /// Files are downloaded when they are opened. None: an older version has
+    /// saved the settings and did not know this. Then the folder decides.
+    pub on_demand: Option<bool>,
     /// Files and folders that are always here nevertheless, by ID.
     pub always_here: HashSet<String>,
     /// The user has chosen folders and pressed Start.
@@ -166,7 +167,7 @@ impl Default for Settings {
             excluded: HashSet::new(),
             included: HashSet::new(),
             rules: Default::default(),
-            on_demand: false,
+            on_demand: None,
             always_here: HashSet::new(),
             ready: false,
             theme: "system".into(),
