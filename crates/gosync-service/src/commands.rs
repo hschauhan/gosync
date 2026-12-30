@@ -1447,6 +1447,25 @@ mod tests {
         settled();
         assert!(s.drive.d().tree() == left && !away("Keep/a1.txt"));
 
+        // A window hears of the end, also if nothing else happens.
+        let far = crate::mirror::Far::new(env.clone(), Arc::new(|| {}));
+        let w = far.handle();
+        until("a window", || far.out().seen);
+        settled();
+        assert_eq!(go(&["stop"]).0, 0);
+        for (how, end) in [("free", "Freed: 1"), ("fetch", "Downloaded")] {
+            w.files(how, vec![env.folder.join("Keep/a5.txt")]);
+            until(how, || {
+                let v = w.view();
+                let done = v.handled.as_ref();
+                v.handling.is_none()
+                    && done.is_some_and(|d| d.1.text.starts_with(end))
+            });
+        }
+        drop(far);
+        assert_eq!(go(&["start"]).0, 0);
+        settled();
+
         // What was not opened for long goes by itself, but only then.
         use gosync_folder::tree::DAYS_AHEAD;
         use std::sync::atomic::Ordering::Relaxed;

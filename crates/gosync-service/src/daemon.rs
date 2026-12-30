@@ -323,11 +323,9 @@ pub fn run(
     if demo {
         #[cfg(any(test, feature = "pretend", debug_assertions))]
         {
-            let w = Worker::demo(
-                crate::demo::drive(),
-                home.clone(),
-                Arc::new(|| {}),
-            );
+            let bell = daemon.bell.clone();
+            let ring = Arc::new(move || bell.ring());
+            let w = Worker::demo(crate::demo::drive(), home.clone(), ring);
             control.set(Some(w.handle()));
             daemon.state().worker = Some(w);
         }
