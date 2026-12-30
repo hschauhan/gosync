@@ -596,7 +596,7 @@ impl Demand {
 }
 
 /// For tests: shows nothing, but behaves like it.
-#[cfg(test)]
+#[cfg(any(test, feature = "pretend"))]
 pub mod pretend {
     use super::*;
 

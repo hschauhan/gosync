@@ -12,6 +12,7 @@ pub fn tell(note: Note, text: &str) {
     let title = match note {
         Note::Deletion => "Delete all of these?",
         Note::Conflict => "Two versions kept",
+        Note::Files => "Files on demand",
     };
     n.summary(title).appname("GoSync").body(text);
     // Windows and macOS show the icon of the installed app by themselves.
@@ -20,6 +21,7 @@ pub fn tell(note: Note, text: &str) {
         let colour = match note {
             Note::Deletion => Color32::from_rgb(0xDC, 0x26, 0x26),
             Note::Conflict => Color32::from_rgb(0xD9, 0x77, 0x06),
+            Note::Files => Color32::from_rgb(0x2B, 0x7D, 0xE9),
         };
         let px = crate::art::Cloud::load().alert(96, colour);
         if let Ok(i) = notify_rust::Image::from_rgba(96, 96, px) {

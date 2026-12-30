@@ -329,7 +329,7 @@ impl Gui {
             return;
         }
         let mut draft = self.draft.take().unwrap_or_default();
-        folder_tree(ui, rows, &mut draft, &mut self.open);
+        folder_tree(ui, rows, &mut draft, &mut self.open, None);
         self.draft = Some(draft).filter(|d| *d != Default::default());
         ui.add_space(6.0);
         if self.ticked(rows).nothing() {
