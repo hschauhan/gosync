@@ -16,9 +16,9 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What came from Drive, and what goes wrong with it.
 #[derive(Default)]
@@ -1001,6 +1001,82 @@ fn finds_what_was_not_opened_for_long() {
     w.tree.close(fh);
     assert_eq!(unused(90), ["a", "c"]);
     go(0);
+}
+
+/// For the emblems of file managers.
+#[test]
+fn what_is_here_and_what_is_not() {
+    use gosync_folder::tree::Near;
+    use std::os::unix::fs::MetadataExt;
+    let w = World::new(&[("a", b"aaa"), ("dir/b", b"b"), ("dir/c", b"c")]);
+    let news = Arc::new(AtomicUsize::new(0));
+    let heard = news.clone();
+    w.tree.on_news(Box::new(move || {
+        heard.fetch_add(1, SeqCst);
+    }));
+    let near = |dir: &str, mut most: usize| {
+        let all = w.tree.near(dir.as_ref(), &mut most).unwrap();
+        let all = all.into_iter().map(|(n, near)| {
+            let short = match (near.here, near.away) {
+                (true, false) => "here",
+                (false, true) => "away",
+                (true, true) => "both",
+                _ => "none",
+            };
+            (n.into_string().unwrap(), short)
+        });
+        all.collect::<BTreeMap<_, _>>()
+    };
+    let is = |all: &[(&str, &'static str)]| -> BTreeMap<String, &str> {
+        all.iter().map(|(n, s)| (n.to_string(), *s)).collect()
+    };
+    // Nobody has looked yet. Our own look does not count.
+    assert_eq!(near("", 99), is(&[("a", "away"), ("dir", "away")]));
+    assert!(w.tree.listed().is_empty());
+    let (up, name) = w.at("dir");
+    let dir = w.tree.lookup(up, name).unwrap().ino;
+    w.tree.list(TOP).unwrap();
+    w.tree.list(dir).unwrap();
+    w.tree.list(dir).unwrap();
+    let listed = [PathBuf::from("dir"), PathBuf::new()];
+    assert_eq!((w.tree.listed(), news.load(SeqCst)), (listed.into(), 2));
+
+    w.read("dir/b").unwrap();
+    until("it is here", || !w.away("dir/b"));
+    assert!(news.load(SeqCst) > 2, "a file that arrives is news");
+    assert_eq!(near("", 99), is(&[("a", "away"), ("dir", "both")]));
+    assert_eq!(near("dir", 99), is(&[("b", "here"), ("c", "away")]));
+    let before = news.load(SeqCst);
+    assert!(matches!(w.free("dir/b", b"b"), Ok(Freed::Yes(1))));
+    assert!(news.load(SeqCst) > before, "and one that goes");
+    assert_eq!(near("dir", 99), is(&[("b", "away"), ("c", "away")]));
+    std::fs::create_dir(w.hidden("empty")).unwrap();
+    assert_eq!(near("", 99)["empty"], "none");
+    // Too much in it: it says nothing, rather than something wrong.
+    assert!(!near("", 1).contains_key("dir"));
+    assert_eq!(
+        Near::default(),
+        Near {
+            here: false,
+            away: false
+        }
+    );
+
+    // Only the time of the last use: the file does not count as changed.
+    w.read("a").unwrap();
+    until("it is here", || !w.away("a"));
+    let times = |p| {
+        let m = std::fs::metadata(w.hidden(p)).unwrap();
+        (m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+    };
+    let old = times("a");
+    let used = Change {
+        accessed: Some(SystemTime::now()),
+        ..Default::default()
+    };
+    let ino = w.attr("a").unwrap().ino;
+    w.tree.change(ino, None, &used).unwrap();
+    assert_eq!(times("a"), old);
 }
 
 /// What a file manager puts there would be moved on Drive.

@@ -421,6 +421,9 @@ pub struct View {
     /// The files are in the hidden folder, and programs see them in the synced
     /// one.
     pub shown: bool,
+    /// The folder that programs see.
+    #[cfg(unix)]
+    pub tree: gosync_folder::tree::WeakTree,
     /// That was switched off, but not everything is here yet.
     pub leaving: bool,
     /// Why it could not be switched on or off.
@@ -1289,7 +1292,16 @@ impl Loop {
         }
         let trouble = demand.arrange(engine, &folder, want).err();
         let shown = trouble.is_none() && engine.options.shown;
-        self.view.lock().unwrap().shown = shown;
+        let tree = demand.tree();
+        if let Some(t) = &tree {
+            let wake = self.wake.clone();
+            t.on_news(Box::new(move || wake()))
+        }
+        {
+            let mut v = self.view.lock().unwrap();
+            v.shown = shown;
+            v.tree = tree.map(|t| t.weak()).unwrap_or_default()
+        }
         let leaving = !want && engine.options.shown;
         match trouble {
             None => {
@@ -1831,6 +1843,23 @@ mod tests {
         let mut s = Settings::default();
         w.view().keep(&mut s);
         assert!(s.on_demand == Some(true) && s.always_here.contains(&id));
+        // What file managers hear: only about what somebody has looked into,
+        // and each thing once.
+        let mut emblems = crate::emblems::Emblems::default();
+        until(&w, "the end of it", |v| v.kept_paths.contains("one.txt"));
+        until(&w, "a rest", idle);
+        assert!(emblems.news(&w).is_empty());
+        w.view().tree.get().unwrap().list(1).unwrap();
+        let news = emblems.news(&w);
+        assert_eq!(news[0]["dir"], serde_json::json!(folder));
+        let files = &news[0]["files"];
+        assert!(files["one.txt"] == "keep" && files["two.txt"] == "cloud");
+        assert!(emblems.news(&w).is_empty());
+        w.send(Cmd::Keep(vec![id.clone()], false));
+        until(&w, "the end of that", |v| v.kept_paths.is_empty());
+        let news = emblems.news(&w);
+        assert_eq!(news[0]["files"], serde_json::json!({"one.txt": ""}));
+        w.send(Cmd::Keep(vec![id.clone()], true));
         // Stopped, and still shown. What was asked for is not forgotten.
         w.pause(true);
         w.send(Cmd::OnDemand(false));
@@ -1839,6 +1868,9 @@ mod tests {
         w.pause(false);
         until(&w, "it is off", |v| !v.on_demand && !v.leaving && idle(v));
         assert!(!hidden.exists());
+        let off = [serde_json::json!({"off": folder})];
+        assert_eq!(emblems.news(&w), off);
+        assert!(emblems.news(&w).is_empty());
         for name in ["one.txt", "two.txt"] {
             let at = folder.join(name);
             assert_eq!(std::fs::read_to_string(at).unwrap(), name)
