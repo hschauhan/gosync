@@ -39,7 +39,9 @@ fn read(top: &Path) -> Files {
             let e = e.unwrap();
             let name = e.file_name().into_string().unwrap();
             let p = gosync_core::local::join(&dir, &name);
-            if e.file_type().unwrap().is_dir() {
+            if p == gosync_core::local::OWN_DIR {
+                // Files come and go there while GoSync works.
+            } else if e.file_type().unwrap().is_dir() {
                 todo.push(p)
             } else {
                 let data = fs::read(e.path())
@@ -48,8 +50,6 @@ fn read(top: &Path) -> Files {
             }
         }
     }
-    out.remove(".gosync/marker");
-    out.retain(|p, _| !p.starts_with(".gosync/"));
     out
 }
 
