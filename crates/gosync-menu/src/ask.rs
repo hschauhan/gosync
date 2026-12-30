@@ -28,6 +28,8 @@ const LONGEST: u64 = 64 * 1024;
 pub struct Entry {
     pub how: String,
     pub text: String,
+    /// Shown grey: it cannot be chosen.
+    pub off: bool,
 }
 
 /// The socket of this user's gosyncd.
@@ -83,6 +85,7 @@ pub fn entries(at: &Path, paths: &[String]) -> Vec<Entry> {
                 Some(true) => format!("✓ {text}"),
                 _ => text.into(),
             },
+            off: e["off"] == true,
         })
     };
     let all = found.as_array().into_iter().flatten();
@@ -140,7 +143,8 @@ mod tests {
     fn asks_and_understands() {
         let paths = ["/home/john/Google Drive/a \"b\"".to_string()];
         let answer = r#"{"done": [{"how": "unkeep", "text": "Always", "on":
-            true}, {"how": "free", "text": "Free", "on": false}, 7]}"#;
+            true}, {"how": "free", "text": "Free", "on": false,
+            "off": true}, 7]}"#;
         let answer: &'static str = answer.replace('\n', "").leak();
         let lines: &'static [&str] = vec![HELLO, answer].leak();
         let heard = with(lines, |at| {
@@ -148,6 +152,7 @@ mod tests {
             let texts: Vec<_> = e.iter().map(|e| &*e.text).collect();
             assert_eq!(texts, ["✓ Always", "Free"]);
             assert_eq!(e[1].how, "free");
+            assert!(e[1].off && !e[0].off);
         });
         let heard: Value = serde_json::from_str(&heard).unwrap();
         assert_eq!(heard["do"], json!(["menu"]));

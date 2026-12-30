@@ -67,6 +67,8 @@ struct Host {
     free: unsafe extern "C" fn(Ptr),
     unref: unsafe extern "C" fn(Ptr),
     append: unsafe extern "C" fn(*mut List, Ptr) -> *mut List,
+    /// g_object_set, which ends with a null.
+    change: unsafe extern "C" fn(Ptr, *const c_char, ...),
     connect: unsafe extern "C" fn(
         Ptr,
         *const c_char,
@@ -256,6 +258,7 @@ impl Host {
                 free: find("g_free")?,
                 unref: find("g_object_unref")?,
                 append: find("g_list_append")?,
+                change: find("g_object_set")?,
                 connect: find("g_signal_connect_data")?,
                 object: find("g_object_get_type")?,
                 query: find("g_type_query")?,
@@ -331,6 +334,11 @@ impl Host {
             let item = (self.item)(name.as_ptr(), text.as_ptr(), empty, null());
             if item.is_null() {
                 continue;
+            }
+            if e.off {
+                // Thunar and Nautilus have the same name for it.
+                let (name, no): (_, c_int) = (c"sensitive".as_ptr(), 0);
+                (self.change)(item, name, no, null::<c_char>());
             }
             let what = Box::new(Chosen {
                 how: e.how,
