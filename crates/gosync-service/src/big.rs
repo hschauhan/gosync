@@ -86,11 +86,11 @@ fn child() {
     crate::daemon::run(&e, false, &AtomicBool::new(false), |_| {}).unwrap()
 }
 
-struct World {
-    s: Server,
-    e: Env,
+pub(crate) struct World {
+    pub s: Server,
+    pub e: Env,
     dir: tempfile::TempDir,
-    run: Option<Child>,
+    pub run: Option<Child>,
     /// Seconds until a sync counts as stuck.
     patience: u64,
 }
@@ -113,7 +113,7 @@ fn heat() -> Option<f64> {
 }
 
 impl World {
-    fn start(&mut self) {
+    pub fn start(&mut self) {
         let c = Command::new(std::env::current_exe().unwrap())
             .args(["big::child", "--exact", "--ignored", "--nocapture"])
             .env("GOSYNC_BIG_AT", &self.s.at)
@@ -125,14 +125,14 @@ impl World {
     }
 
     /// Without a warning, as in a power failure.
-    fn kill(&mut self) {
+    pub fn kill(&mut self) {
         if let Some(mut c) = self.run.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
     }
 
-    fn at(&self, p: &str) -> PathBuf {
+    pub fn at(&self, p: &str) -> PathBuf {
         self.e.folder.join(p)
     }
 
@@ -177,7 +177,7 @@ impl World {
             .collect()
     }
 
-    fn status(&self) -> Value {
+    pub fn status(&self) -> Value {
         call(&self.e, &["status"]).unwrap_or_default()
     }
 
@@ -746,7 +746,7 @@ fn many() {
     assert!(t == after, "not everything came back")
 }
 
-fn world(dir: tempfile::TempDir) -> World {
+pub(crate) fn world(dir: tempfile::TempDir) -> World {
     let s = Server::start();
     let e = env(dir.path(), s.endpoints());
     set_up(&e);

@@ -210,13 +210,91 @@ fn is_mounted(at: &Path) -> io::Result<bool> {
     Ok(fs::symlink_metadata(at)?.dev() != fs::metadata(up)?.dev())
 }
 
-/// Left behind by a GoSync that has crashed: nobody answers there.
-fn is_dead(at: &Path) -> bool {
-    let dead = [libc::ENOTCONN, libc::ENXIO, libc::EIO];
-    fs::metadata(at)
-        .err()
-        .and_then(|e| e.raw_os_error())
-        .is_some_and(|e| dead.contains(&e))
+/// Whether a GoSync has shown something there, says the system. If nobody holds
+/// the lock of the tree, that one has crashed.
+fn is_ours(at: &Path) -> bool {
+    let up = at.parent().and_then(|up| up.canonicalize().ok());
+    let (Some(up), Some(name)) = (up, at.file_name()) else {
+        return false;
+    };
+    mounted().contains(&up.join(name))
+}
+
+/// The places of all file systems with our name.
+#[cfg(target_os = "freebsd")]
+fn mounted() -> Vec<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    let mut all: Vec<libc::statfs> = vec![];
+    loop {
+        let size = all.capacity() * std::mem::size_of::<libc::statfs>();
+        let to = match size {
+            0 => std::ptr::null_mut(),
+            _ => all.as_mut_ptr(),
+        };
+        // Without a wait: a dead one would not answer.
+        // SAFETY: the size belongs to the list, and only what was filled in is
+        // used.
+        let n = unsafe {
+            libc::getfsstat(to, size as libc::c_long, libc::MNT_NOWAIT)
+        };
+        let Ok(n) = usize::try_from(n) else {
+            return vec![];
+        };
+        if n < all.capacity() {
+            // SAFETY: the system has filled in so many.
+            unsafe { all.set_len(n) };
+            break;
+        }
+        all.reserve(n + 8)
+    }
+    // SAFETY: the system ends both with a zero.
+    let text = |c: &[libc::c_char]| unsafe { CStr::from_ptr(c.as_ptr()) };
+    all.iter()
+        .filter(|m| {
+            text(&m.f_fstypename).to_bytes().starts_with(b"fusefs")
+                && text(&m.f_mntfromname).to_bytes() == serve::NAME.as_bytes()
+        })
+        .map(|m| OsStr::from_bytes(text(&m.f_mntonname).to_bytes()).into())
+        .collect()
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn mounted() -> Vec<PathBuf> {
+    parse(&fs::read("/proc/self/mountinfo").unwrap_or_default())
+}
+
+/// Linux writes a space as \040 in this list.
+#[cfg(any(test, not(target_os = "freebsd")))]
+fn parse(list: &[u8]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let plain = |s: &[u8]| {
+        let (mut out, mut i) = (vec![], 0);
+        while i < s.len() {
+            let code = s.get(i + 1..i + 4).filter(|_| s[i] == b'\\');
+            let code = code.and_then(|c| std::str::from_utf8(c).ok());
+            match code.and_then(|c| u8::from_str_radix(c, 8).ok()) {
+                Some(c) => {
+                    out.push(c);
+                    i += 4
+                }
+                None => {
+                    out.push(s[i]);
+                    i += 1
+                }
+            }
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(out))
+    };
+    list.split(|b| *b == b'\n')
+        .filter_map(|l| {
+            let f: Vec<&[u8]> = l.split(|b| *b == b' ').collect();
+            let end = f.iter().position(|w| *w == b"-")?;
+            let ours = f.get(end + 1)?.starts_with(b"fuse")
+                && *f.get(end + 2)? == serve::NAME.as_bytes();
+            ours.then(|| plain(f.get(4)?).into())?
+        })
+        .collect()
 }
 
 /// Where the real files are.
@@ -271,7 +349,11 @@ fn move_back(folder: &Path) -> io::Result<()> {
 
 /// An empty folder to show the files in.
 fn make_room(folder: &Path) -> io::Result<()> {
-    if is_dead(folder) {
+    // Several, if it has crashed more than once.
+    for _ in 0..10 {
+        if !is_ours(folder) {
+            break;
+        }
         unmount(folder, true)?
     }
     match fs::create_dir(folder) {
@@ -680,6 +762,18 @@ mod tests {
             Err(Trouble::Stuck(why)) => why,
             r => panic!("{r:?}"),
         }
+    }
+
+    #[test]
+    fn finds_what_a_crash_has_left() {
+        let list = br"36 35 0:3 / / rw - ext4 /dev/vda1 rw
+40 36 0:50 / /home/john/Google\040Drive rw,nosuid shared:2 - fuse gosync rw
+41 36 0:51 / /home/john/other rw - fuse.sshfs gosync:/x rw
+42 36 0:52 / /home/john/gosync rw - ext4 gosync rw
+";
+        let found = parse(list);
+        assert_eq!(found, [Path::new("/home/john/Google Drive")]);
+        assert!(!is_ours(Path::new("/")) && parse(b"\n- -\n").is_empty());
     }
 
     #[test]

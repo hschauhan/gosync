@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -28,14 +28,47 @@ const AHEAD: u32 = 64 * 1024;
 /// For names in a listing that have no number yet.
 const NO_NUMBER: u64 = 0xffff_ffff;
 
-type Listing = Arc<Vec<(OsString, What)>>;
+/// The name of the file system in the system's list of mounted ones.
+pub const NAME: &str = "gosync";
+
+/// A folder that is being listed. FreeBSD opens it once for a program, and
+/// uses that again for every later listing. So each one from the beginning
+/// looks anew. A name keeps its place, because somebody else may be in the
+/// middle of it.
+#[derive(Default)]
+struct Listing {
+    /// None: gone since then.
+    names: Vec<Option<(OsString, What)>>,
+}
+
+impl Listing {
+    fn renew(&mut self, now: Vec<(OsString, What)>) {
+        let mut now: HashMap<_, _> = now.into_iter().collect();
+        for place in &mut self.names {
+            let old = place.take();
+            *place = old.and_then(|(n, _)| now.remove_entry(&n));
+        }
+        self.names.extend(now.into_iter().map(Some))
+    }
+
+    /// What comes after so many places, with the number of the next one.
+    fn from(
+        &self,
+        place: usize,
+    ) -> impl Iterator<Item = (u64, &OsString, What)> {
+        let all = self.names.iter().enumerate().skip(place);
+        all.filter_map(|(i, n)| {
+            n.as_ref().map(|(name, what)| (i as u64 + 1, name, *what))
+        })
+    }
+}
 
 /// Serves the folder until it is dropped.
 pub type Session = BackgroundSession;
 
 struct Shown {
     tree: Tree,
-    /// Folders that are being listed, as they were at the beginning.
+    /// Folders that are being listed.
     listings: Mutex<HashMap<u64, Listing>>,
     next: AtomicU64,
 }
@@ -45,7 +78,7 @@ struct Shown {
 pub fn show(tree: Tree, at: &Path) -> io::Result<BackgroundSession> {
     let mut config = Config::default();
     config.mount_options = vec![
-        MountOption::FSName("gosync".into()),
+        MountOption::FSName(NAME.into()),
         MountOption::DefaultPermissions,
         MountOption::NoSuid,
         // FreeBSD has device files only in /dev, and no option for it.
@@ -379,14 +412,14 @@ impl Filesystem for Shown {
     }
 
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, r: ReplyOpen) {
-        match self.tree.list(ino.0) {
-            Ok(l) => {
-                let fh = self.next.fetch_add(1, Relaxed);
-                self.listings.lock().unwrap().insert(fh, Arc::new(l));
-                r.opened(FileHandle(fh), FopenFlags::empty())
-            }
-            Err(e) => r.error(e.into()),
+        // An error is told now. The list itself is made when somebody reads it.
+        if let Err(e) = self.tree.attr(ino.0) {
+            return r.error(e.into());
         }
+        let fh = self.next.fetch_add(1, Relaxed);
+        let mut all = self.listings.lock().unwrap();
+        all.insert(fh, Listing::default());
+        r.opened(FileHandle(fh), FopenFlags::empty())
     }
 
     fn readdir(
@@ -397,18 +430,25 @@ impl Filesystem for Shown {
         from: u64,
         mut r: ReplyDirectory,
     ) {
-        let found = self.listings.lock().unwrap().get(&fh.0).cloned();
-        let Some(list) = found else {
+        let mut all = self.listings.lock().unwrap();
+        let Some(list) = all.get_mut(&fh.0) else {
             return r.error(Errno::EBADF);
         };
-        let dots = [
-            (ino.0, FileType::Directory, OsStr::new(".")),
-            (NO_NUMBER, FileType::Directory, OsStr::new("..")),
-        ];
-        let names = list.iter().map(|(n, w)| (NO_NUMBER, kind(*w), &**n));
-        let all = dots.into_iter().chain(names).enumerate();
-        for (i, (ino, kind, name)) in all.skip(from as usize) {
-            if r.add(INodeNo(ino), i as u64 + 1, kind, name) {
+        if from == 0 {
+            match self.tree.list(ino.0) {
+                Ok(now) => list.renew(now),
+                Err(e) => return r.error(e.into()),
+            }
+        }
+        let folder = FileType::Directory;
+        for (i, name) in [".", ".."].iter().enumerate().skip(from as usize) {
+            let ino = if i == 0 { ino.0 } else { NO_NUMBER };
+            if r.add(INodeNo(ino), i as u64 + 1, folder, name) {
+                return r.ok();
+            }
+        }
+        for (next, name, what) in list.from(from.saturating_sub(2) as usize) {
+            if r.add(INodeNo(NO_NUMBER), next + 2, kind(what), name) {
                 break;
             }
         }
@@ -443,5 +483,31 @@ impl Filesystem for Shown {
             ),
             Err(e) => r.error(e.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_keeps_its_place_in_the_listing() {
+        let names = |l: &[&str]| {
+            l.iter().map(|n| (OsString::from(n), What::File)).collect()
+        };
+        let mut l = Listing::default();
+        l.renew(names(&["a", "b", "c"]));
+        let place = |l: &Listing, name: &str| {
+            l.from(0).find(|f| f.1 == name).map(|f| f.0)
+        };
+        let (b, c) = (place(&l, "b"), place(&l, "c"));
+        // Somebody has read up to b. Now a and b go, and d is new.
+        l.renew(names(&["c", "d"]));
+        assert_eq!((place(&l, "b"), place(&l, "c")), (None, c));
+        let rest: Vec<_> = l.from(b.unwrap() as usize).collect();
+        assert!(rest.iter().any(|f| f.1 == "d"), "{rest:?}");
+        assert_eq!(l.from(0).count(), 2);
+        l.renew(vec![]);
+        assert_eq!(l.from(0).count(), 0);
     }
 }

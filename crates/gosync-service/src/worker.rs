@@ -1488,8 +1488,9 @@ fn found(
 #[cfg(unix)]
 fn show() -> Box<dyn crate::demand::Show> {
     #[cfg(test)]
-    return Box::new(crate::demand::pretend::Nothing);
-    #[cfg(not(test))]
+    if std::env::var_os("GOSYNC_FUSE").is_none() {
+        return Box::new(crate::demand::pretend::Nothing);
+    }
     Box::new(crate::demand::Fuse)
 }
 
