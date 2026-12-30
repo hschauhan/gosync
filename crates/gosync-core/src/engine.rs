@@ -12,7 +12,7 @@ use crate::remote::{Remote, RemoteError, RemoteFile, Transfer};
 use crate::store::{Base, BaseEntry, Store};
 use crate::turn::Turn;
 use crate::unsent::{Paper, Unsent};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -963,7 +963,7 @@ impl<R: Remote> Engine<R> {
         first_time: bool,
     ) -> Result<(Now, Vec<Action>, usize)> {
         let now = self.look()?;
-        let plan = plan(
+        let mut plan = plan(
             &now.base,
             &now.mirror,
             &now.view,
@@ -1016,6 +1016,9 @@ impl<R: Remote> Engine<R> {
         }
         self.gone.0 = gone;
         let deleting = self.gone.1.elapsed() < self.options.calm;
+        if self.keeps_drive() && !deleting {
+            self.bring_back(&mut plan.phases, &now)
+        }
 
         let rules = self.rules();
         let mut todo = vec![];
@@ -1242,12 +1245,72 @@ impl<R: Remote> Engine<R> {
         Ok(out)
     }
 
+    /// Whether deleting here never deletes on Drive.
+    fn keeps_drive(&self) -> bool {
+        self.options.on_demand || self.options.shown
+    }
+
+    /// Puts what was deleted here back into its place, as far as Drive would
+    /// have to delete it. It is not forgotten in between: if a program writes a
+    /// new file with the same name at that moment, that is an edit, and not a
+    /// second file.
+    fn bring_back(&self, phases: &mut [Vec<Action>], now: &Now) {
+        let mut folders = BTreeMap::new();
+        for phase in phases.iter_mut() {
+            phase.retain_mut(|a| {
+                let Action::TrashRemote { id, path } = a else {
+                    return true;
+                };
+                let (id, path) = (id.clone(), path.clone());
+                let (mut at, mut above) = (path.as_str(), vec![]);
+                while !at.is_empty() {
+                    match (now.local.entries.get(at), now.base.by_path.get(at))
+                    {
+                        // Something else has this name now: a file where a
+                        // folder was, or the other way round. Then these are
+                        // two things, and both are kept.
+                        (Some(e), _) if at == path || !e.is_dir => {
+                            *a = Action::Forget { id, path };
+                            return true;
+                        }
+                        (None, Some(b)) if b.is_dir => {
+                            above.push((at.to_string(), b.id.clone()))
+                        }
+                        _ => {}
+                    }
+                    at = parent(at)
+                }
+                folders.extend(above);
+                let known = &now.mirror[&id];
+                if known.kind == crate::remote::Kind::Folder {
+                    return false;
+                }
+                let keep = self.options.keeps();
+                let away = known.size > 0
+                    && keep.is_some_and(|k| {
+                        !crate::plan::is_kept(k, &now.mirror, &id)
+                    });
+                *a = if away {
+                    Action::Show { id, path }
+                } else {
+                    Action::Download { id, path }
+                };
+                true
+            });
+        }
+        // Those above come first.
+        let folders = folders
+            .into_iter()
+            .map(|(path, id)| Action::MakeLocalFolder { id, path });
+        phases[1].splice(0..0, folders);
+    }
+
     /// The rules that count now. With files on demand, nothing is deleted on
     /// Drive because it is gone here: that only makes room, and it is shown
     /// again. See `delete`.
     fn rules(&self) -> Rules {
         let mut rules = self.options.rules;
-        if self.options.on_demand || self.options.shown {
+        if self.keeps_drive() {
             rules.deleted_here = crate::OneSide::BringBack
         }
         rules

@@ -489,9 +489,19 @@ fn moving_and_deleting_needs_no_download() {
     let names: Vec<_> = w.on_drive().into_keys().collect();
     assert_eq!(
         names,
-        ["new", "new/a2", "new/dir", "new/dir/b", "new/dir/c"]
+        [
+            "gone",
+            "gone/d",
+            "new",
+            "new/a2",
+            "new/dir",
+            "new/dir/b",
+            "new/dir/c"
+        ]
     );
-    assert_eq!(w.drive.d().trashed(), 2);
+    // What was deleted here is on Drive only now.
+    assert_eq!(w.drive.d().trashed(), 0);
+    assert!(w.away("gone/d"));
     assert_eq!(w.all(), w.on_drive());
 }
 
@@ -514,7 +524,7 @@ fn moved_while_it_arrives() {
     w.tree.write(fh, 0, b"new").unwrap();
     w.sync();
     assert_eq!(&w.on_drive()["dir2/big"].as_ref().unwrap()[..3], b"new");
-    assert!(!w.on_drive().contains_key("gone"));
+    assert!(w.on_drive()["gone"].as_ref() == Some(&data) && w.away("gone"));
 }
 
 #[test]
@@ -843,10 +853,17 @@ fn work(seed: u64) {
             })
             .collect::<Vec<_>>()
     };
-    let (here, there) = (show(&w.all()), show(&w.on_drive()));
-    let mine = show(&mine);
-    assert_eq!(here, mine, "seed {seed}, here: {story:#?}");
-    assert_eq!(there, mine, "seed {seed}, on Drive: {story:#?}");
+    let (here, there) = (w.all(), w.on_drive());
+    // Drive has deleted nothing. So a file may be back that was deleted here,
+    // or that was moved over another one. But only with a name it had.
+    let more = here.keys().filter(|p| !mine.contains_key(*p));
+    let known = more.clone().all(|p| names.contains(&p.as_str()));
+    assert!(known, "seed {seed}: {:?} {story:#?}", show(&here));
+    for (p, d) in &mine {
+        assert_eq!(here.get(p), Some(d), "seed {seed} {p} {story:#?}");
+    }
+    assert_eq!(show(&here), show(&there), "seed {seed}: {story:#?}");
+    assert_eq!(w.drive.d().trashed(), 0, "seed {seed}: {story:#?}");
 }
 
 /// A file that is here and on Drive.

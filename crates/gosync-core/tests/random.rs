@@ -538,7 +538,7 @@ fn nothing_is_lost_and_both_sides_agree() {
         return;
     }
     // Mistakes were found with these.
-    for seed in [1768, 12276, 14208, 18545] {
+    for seed in [197, 1768, 12276, 14208, 18545] {
         run(seed, false, true);
     }
     let runs = env("GOSYNC_RUNS").unwrap_or(300);
