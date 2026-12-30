@@ -234,7 +234,10 @@ fn as_tree(mut list: Vec<gosync_core::FolderInfo>) -> Vec<FolderRow> {
 fn count_up(engine: &Engine<Drive>) -> crate::usage::Usage {
     let mut sum = crate::usage::Usage::default();
     let _ = engine.each_file(|name, bytes, here| sum.add(name, bytes, here));
-    sum
+    match engine.options.shown {
+        true => sum.without_marks(engine.folder()),
+        false => sum,
+    }
 }
 
 /// A step that is running, for example one of several downloads.
@@ -1575,9 +1578,13 @@ impl Loop {
         }));
         // The storage bar follows a long pass.
         let (view, wake) = (self.view.clone(), self.wake.clone());
+        let marks = engine.options.shown.then(|| engine.folder().to_path_buf());
         engine.files = Some(Box::new(move |each| {
             let mut sum = crate::usage::Usage::default();
             each(&mut |name, bytes, here| sum.add(name, bytes, here));
+            if let Some(top) = &marks {
+                sum = sum.without_marks(top)
+            }
             let mut v = view.lock().unwrap();
             // What was uploaded since then also fills the storage. Google is
             // asked after the pass.
@@ -1889,6 +1896,20 @@ mod tests {
             let paths = serde_json::json!({ "paths": [folder.join(name)] });
             crate::files::run(&w, how, &paths, &|_| Ok(())).unwrap()
         };
+        // What the storage bar shows as "only on Drive".
+        let away = || {
+            let u = w.view().usage;
+            u.files() - u.here.iter().sum::<u64>()
+        };
+        assert_eq!(away(), 0);
+        run("free", "one.txt");
+        assert_eq!(away(), 7);
+        w.send(Cmd::Every(5));
+        let before = w.view().synced_at;
+        until(&w, "another pass", |v| idle(v) && v.synced_at != before);
+        assert_eq!(away(), 7);
+        run("fetch", "one.txt");
+        assert_eq!(away(), 0);
         let on_its_way = |v: &View| {
             let rows = v.progress.iter().flat_map(|s| &s.rows);
             rows.into_iter().any(|r| r.path == "large.bin")

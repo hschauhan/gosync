@@ -29,6 +29,23 @@ impl Usage {
         self.here[g] = (self.here[g] + bytes).min(self.all[g]);
     }
 
+    /// A file that is on Drive only now.
+    pub fn left(&mut self, name: &str, bytes: u64) {
+        let g = group(name);
+        self.here[g] = self.here[g].saturating_sub(bytes);
+    }
+
+    /// Takes out the files in this folder that only look as if they were here.
+    pub fn without_marks(mut self, top: &std::path::Path) -> Usage {
+        #[cfg(unix)]
+        for (path, m) in crate::demand::marks(top).unwrap_or_default() {
+            self.left(&path.to_string_lossy(), m.size)
+        }
+        #[cfg(not(unix))]
+        let _ = (&mut self, top);
+        self
+    }
+
     /// Bytes in all files on Drive.
     pub fn files(&self) -> u64 {
         self.all.iter().sum()
