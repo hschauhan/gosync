@@ -116,6 +116,9 @@ Something wrong? **Use another key** is on every page of the sign-in, and
 Closing the window leaves GoSync in the tray. **Close GoSync** there takes the icon
 away too, and the sync goes on. To stop that, choose **Stop syncing**.
 
+GNOME has no tray unless you add one. There, closing the window closes it for good,
+and the sync goes on without messages. Open GoSync again to see how it is doing.
+
 ## Pictures
 
 The account in these pictures is made up.
