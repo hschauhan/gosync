@@ -1165,6 +1165,11 @@ impl<R: Remote> Engine<R> {
         Ok(())
     }
 
+    /// Whether this computer and Drive have ever had anything in common here.
+    pub fn was_synced(&self) -> Result<bool> {
+        Ok(!self.store.base()?.by_path.is_empty())
+    }
+
     /// An unmounted disk looks like an empty folder. The marker tells them
     /// apart.
     pub fn check_folder(&mut self) -> Result<()> {

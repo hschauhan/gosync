@@ -9,7 +9,7 @@ use crate::control::{Choices, Status};
 use crate::files::{Far, Outcome};
 use crate::link::{call, call_with, stop_old, Link};
 use crate::place::{meaning, Place};
-use crate::questions::{self, Answers, Choice, Step, WAYS};
+use crate::questions::{self, Answers, Choice, Step, FILES, WAYS};
 use crate::settings::{Env, Settings};
 use crate::to_send::ToSend;
 use crate::tree::{pick, Chosen};
@@ -687,6 +687,16 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
         ));
         let answered = match step {
             Step::Way => io.choose(WAYS)?.map(|v| a.two_way = Some(v)),
+            Step::Files => {
+                let answer = io.choose(FILES)?;
+                if answer == Some(true) {
+                    if let Err(why) = crate::worker::can_show() {
+                        io.say(&format!("\n{why}"));
+                        continue;
+                    }
+                }
+                answer.map(|v| a.on_demand = Some(v))
+            }
             Step::Folders => {
                 ask_folders(io, &rows)?.map(|chosen| picks = chosen)
             }
@@ -725,9 +735,9 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
                     io.say(&format!("  {}) {:18} {text}", n + 1, q.short()))
                 }
                 let (need, free) = (chosen.total(), free_space(&s.folder));
-                io.say(&questions::room(need, free));
+                io.say(&questions::room(need, free, a.demand()));
                 // Better to say it now than to stop half way.
-                let fits = again || questions::fits(need, free);
+                let fits = again || a.demand() || questions::fits(need, free);
                 if !fits {
                     io.say("That does not fit. Choose less, or another disk.")
                 }
@@ -755,7 +765,7 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
             steps[at + 1]
         };
     };
-    (s.two_way, s.rules) = (two_way, rules);
+    (s.two_way, s.rules, s.on_demand) = (two_way, rules, a.on_demand);
     (s.excluded, s.included) = (picks.off, picks.on);
     let mut with = json!(s);
     with["keep"] = json!(a.keeps());
@@ -1539,6 +1549,30 @@ mod tests {
         );
         assert!(!env.load_settings().ready && !env.folder.exists());
 
+        // Files on demand, but the system does not allow them: it says what to
+        // do, and asks again. They need no room, and nothing is asked about
+        // deleting here.
+        use crate::demand::pretend::NOT_ALLOWED;
+        NOT_ALLOWED.set(true);
+        let (_, text) = go(env, &["setup"], &["1", "1"]);
+        assert!(
+            text.contains("has to allow this once")
+                && text.matches("Where should your files be?").count() == 2,
+            "{text}"
+        );
+        NOT_ALLOWED.set(false);
+        let answers = ["1", "1", "all", "", "1", "1", "quit"];
+        let (code, text) = go(env, &["setup"], &answers);
+        assert!(
+            code == 1
+                && text.contains("Step 7 of 7: Ready to start")
+                && text.contains("Download when I open them")
+                && text.contains("downloaded only when you open it")
+                && !text.contains("If you delete a file"),
+            "{text}"
+        );
+        assert!(!env.load_settings().ready && !env.folder.exists());
+
         // There are files already: Enter decides nothing, and "back" goes back.
         std::fs::create_dir(&env.folder).unwrap();
         std::fs::write(env.folder.join("mine.txt"), "mine").unwrap();
@@ -1546,6 +1580,7 @@ mod tests {
             env,
             &["setup"],
             &[
+                "2",
                 "2",
                 "all",
                 "",
@@ -1562,7 +1597,7 @@ mod tests {
                 "",
                 "1",
                 "1",
-                "3",
+                "4",
                 env.folder.to_str().unwrap(),
                 "1",
                 "quit",
@@ -1594,6 +1629,7 @@ mod tests {
             &["setup"],
             &[
                 "2",
+                "2",
                 "",
                 "9",
                 "back",
@@ -1612,9 +1648,9 @@ mod tests {
         );
         assert_eq!(code, 0, "{text}");
         assert!(
-            text.contains("Step 6 of 6: Ready to start")
-                && text.contains("Step 5 of 7: If you delete a file")
-                && text.contains("Step 7 of 7: Ready to start")
+            text.contains("Step 7 of 7: Ready to start")
+                && text.contains("Step 6 of 8: If you delete a file")
+                && text.contains("Step 8 of 8: Ready to start")
                 && text.contains("Keep, Skip/Inner"),
             "{text}"
         );
@@ -1684,11 +1720,14 @@ mod tests {
             while l.next().unwrap()["status"]["state"] != "idle" {}
             drop(l);
             // other choices, without a stop; the folder is not asked about
-            let (code, text) =
-                go(e, &["setup"], &["2", "1, skip/inner", "2", "1", "save"]);
+            let (code, text) = go(
+                e,
+                &["setup"],
+                &["2", "2", "1, skip/inner", "2", "1", "save"],
+            );
             assert!(
                 code == 0
-                    && text.contains("Step 5 of 5: Ready to start")
+                    && text.contains("Step 6 of 6: Ready to start")
                     && !text.contains("Where on this computer"),
                 "{text}"
             );
@@ -1700,7 +1739,7 @@ mod tests {
             std::fs::remove_file(keep("a13.txt")).unwrap();
             let tree = s.drive.d().tree();
             let writes = s.drive.d().writes;
-            let again = ["1", "1, skip/inner", "1", "1", "1", "save"];
+            let again = ["1", "2", "1, skip/inner", "1", "1", "1", "save"];
             for no in [&["", ""][..], &["show", "n"], &["maybe"], &[]] {
                 let lines = [&again[..], no].concat();
                 let (mut code, mut text) = go(e, &["setup"], &lines);
@@ -1739,8 +1778,11 @@ mod tests {
                 t.contains_key("Keep/mine.txt")
                     && !t.contains_key("Keep/a13.txt")
             });
-            let (code, _) =
-                go(e, &["setup"], &["2", "1, skip/inner", "2", "1", "save"]);
+            let (code, _) = go(
+                e,
+                &["setup"],
+                &["2", "2", "1, skip/inner", "2", "1", "save"],
+            );
             assert_eq!(code, 0);
             until("the saved way", || !e.load_settings().two_way);
             let mut to = e.load_settings();
@@ -1751,7 +1793,7 @@ mod tests {
             let (code, text) = go(
                 e,
                 &["setup"],
-                &["1", "1, skip/inner", "1", "1", "1", "save"],
+                &["1", "2", "1, skip/inner", "1", "1", "1", "save"],
             );
             assert_eq!(code, 0, "{text}");
             until("both ways again", || e.load_settings().two_way);

@@ -2226,6 +2226,10 @@ mod tests {
         /// clicks in the list of folders.
         fn answer(&mut self, direction: &str, tick: &[&str]) {
             self.step("How should GoSync work?", direction);
+            self.step(
+                "Where should your files be?",
+                "Keep everything on this computer",
+            );
             assert!(self.sees("Which folders?"));
             for t in tick {
                 self.click(t)
@@ -2308,7 +2312,7 @@ mod tests {
         a.shows("test@example.com");
         // only a folder inside an unticked one
         a.answer("Download only", &["Everything", "Inner"]);
-        assert!(a.sees("Step 6 of 6") && a.sees("NO WARRANTY"));
+        assert!(a.sees("Step 7 of 7") && a.sees("NO WARRANTY"));
         assert!(a.sees("Skip/Inner") && !a.sees("Deleted here"));
         // nothing ticked: no way on
         a.click("Change Folders");
@@ -2327,7 +2331,7 @@ mod tests {
         a.shows("If you delete a file on this computer?");
         a.click("Bring it back");
         a.click("Done");
-        assert!(a.sees("Step 7 of 7") && a.sees("Both ways"));
+        assert!(a.sees("Step 8 of 8") && a.sees("Both ways"));
         a.click("Back");
         a.shows("If a file is deleted on Drive?");
         a.click("Next");
@@ -2424,17 +2428,8 @@ mod tests {
         assert!(!e.load_settings().ready && !e.load_settings().two_way);
     }
 
-    /// Files are there already: nobody gets past that without a decision.
-    #[test]
-    fn a_folder_with_files_needs_a_decision() {
-        let (s, _) = google();
-        s.drive.d().add("root", "same.txt", "same");
-        s.state.lock().unwrap().token_uses = u32::MAX;
-        let dir = tempfile::tempdir().unwrap();
-        let e = env(dir.path(), s.endpoints());
-        std::fs::create_dir(&e.folder).unwrap();
-        std::fs::write(e.folder.join("same.txt"), "same").unwrap();
-        std::fs::write(e.folder.join("mine.txt"), "mine").unwrap();
+    /// Signed in, but nothing chosen yet.
+    fn signed_in(e: &Env) {
         e.save_account(&gosync_service::settings::SignedIn {
             account: gosync_google::Account {
                 key: gosync_google::ClientKey {
@@ -2447,12 +2442,107 @@ mod tests {
             email: "john.doe@example.com".into(),
         })
         .unwrap();
+    }
+
+    /// Files on demand from the first minute: nothing is downloaded, not even
+    /// if they cannot be shown.
+    #[cfg(unix)]
+    #[test]
+    fn files_on_demand_from_the_setup() {
+        use gosync_service::demand::{hidden, pretend::NOT_ALLOWED};
+        use std::os::unix::fs::PermissionsExt;
+        let (s, _) = google();
+        {
+            let mut d = s.drive.d();
+            let a = d.mkdir("root", "Keep");
+            d.add(&a, "a.txt", "aaa");
+            d.add("root", "c.txt", "ccc");
+        }
+        s.state.lock().unwrap().token_uses = u32::MAX;
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = env(dir.path(), s.endpoints());
+        let place = dir.path().join("place");
+        e.folder = place.join("Google Drive");
+        std::fs::create_dir_all(&e.folder).unwrap();
+        signed_in(&e);
+        let _service = Service::start(&e);
+        let mut a = connected(&e, dir);
+        a.until("folders", |g| {
+            g.worker.is_some() && !g.w().view().folders.is_empty()
+        });
+        a.step("How should GoSync work?", "Both ways");
+        // Not allowed yet: it says what to do, and there is no way on.
+        NOT_ALLOWED.set(true);
+        a.click("Download when I open them");
+        a.shows("has to allow this once");
+        a.click("Next");
+        a.shows("Where should your files be?");
+        NOT_ALLOWED.set(false);
+        a.h.run_steps(3);
+        assert!(!a.sees("has to allow this once"));
+        a.click("Next");
+        a.click("Next");
+        a.until("the folder", |g| g.found().is_some());
+        a.click("Next");
+        a.step("edited here and on Drive?", "Keep both versions");
+        a.step("is deleted on Drive?", "Delete it here too");
+        assert!(a.sees("Step 7 of 7") && a.sees("downloaded only when"));
+        assert!(a.sees("Download when I open") && !a.sees("Deleted here"));
+
+        // The folder cannot be moved away: it waits, and downloads nothing.
+        let allow = |mode| {
+            let p = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&place, p).unwrap()
+        };
+        allow(0o500);
+        a.click("Start");
+        a.wait("stuck", |v| v.ready && v.phase == Phase::Stuck);
+        std::thread::sleep(Duration::from_millis(300));
+        {
+            let g = a.h.state();
+            let v = g.w().view();
+            assert!(v.on_demand && v.synced_at.is_none());
+            assert!(v.error.contains("Google Drive"), "{}", v.error);
+        }
+        let here = e.folder.join("c.txt").symlink_metadata().is_ok();
+        allow(0o700);
+        assert_eq!((here, s.drive.d().sent), (false, 0));
+
+        a.wait("sync", |v| v.synced_at.is_some());
+        let real = hidden(&e.folder);
+        for f in ["c.txt", "Keep/a.txt"] {
+            let mark = gosync_core::local::Mark::read(&real.join(f));
+            assert!(mark.is_some(), "{f} was downloaded");
+        }
+        let sent = s.drive.d().sent;
+        assert_eq!((sent, s.drive.d().writes), (0, 0));
+        let rule = e.load_settings().rules.deleted_here;
+        assert_eq!(rule, gosync_core::OneSide::BringBack);
+        assert_eq!(e.load_settings().on_demand, Some(true));
+    }
+
+    /// Files are there already: nobody gets past that without a decision.
+    #[test]
+    fn a_folder_with_files_needs_a_decision() {
+        let (s, _) = google();
+        s.drive.d().add("root", "same.txt", "same");
+        s.state.lock().unwrap().token_uses = u32::MAX;
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(dir.path(), s.endpoints());
+        std::fs::create_dir(&e.folder).unwrap();
+        std::fs::write(e.folder.join("same.txt"), "same").unwrap();
+        std::fs::write(e.folder.join("mine.txt"), "mine").unwrap();
+        signed_in(&e);
         let _service = Service::start(&e);
         let mut a = connected(&e, dir);
         a.until("folders", |g| {
             g.worker.is_some() && !g.w().view().folders.is_empty()
         });
         a.step("How should GoSync work?", "Download only");
+        a.step(
+            "Where should your files be?",
+            "Keep everything on this computer",
+        );
         a.click("Next");
         a.until("a look", |g| g.found().is_some());
         a.shows("This folder already has 2 files");

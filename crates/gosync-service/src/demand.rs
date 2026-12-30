@@ -643,12 +643,17 @@ pub mod pretend {
             const { std::cell::Cell::new(false) };
         pub static REFUSED: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        pub static NOT_ALLOWED: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
     }
 
     pub struct Nothing;
 
     impl Show for Nothing {
         fn ready(&self) -> Result<(), String> {
+            if NOT_ALLOWED.get() {
+                return Err("FreeBSD has to allow this once.".into());
+            }
             Ok(())
         }
 
