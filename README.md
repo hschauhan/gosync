@@ -178,6 +178,14 @@ These work while the window is open too:
 Your Drive is larger than your disk? Then switch this on. All files show up in the
 folder with their real size, but take no space until you open them.
 
+In the window, the switch is in the settings. After that, each folder in "What to
+sync?" has a menu with **Always available offline** and **Free up space**. The same
+two are in the right-click menu of Thunar (Xfce) and Nautilus (GNOME), for files
+too. They come with the packages; start the file manager again after the
+installation. Other file managers, such as Dolphin, do not have them yet.
+
+In the terminal:
+
     gosync on-demand on
     gosync fetch Videos/2025     # download it now
     gosync keep Documents        # always keep it here, also what is added later
@@ -268,6 +276,7 @@ anything from `~/.config/gosync`.
 | `crates/gosync-core` | the sync engine; knows nothing about Google |
 | `crates/gosync-google` | sign-in and Drive API v3 |
 | `crates/gosync-folder` | Files on demand: shows files that are only on Drive |
+| `crates/gosync-menu` | the right-click menu of Thunar and Nautilus |
 | `crates/gosync-service` | `gosyncd` and the commands of `gosync`; knows nothing about windows |
 | `crates/gosync-app` | `gosync-window`: window and tray icon |
 

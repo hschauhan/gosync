@@ -1,0 +1,344 @@
+// Copyright (C) 2026 Himanshu Chauhan
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What the file manager sees: a type that provides menu entries.
+
+use crate::ask;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::OnceLock;
+
+type Ptr = *mut c_void;
+type GType = usize;
+
+/// GList
+#[repr(C)]
+struct List {
+    data: Ptr,
+    next: *mut List,
+    prev: *mut List,
+}
+
+/// The beginning of ThunarxMenuProviderIface and NautilusMenuProviderInterface.
+/// The first entry gives the menu for files, the second the one for the folder
+/// that is open. With `window`, there is a window before the files.
+#[repr(C)]
+struct Interface {
+    parent: [usize; 2],
+    files: Ptr,
+    folder: Ptr,
+}
+
+/// GInterfaceInfo
+#[repr(C)]
+struct InterfaceInfo {
+    init: Option<unsafe extern "C" fn(*mut Interface, Ptr)>,
+    finalize: Option<unsafe extern "C" fn(Ptr, Ptr)>,
+    data: Ptr,
+}
+
+/// GTypeQuery
+#[repr(C)]
+struct Query {
+    of: GType,
+    name: *const c_char,
+    class_size: u32,
+    instance_size: u32,
+}
+
+/// The functions of the file manager and its libraries.
+struct Host {
+    provider: unsafe extern "C" fn() -> GType,
+    /// Whether the menu functions get the window too.
+    window: bool,
+    location: unsafe extern "C" fn(Ptr) -> Ptr,
+    item: unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+    ) -> Ptr,
+    path: unsafe extern "C" fn(Ptr) -> *mut c_char,
+    free: unsafe extern "C" fn(Ptr),
+    unref: unsafe extern "C" fn(Ptr),
+    append: unsafe extern "C" fn(*mut List, Ptr) -> *mut List,
+    connect: unsafe extern "C" fn(
+        Ptr,
+        *const c_char,
+        unsafe extern "C" fn(Ptr, Ptr),
+        Ptr,
+        unsafe extern "C" fn(Ptr, Ptr),
+        c_int,
+    ) -> libc::c_ulong,
+    object: unsafe extern "C" fn() -> GType,
+    query: unsafe extern "C" fn(GType, *mut Query),
+    from_name: unsafe extern "C" fn(*const c_char) -> GType,
+    register: unsafe extern "C" fn(
+        GType,
+        *const c_char,
+        u32,
+        Ptr,
+        u32,
+        Ptr,
+        u32,
+    ) -> GType,
+    implement: unsafe extern "C" fn(GType, GType, *const InterfaceInfo),
+}
+
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+static TYPE: AtomicUsize = AtomicUsize::new(0);
+
+/// A function that is already in this program.
+///
+/// # Safety
+/// `F` has to be the type of the function with this name.
+unsafe fn find<F: Copy>(name: &str) -> Option<F> {
+    const { assert!(size_of::<F>() == size_of::<Ptr>()) };
+    let name = CString::new(name).ok()?;
+    let at = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+    (!at.is_null()).then(|| std::mem::transmute_copy(&at))
+}
+
+impl Host {
+    /// `who` is `thunarx` or `nautilus`.
+    fn new(who: &str) -> Option<Host> {
+        // SAFETY: the types are those in the header files of GLib, Thunar and
+        // Nautilus.
+        unsafe {
+            // Since version 43, Nautilus uses GTK 4 and gives no window.
+            let gtk: Option<unsafe extern "C" fn() -> u32> =
+                find("gtk_get_major_version");
+            Some(Host {
+                provider: find(&format!("{who}_menu_provider_get_type"))?,
+                window: gtk?() < 4,
+                location: find(&format!("{who}_file_info_get_location"))?,
+                item: find(&format!("{who}_menu_item_new"))?,
+                path: find("g_file_get_path")?,
+                free: find("g_free")?,
+                unref: find("g_object_unref")?,
+                append: find("g_list_append")?,
+                connect: find("g_signal_connect_data")?,
+                object: find("g_object_get_type")?,
+                query: find("g_type_query")?,
+                from_name: find("g_type_from_name")?,
+                register: find("g_type_register_static_simple")?,
+                implement: find("g_type_add_interface_static")?,
+            })
+        }
+    }
+
+    /// Makes our type known.
+    ///
+    /// # Safety
+    /// Only while the file manager loads this library.
+    unsafe fn register(&self) {
+        let name = c"GoSyncMenu";
+        let known = (self.from_name)(name.as_ptr());
+        if known != 0 {
+            return TYPE.store(known, Relaxed);
+        }
+        let mut q = Query {
+            of: 0,
+            name: null(),
+            class_size: 0,
+            instance_size: 0,
+        };
+        let object = (self.object)();
+        (self.query)(object, &mut q);
+        // The same as its parent, with nothing of its own.
+        let ours = (self.register)(
+            object,
+            name.as_ptr(),
+            q.class_size,
+            null_mut(),
+            q.instance_size,
+            null_mut(),
+            0,
+        );
+        if ours == 0 {
+            return;
+        }
+        let info = InterfaceInfo {
+            init: Some(fill),
+            finalize: None,
+            data: null_mut(),
+        };
+        (self.implement)(ours, (self.provider)(), &info);
+        TYPE.store(ours, Relaxed)
+    }
+
+    /// The entries for these files. Empty if one of them has no path.
+    ///
+    /// # Safety
+    /// `files` are file objects of the file manager.
+    unsafe fn menu(&self, files: &[Ptr]) -> *mut List {
+        let mut paths = vec![];
+        for f in files {
+            let Some(p) = self.path_of(*f) else {
+                return null_mut();
+            };
+            paths.push(p)
+        }
+        let Some(at) = ask::socket().filter(|_| !paths.is_empty()) else {
+            return null_mut();
+        };
+        let mut list = null_mut();
+        for e in ask::entries(&at, &paths) {
+            let name = CString::new(format!("GoSync::{}", e.how));
+            let (Ok(name), Ok(text)) = (name, CString::new(e.text)) else {
+                continue;
+            };
+            let empty = c"".as_ptr();
+            let item = (self.item)(name.as_ptr(), text.as_ptr(), empty, null());
+            if item.is_null() {
+                continue;
+            }
+            let what = Box::new(Chosen {
+                how: e.how,
+                paths: paths.clone(),
+            });
+            (self.connect)(
+                item,
+                c"activate".as_ptr(),
+                activate,
+                Box::into_raw(what).cast(),
+                forget,
+                0,
+            );
+            list = (self.append)(list, item)
+        }
+        list
+    }
+
+    /// # Safety
+    /// `file` is a file object of the file manager.
+    unsafe fn path_of(&self, file: Ptr) -> Option<String> {
+        let place = (self.location)(file);
+        if place.is_null() {
+            return None;
+        }
+        let text = (self.path)(place);
+        (self.unref)(place);
+        if text.is_null() {
+            return None;
+        }
+        let path = CStr::from_ptr(text).to_str().ok().map(String::from);
+        (self.free)(text.cast());
+        path
+    }
+}
+
+/// What an entry of the menu does.
+struct Chosen {
+    how: String,
+    paths: Vec<String>,
+}
+
+unsafe extern "C" fn activate(_: Ptr, what: Ptr) {
+    let what = &*(what as *const Chosen);
+    let _ = catch_unwind(|| {
+        if let Some(at) = ask::socket() {
+            ask::chosen(&at, &what.how, &what.paths);
+        }
+    });
+}
+
+/// The entry is gone.
+unsafe extern "C" fn forget(what: Ptr, _: Ptr) {
+    drop(Box::from_raw(what as *mut Chosen))
+}
+
+unsafe extern "C" fn fill(i: *mut Interface, _: Ptr) {
+    let host = HOST.get().and_then(Option::as_ref);
+    if host.is_some_and(|h| h.window) {
+        (*i).files = with_window as *mut c_void
+    } else {
+        (*i).files = without_window as *mut c_void
+    }
+}
+
+unsafe extern "C" fn with_window(_: Ptr, _: Ptr, l: *mut List) -> *mut List {
+    menu_for(l)
+}
+
+unsafe extern "C" fn without_window(_: Ptr, l: *mut List) -> *mut List {
+    menu_for(l)
+}
+
+/// A mistake in here must not take the file manager down with it.
+unsafe fn menu_for(mut l: *mut List) -> *mut List {
+    let work = || {
+        let host = HOST.get()?.as_ref()?;
+        let mut files = vec![];
+        while !l.is_null() {
+            files.push((*l).data);
+            l = (*l).next
+        }
+        Some(host.menu(&files))
+    };
+    let made = catch_unwind(AssertUnwindSafe(work));
+    made.ok().flatten().unwrap_or(null_mut())
+}
+
+unsafe fn begin(who: &str) {
+    let _ = catch_unwind(|| {
+        if let Some(h) = HOST.get_or_init(|| Host::new(who)) {
+            h.register()
+        }
+    });
+}
+
+unsafe fn types(list: *mut *const GType, n: *mut c_int) {
+    *list = TYPE.as_ptr();
+    *n = (TYPE.load(Relaxed) != 0).into()
+}
+
+/// Called by Thunar.
+///
+/// # Safety
+/// Only for Thunar.
+#[no_mangle]
+pub unsafe extern "C" fn thunar_extension_initialize(_: Ptr) {
+    begin("thunarx")
+}
+
+/// # Safety
+/// Only for Thunar.
+#[no_mangle]
+pub unsafe extern "C" fn thunar_extension_shutdown() {}
+
+/// # Safety
+/// Only for Thunar.
+#[no_mangle]
+pub unsafe extern "C" fn thunar_extension_list_types(
+    list: *mut *const GType,
+    n: *mut c_int,
+) {
+    types(list, n)
+}
+
+/// Called by Nautilus.
+///
+/// # Safety
+/// Only for Nautilus.
+#[no_mangle]
+pub unsafe extern "C" fn nautilus_module_initialize(_: Ptr) {
+    begin("nautilus")
+}
+
+/// # Safety
+/// Only for Nautilus.
+#[no_mangle]
+pub unsafe extern "C" fn nautilus_module_shutdown() {}
+
+/// # Safety
+/// Only for Nautilus.
+#[no_mangle]
+pub unsafe extern "C" fn nautilus_module_list_types(
+    list: *mut *const GType,
+    n: *mut c_int,
+) {
+    types(list, n)
+}

@@ -1752,6 +1752,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gosync-menu"
+version = "1.0.0-alpha.4"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "gosync-service"
 version = "1.0.0-alpha.4"
 dependencies = [

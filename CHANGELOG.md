@@ -9,8 +9,10 @@ Two things about each release: what's new, and what's fixed.
 - **Files on demand** (#91): all your files show up in the folder with their real
   size, but take no space until you open them. A program gets each part as soon
   as it has arrived, so a film can start while it is still being downloaded.
-  It is off until you switch it on: `gosync on-demand on`. FreeBSD has to allow
-  it once; GoSync says how.
+  It is off until you switch it on, in the settings or with `gosync on-demand
+  on`. FreeBSD has to allow it once; GoSync says how.
+  - **Always available offline** and **Free up space** are in the list of folders
+    in the window, and in the right-click menu of Thunar and Nautilus.
   - `gosync fetch PATH` downloads files or folders now.
   - `gosync keep PATH` always keeps them on this computer, with everything that is
     added to them later.
