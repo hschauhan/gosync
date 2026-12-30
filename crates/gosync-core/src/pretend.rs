@@ -209,6 +209,12 @@ impl Drive {
             .collect()
     }
 
+    /// Whether a file is there in this version, and not in the trash.
+    pub fn is_safe(&self, id: &str, md5: &str) -> bool {
+        let f = self.items.get(id).filter(|_| !self.in_trash(id));
+        f.is_some_and(|f| f.0.md5.as_deref() == Some(md5))
+    }
+
     /// Where an item is, with the names of the folders above it.
     pub fn path(&self, id: &str) -> String {
         if id == "root" {

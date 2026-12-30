@@ -42,6 +42,10 @@ pub trait Source: Send + Sync {
         to: &mut File,
         tell: &dyn Fn(u64),
     ) -> io::Result<()>;
+
+    /// Whether the file is on Drive now, in exactly this version and not in
+    /// the trash. An error if that cannot be found out.
+    fn safe(&self, mark: &Mark) -> io::Result<bool>;
 }
 
 /// An error that can be told to several programs.
