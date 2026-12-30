@@ -6,6 +6,7 @@
 use crate::auth::{ask_token, Account, TokenError};
 use crate::brake::{Limits, PIECE};
 use crate::text::{encode, format_time, parse_time, query};
+use crate::unfinished::Unfinished;
 use crate::Endpoints;
 use gosync_core::remote::{
     Changes, Kind, Remote, RemoteError, RemoteFile, Result, Transfer,
@@ -123,6 +124,9 @@ pub struct Google {
     picture: (String, Arc<Vec<u8>>),
     /// How long Google wants us to wait.
     hint: Option<Duration>,
+    /// See `Transfer::md5`.
+    md5: String,
+    unfinished: Arc<Unfinished>,
 }
 
 /// A piece of an upload, on its way no faster than the limit allows. Counts
@@ -246,7 +250,15 @@ impl Google {
             cancel: Default::default(),
             picture: Default::default(),
             hint: None,
+            md5: String::new(),
+            unfinished: Default::default(),
         }
+    }
+
+    /// Notes in this file which uploads are on their way, so that they can go
+    /// on after a restart.
+    pub fn remember(&mut self, at: &Path) {
+        self.unfinished = Arc::new(Unfinished::load(at))
     }
 
     /// An error if the user, or the engine, wants to break this off.
@@ -520,8 +532,17 @@ impl Google {
         })
     }
 
+    /// Whether the token may be sent there: only to where uploads go anyway.
+    fn is_ours(&self, address: &str) -> bool {
+        let host = |s: &str| {
+            let (kind, rest) = s.split_once("://")?;
+            Some((kind.to_string(), rest.split('/').next()?.to_string()))
+        };
+        host(address).is_some() && host(address) == host(&self.ep.upload)
+    }
+
     /// Sends a file in pieces, and picks up where it stopped if the connection
-    /// breaks.
+    /// breaks, or if it was broken off some time ago.
     fn upload(
         &mut self,
         method: Method,
@@ -545,21 +566,43 @@ impl Google {
             ),
             ("X-Upload-Content-Length", size.to_string()),
         ];
+        // The same content for the same place, or it is another upload. A small
+        // file is quickly sent again.
+        let what = (size > CHUNK && !self.md5.is_empty())
+            .then(|| format!("{method} {url} {meta} {size} {}", self.md5));
+        let unfinished = self.unfinished.clone();
+        let forget = || {
+            if let Some(w) = &what {
+                unfinished.forget(w)
+            }
+        };
+        let mut old = what.as_ref().and_then(|w| unfinished.find(w));
+        old = old.filter(|to| self.is_ours(to));
         // Google opens a session for the file and tells us its address. The
         // pieces go there one by one.
         let mut restarts = 0;
         'session: loop {
-            let a = self.ask(
-                method.clone(),
-                url,
-                &headers,
-                meta.to_string().as_bytes(),
-            )?;
-            if a.status != 200 {
-                return Err(problem(a.status, &a.body));
-            }
-            let session = a.location.ok_or_else(|| odd(()))?;
-            let (mut at, mut failed, mut lost) = (0u64, 0, false);
+            // An old one: nobody knows yet what became of it.
+            let mut unsure = old.is_some();
+            let session = if let Some(to) = old.take() {
+                to
+            } else {
+                let a = self.ask(
+                    method.clone(),
+                    url,
+                    &headers,
+                    meta.to_string().as_bytes(),
+                )?;
+                if a.status != 200 {
+                    return Err(problem(a.status, &a.body));
+                }
+                let to = a.location.ok_or_else(|| odd(()))?;
+                if let Some(w) = what.as_ref().filter(|_| self.is_ours(&to)) {
+                    unfinished.note(w, &to)
+                }
+                to
+            };
+            let (mut at, mut failed, mut lost) = (0u64, 0, unsure);
             loop {
                 self.moved.store(at, Relaxed);
                 self.check_stop()?;
@@ -607,13 +650,21 @@ impl Google {
                     });
                 match got {
                     Ok((200 | 201, _, body)) => {
-                        return serde_json::from_slice::<Item>(&body)
-                            .map(Into::into)
-                            .map_err(odd)
+                        forget();
+                        let i: Item =
+                            serde_json::from_slice(&body).map_err(odd)?;
+                        // It was complete already. This is how the file was
+                        // then, and it may have changed since.
+                        return if unsure {
+                            self.get(&i.id)
+                        } else {
+                            Ok(i.into())
+                        };
                     }
                     // "Go on": Google says how much it has. That can be less
                     // than we sent.
                     Ok((308, range, _)) => {
+                        unsure = false;
                         let have = range
                             .and_then(|r| {
                                 r.rsplit('-').next()?.parse::<u64>().ok()
@@ -634,13 +685,18 @@ impl Google {
                     }
                     // The session is gone. Open a new one and start over.
                     Ok((404 | 410, ..)) if restarts < 3 => {
+                        forget();
                         restarts += 1;
                         continue 'session;
                     }
                     // The token ran out on the way.
                     Ok((401, ..)) if failed < 2 => failed += 1,
                     Ok((s, _, body)) if !worth_retrying(s, &body) => {
-                        return Err(problem(s, &body))
+                        forget();
+                        if unsure {
+                            continue 'session;
+                        }
+                        return Err(problem(s, &body));
                     }
                     Err(e) if e != RemoteError::Offline => return Err(e),
                     _ => {
@@ -676,6 +732,8 @@ impl Google {
             cancel: t.cancel.clone(),
             picture: Default::default(),
             hint: None,
+            md5: t.md5.clone(),
+            unfinished: self.unfinished.clone(),
         }
     }
 

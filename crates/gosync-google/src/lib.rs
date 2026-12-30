@@ -8,6 +8,7 @@ mod brake;
 mod door;
 mod drive;
 mod text;
+mod unfinished;
 
 pub use auth::{sign_in, sign_in_with, Account, ClientKey, SignInError};
 pub use brake::{Brake, Limits};

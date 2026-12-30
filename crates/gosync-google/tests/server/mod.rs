@@ -62,6 +62,14 @@ pub struct State {
     n: u64,
 }
 
+impl State {
+    /// As if a week had passed.
+    #[allow(dead_code)] // not every test needs it
+    pub fn end_uploads(&mut self) {
+        self.uploads.clear()
+    }
+}
+
 #[derive(Clone)]
 pub struct Server {
     pub drive: Fake,
