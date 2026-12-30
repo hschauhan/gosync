@@ -9,6 +9,8 @@ use gosync_core::remote::{Changes, Remote, RemoteFile, Result, Transfer};
 use gosync_google::{About, Google};
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 /// The engine works with one type. This one can be either of the two.
 pub enum Drive {
@@ -30,6 +32,64 @@ impl Drive {
                 limit: Some(1_000_000),
             }),
             Drive::Google(g) => g.about().ok(),
+        }
+    }
+
+    /// Another connection. `stop` breaks it off, and nothing else does.
+    pub fn another(&self, stop: Arc<AtomicBool>) -> Drive {
+        match self {
+            #[cfg(any(test, feature = "pretend", debug_assertions))]
+            Drive::Demo(f) => Drive::Demo(f.clone()),
+            Drive::Google(g) => {
+                let mut g = g.another(&Transfer::default());
+                g.stop = stop;
+                Drive::Google(Box::new(g))
+            }
+        }
+    }
+
+    /// A part of a file in exactly this version, or `NotFound`.
+    pub fn piece(
+        &mut self,
+        id: &str,
+        md5: &str,
+        from: u64,
+        len: u64,
+    ) -> Result<Vec<u8>> {
+        match self {
+            #[cfg(any(test, feature = "pretend", debug_assertions))]
+            Drive::Demo(f) => {
+                let all = f.version(id, md5)?;
+                let end = (from + len).min(all.len() as u64);
+                Ok(all[from.min(end) as usize..end as usize].to_vec())
+            }
+            Drive::Google(g) => g.piece(id, md5, from, len),
+        }
+    }
+
+    /// The whole file. Goes on after what is in `to`.
+    pub fn version(
+        &mut self,
+        id: &str,
+        md5: &str,
+        to: &mut File,
+        tell: &mut dyn FnMut(u64),
+    ) -> Result<()> {
+        match self {
+            #[cfg(any(test, feature = "pretend", debug_assertions))]
+            Drive::Demo(f) => {
+                use std::io::{Seek, SeekFrom, Write};
+                let all = f.version(id, md5)?;
+                let bad = |e: std::io::Error| {
+                    gosync_core::RemoteError::Other(e.to_string())
+                };
+                let at = to.seek(SeekFrom::End(0)).map_err(bad)?;
+                let at = at.min(all.len() as u64) as usize;
+                to.write_all(&all[at..]).map_err(bad)?;
+                tell(all.len() as u64);
+                Ok(())
+            }
+            Drive::Google(g) => g.version(id, md5, to, tell),
         }
     }
 
