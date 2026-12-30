@@ -211,7 +211,14 @@ impl World {
                 self.tree.change(a.ino, None, &c).unwrap();
                 fh
             }
-            Err(_) => self.tree.create(up, name, 0o644, true).unwrap().1,
+            Err(_) => match self.tree.create(up, name, 0o644, true) {
+                Ok(new) => new.1,
+                // It was deleted here, and just now it came back from Drive.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    return self.save(path, data)
+                }
+                Err(e) => panic!("{path}: {e}"),
+            },
         };
         self.tree.write(fh, 0, data).unwrap();
         self.tree.sync(fh).unwrap();
@@ -766,6 +773,15 @@ fn working_while_it_syncs() {
     }
 }
 
+/// Lets the other thread end.
+struct End<'a>(&'a AtomicBool);
+
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst)
+    }
+}
+
 fn work(seed: u64) {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut below = move |n: usize| {
@@ -798,6 +814,8 @@ fn work(seed: u64) {
                 );
             }
         });
+        // Also after a failure, or nobody would ever see it.
+        let _end = End(&stop);
         for n in 0..25 {
             let files: Vec<String> = mine
                 .iter()
@@ -840,7 +858,6 @@ fn work(seed: u64) {
             }
             std::thread::sleep(Duration::from_micros(below(1500) as u64));
         }
-        stop.store(true, SeqCst);
     });
     for _ in 0..4 {
         w.sync();
