@@ -10,16 +10,17 @@
 #![cfg(unix)]
 
 use crate::drives::Drive;
+use crate::worker::{Row, View, Wake};
 use gosync_core::local::{Mark, OWN_DIR};
-use gosync_core::{Engine, Remote, RemoteError};
+use gosync_core::{Action, Engine, Remote, RemoteError};
 use gosync_folder::opened::Opened;
 use gosync_folder::{serve, Source, Tree};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// Connections that are kept for the next file.
@@ -35,6 +36,29 @@ struct Content {
     /// Breaks off everything. "Stop syncing" does not: files can be opened
     /// then too.
     over: Arc<AtomicBool>,
+    seen: Seen,
+}
+
+/// Where it is told which files arrive. The view knows the tree, so the tree
+/// must not hold the view.
+#[derive(Clone, Default)]
+pub struct Seen(pub Option<(Weak<Mutex<View>>, Wake)>);
+
+impl Seen {
+    fn change(&self, f: impl FnOnce(&mut View)) {
+        let Some((view, wake)) = &self.0 else { return };
+        let Some(view) = view.upgrade() else { return };
+        f(&mut view.lock().unwrap());
+        wake()
+    }
+}
+
+/// A file that was opened, in the words of the engine.
+fn arrival(path: &Path, mark: &Mark) -> Action {
+    Action::Download {
+        id: mark.id.clone(),
+        path: path.to_string_lossy().into(),
+    }
 }
 
 impl Content {
@@ -83,6 +107,24 @@ impl Source for Content {
             Ok(f) => Ok(!f.trashed && f.md5.as_ref() == Some(&mark.md5)),
             Err(RemoteError::NotFound) => Ok(false),
             Err(e) => Err(e),
+        })
+    }
+
+    fn begins(&self, path: &Path, mark: &Mark) -> Arc<AtomicU64> {
+        let moved = Arc::new(AtomicU64::new(0));
+        let row = Row::new(&arrival(path, mark), mark.size, moved.clone());
+        self.seen.change(|v| v.arriving.push(row));
+        moved
+    }
+
+    fn ends(&self, path: &Path, mark: &Mark, here: bool) {
+        let what = arrival(path, mark);
+        self.seen.change(|v| {
+            v.arriving.retain(|r| r.what != what);
+            if here {
+                v.usage.arrived(&path.to_string_lossy(), mark.size);
+                v.log(what)
+            }
         })
     }
 }
@@ -475,12 +517,14 @@ pub enum Trouble {
 /// The folder of one worker.
 pub struct Demand {
     show: Box<dyn Show>,
+    seen: Seen,
     shown: Option<Shown>,
 }
 
 impl Demand {
-    pub fn new(show: Box<dyn Show>) -> Demand {
-        Demand { show, shown: None }
+    pub fn new(show: Box<dyn Show>, seen: Seen) -> Demand {
+        let shown = None;
+        Demand { show, seen, shown }
     }
 
     pub fn ready(&self) -> Result<(), String> {
@@ -560,6 +604,7 @@ impl Demand {
                 first: Mutex::new(engine.remote.another(over.clone())),
                 idle: Mutex::default(),
                 over: over.clone(),
+                seen: self.seen.clone(),
             };
             match Tree::new(&hidden(folder), Box::new(content)) {
                 // Downloads of the last one need a moment to end.
@@ -734,7 +779,7 @@ mod tests {
             let drive = Drive::Demo(self.drive.clone());
             Run {
                 e: Engine::new(drive, &record, &self.folder(), o).unwrap(),
-                d: Demand::new(Box::new(pretend::Nothing)),
+                d: Demand::new(Box::new(pretend::Nothing), Seen::default()),
                 folder: self.folder(),
             }
         }

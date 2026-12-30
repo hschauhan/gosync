@@ -227,7 +227,7 @@ impl Control {
                     let v = w.view();
                     let through = v.traffic.load(Relaxed);
                     c.speed.lock().unwrap().add(Instant::now(), through);
-                    v.progress.is_some()
+                    v.progress.is_some() || !v.arriving.is_empty()
                 });
                 drop(c);
                 std::thread::sleep(Duration::from_secs(1));
@@ -364,7 +364,10 @@ impl Control {
                     }
                     std::thread::sleep(CALM);
                     // Bytes that are on their way do not ring.
-                    let busy = w.is_some_and(|w| w.view().progress.is_some());
+                    let busy = w.is_some_and(|w| {
+                        let v = w.view();
+                        v.progress.is_some() || !v.arriving.is_empty()
+                    });
                     let most = if busy { CALM * 2 } else { IDLE };
                     bell.wait(&mut rung, most)
                 }
@@ -849,6 +852,7 @@ impl Control {
                 .progress
                 .iter()
                 .flat_map(|s| &s.rows)
+                .chain(&v.arriving)
                 .filter(|r| !r.path.is_empty())
                 .map(|r| Transfer {
                     what: r.doing().into(),

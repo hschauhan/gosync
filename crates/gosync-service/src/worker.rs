@@ -4,7 +4,7 @@
 //! Runs the sync engine on its own thread and tells the window about it.
 
 #[cfg(unix)]
-use crate::demand::{Demand, Trouble};
+use crate::demand::{Demand, Seen, Trouble};
 #[cfg(any(test, feature = "pretend", debug_assertions))]
 use crate::demo::{self, DemoOp};
 use crate::drives::Drive;
@@ -378,6 +378,8 @@ pub struct View {
     pub error: String,
     /// The newest first.
     pub events: VecDeque<Event>,
+    /// Files on demand that are being downloaded, beside the pass.
+    pub arriving: Vec<Row>,
     /// All events so far, also those that are no longer in the list.
     pub logged: usize,
     /// The last notification, and how many there were. A front end on a
@@ -498,11 +500,22 @@ impl View {
             .progress
             .iter()
             .flat_map(|s| &s.rows)
+            .chain(&self.arriving)
             .filter(|r| r.icon == Icon::Down)
         {
             u.arrived(&r.path, r.moved())
         }
         u
+    }
+
+    /// Adds a line under "Recent activity".
+    pub(crate) fn log(&mut self, what: Action) {
+        if describe(&what).is_some() {
+            let at = Instant::now();
+            self.events.push_front(Event { what, at });
+            self.events.truncate(200);
+            self.logged += 1;
+        }
     }
 
     /// Puts what the user chose into the settings.
@@ -555,6 +568,9 @@ pub fn describe(a: &Action) -> Option<(Icon, &'static str, &str)> {
         }
         SetAside { path } => {
             (Icon::Trash, "Replaced by the version from Drive", path)
+        }
+        Free { path } => {
+            (Icon::Check, "Freed up space, only on Drive now", path)
         }
         KeepBoth { path } => {
             (Icon::Warn, "Changed on both sides, kept both", path)
@@ -1037,7 +1053,10 @@ impl Loop {
         // Looking at very many files takes a while, so there is a rest between.
         let (mut ears, mut rested) = (Ears::default(), Instant::now());
         #[cfg(unix)]
-        let mut demand = Demand::new(show());
+        let mut demand = {
+            let view = Arc::downgrade(&self.view);
+            Demand::new(show(), Seen(Some((view, self.wake.clone()))))
+        };
         // When files were last freed by itself.
         let mut freed: Option<Instant> = None;
         loop {
@@ -1529,16 +1548,6 @@ impl Loop {
         }
         let (view, wake) = (self.view.clone(), self.wake.clone());
         let (halt, waiting) = (self.halt.clone(), self.waiting.clone());
-        let log = |v: &mut View, a: Action| {
-            if describe(&a).is_some() {
-                v.events.push_front(Event {
-                    what: a,
-                    at: Instant::now(),
-                });
-                v.events.truncate(200);
-                v.logged += 1;
-            }
-        };
         // How many steps are under "Recent activity" already. The rest is added
         // after the pass.
         let logged = Arc::new(AtomicU64::new(0));
@@ -1560,7 +1569,7 @@ impl Loop {
                             .map_or(0, |r| r.size);
                         v.usage.arrived(path, size);
                     }
-                    log(&mut v, a.clone())
+                    v.log(a.clone())
                 }
                 let mut rows: Vec<Row> = p
                     .active
@@ -1627,7 +1636,7 @@ impl Loop {
             match result {
                 Ok(r) => {
                     for a in r.done.iter().skip(logged.load(Relaxed) as usize) {
-                        log(v, a.clone())
+                        v.log(a.clone())
                     }
                     let conflicts = r
                         .done
@@ -1902,14 +1911,22 @@ mod tests {
             u.files() - u.here.iter().sum::<u64>()
         };
         assert_eq!(away(), 0);
+        // The newest line under "Recent activity".
+        let last = || {
+            let v = w.view();
+            let (_, what, path) = describe(&v.events[0].what).unwrap();
+            format!("{what}: {path}")
+        };
+        let freed = "Freed up space, only on Drive now: one.txt";
         run("free", "one.txt");
-        assert_eq!(away(), 7);
+        assert_eq!((away(), &*last()), (7, freed));
         w.send(Cmd::Every(5));
         let before = w.view().synced_at;
         until(&w, "another pass", |v| idle(v) && v.synced_at != before);
         assert_eq!(away(), 7);
         run("fetch", "one.txt");
-        assert_eq!(away(), 0);
+        assert_eq!((away(), &*last()), (0, "Downloaded: one.txt"));
+        assert!(w.view().arriving.is_empty());
         let on_its_way = |v: &View| {
             let rows = v.progress.iter().flat_map(|s| &s.rows);
             rows.into_iter().any(|r| r.path == "large.bin")
@@ -1935,6 +1952,20 @@ mod tests {
             assert!(w.view().kept_paths.contains("two.txt"));
             run("free", "one.txt");
             assert!(!hidden.join("one.txt").exists());
+            assert_eq!(last(), freed);
+            // Opened in the meantime, as by any program.
+            let tree = w.view().tree.get().unwrap();
+            let one = std::path::Path::new("one.txt");
+            let row = std::cell::Cell::new(false);
+            let look = |_, _| {
+                let v = w.view();
+                row.set(row.get() || v.arriving.iter().any(|r| r.size == 7));
+                true
+            };
+            tree.fetch(one, &look).unwrap();
+            assert!(row.get(), "nobody sees that it is on its way");
+            assert_eq!(last(), "Downloaded: one.txt");
+            assert!(on_its_way(&w.view()), "the upload still goes on");
             until(&w, "it is there", |_| {
                 drive.d().tree().contains_key("large.bin")
             });

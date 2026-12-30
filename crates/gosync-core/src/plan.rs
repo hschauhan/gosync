@@ -49,6 +49,9 @@ pub enum Action {
     /// Moves the local version to `.gosync/trash`, to make room for the one
     /// from Drive.
     SetAside { path: String },
+    /// Files on demand: the space of a file was freed. This is only told, never
+    /// planned.
+    Free { path: String },
 }
 
 impl Action {

@@ -882,6 +882,26 @@ impl Tree {
 
     /// Gets the whole file and puts it in the place of its mark.
     fn get(&self, way: &Way) -> io::Result<Arc<File>> {
+        let me = Who::Mark(way.mark.clone());
+        let path = {
+            let nodes = self.0.nodes.lock().unwrap();
+            let mut all = nodes.all.values().filter(|n| n.who == me);
+            all.find_map(|n| n.path.clone()).unwrap_or_default()
+        };
+        let source = &self.0.source;
+        let moved = source.begins(&path, &way.mark);
+        let done = self.get_and_place(way, &moved);
+        let here = done.as_ref().is_ok_and(|d| d.1);
+        source.ends(&path, &way.mark, here);
+        done.map(|d| d.0)
+    }
+
+    /// The file, and whether its mark was still there.
+    fn get_and_place(
+        &self,
+        way: &Way,
+        moved: &AtomicU64,
+    ) -> io::Result<(Arc<File>, bool)> {
         let mark = &way.mark;
         let parts = self.0.root.join(OWN_DIR).join("open");
         let part = parts.join(part_name(&mark.id, &mark.md5));
@@ -907,7 +927,12 @@ impl Tree {
             way.goes_on()
         }
         if have < mark.size {
-            self.0.source.whole(mark, &mut f, &|n| way.arrived(n))?
+            moved.store(have, Relaxed);
+            let tell = |n| {
+                moved.store(n, Relaxed);
+                way.arrived(n)
+            };
+            self.0.source.whole(mark, &mut f, &tell)?
         }
         f.set_modified(time(
             mark.modified_ms.div_euclid(1000),
@@ -919,11 +944,12 @@ impl Tree {
             return err(libc::EIO);
         }
         let f = Arc::new(f);
-        if !self.place(&part, mark, &f)? {
+        let here = self.place(&part, mark, &f)?;
+        if !here {
             // Whoever reads it can go on until they close it.
             fs::remove_file(&part)?
         }
-        Ok(f)
+        Ok((f, here))
     }
 
     /// Puts a file in the place of its mark, wherever that is now. False if

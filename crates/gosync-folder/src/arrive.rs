@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,6 +48,15 @@ pub trait Source: Send + Sync {
     /// Whether the file is on Drive now, in exactly this version and not in
     /// the trash. An error if that cannot be found out.
     fn safe(&self, mark: &Mark) -> io::Result<bool>;
+
+    /// A whole file is on its way now. How much of it is here is written into
+    /// what this returns.
+    fn begins(&self, _path: &Path, _mark: &Mark) -> Arc<AtomicU64> {
+        Default::default()
+    }
+
+    /// The end of that. `here`: it is in its place.
+    fn ends(&self, _path: &Path, _mark: &Mark, _here: bool) {}
 }
 
 /// An error that can be told to several programs.

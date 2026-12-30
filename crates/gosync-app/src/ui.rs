@@ -702,16 +702,19 @@ impl Gui {
     /// The first page.
     fn status(&mut self, ui: &mut Ui) {
         let p = pal(ui);
-        let (step, traffic) = {
+        // Of the pass, and files on demand that somebody has opened.
+        let (rows, traffic) = {
             let v = self.w().view();
-            (v.progress.clone(), v.traffic.load(Relaxed))
+            let of_pass = v.progress.iter().flat_map(|s| s.rows.clone());
+            let rows: Vec<_> = of_pass.chain(v.arriving.clone()).collect();
+            (rows, v.traffic.load(Relaxed))
         };
-        if let Some(s) = &step {
+        if !rows.is_empty() {
             let now = Instant::now();
             self.speed.add(now, traffic);
             self.speeds
-                .retain(|path, _| s.rows.iter().any(|r| r.path == *path));
-            for r in &s.rows {
+                .retain(|path, _| rows.iter().any(|r| r.path == *path));
+            for r in &rows {
                 self.speeds
                     .entry(r.path.clone())
                     .or_default()
@@ -826,14 +829,14 @@ impl Gui {
         card(ui, |ui| {
             heading(ui, "Recent activity");
             let v = self.w().view();
-            if v.events.is_empty() && step.is_none() {
+            if v.events.is_empty() && rows.is_empty() {
                 dim(
                     ui,
                     "Files that are copied, moved or deleted show up here.",
                 );
             }
             ui.spacing_mut().item_spacing.y = 7.0;
-            if v.events.is_empty() && step.is_none() {
+            if v.events.is_empty() && rows.is_empty() {
                 return;
             }
             // Always the same size, however much happens. What is on its way
@@ -841,7 +844,7 @@ impl Gui {
             let high = activity_height(ui.ctx().content_rect().height());
             ui.allocate_ui(vec2(ui.available_width(), high), |ui| {
                 ui.set_min_height(high);
-                for r in step.iter().flat_map(|s| &s.rows) {
+                for r in &rows {
                     current_row(ui, r, self.speeds.get(&r.path))
                 }
                 ScrollArea::vertical()
