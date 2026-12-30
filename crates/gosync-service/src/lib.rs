@@ -22,6 +22,8 @@ pub mod demand;
 pub mod demo;
 mod drives;
 #[cfg(unix)]
+mod emblems;
+#[cfg(unix)]
 pub mod files;
 #[cfg(unix)]
 pub mod link;

@@ -88,6 +88,18 @@ files() {
     done
     install -d "$p/share/icons/hicolor/scalable/apps"
     install -m 644 assets/gosync.svg "$p/share/icons/hicolor/scalable/apps/"
+    # What the file managers draw on the icons.
+    for e in cloud keep; do
+        e=emblem-gosync-$e
+        for s in 16 24 32 48 64; do
+            d="$p/share/icons/hicolor/${s}x$s/emblems"
+            install -d "$d"
+            install -m 644 "assets/emblems/$e-$s.png" "$d/$e.png"
+        done
+        d="$p/share/icons/hicolor/scalable/emblems"
+        install -d "$d"
+        install -m 644 "assets/emblems/$e.svg" "$d/"
+    done
 }
 
 # The oldest glibc that has all GoSync needs.
@@ -258,6 +270,7 @@ Recommends: xdg-utils"
         more="/usr/bin/gosync-window
 /usr/share/applications/gosync.desktop
 /usr/share/icons/hicolor/*/apps/gosync.*
+/usr/share/icons/hicolor/*/emblems/emblem-gosync-*
 /usr/$lib/gosync
 /usr/$lib/thunarx-3/gosync-menu.so
 /usr/$lib/nautilus/extensions-4/gosync-menu.so

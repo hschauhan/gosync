@@ -20,7 +20,7 @@ use std::os::unix::fs::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The number of the top folder.
@@ -136,6 +136,20 @@ struct Handle {
     way: Option<Arc<Way>>,
 }
 
+/// Hears that a folder was looked into, or that a file came or went.
+type News = Box<dyn Fn() + Send + Sync>;
+
+/// So many folders are remembered: about what is on the screen.
+const LISTED: usize = 8;
+
+/// Whether files are on this computer. Both for a folder that has some of each,
+/// none for an empty one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Near {
+    pub here: bool,
+    pub away: bool,
+}
+
 struct Inner {
     root: PathBuf,
     source: Box<dyn Source>,
@@ -149,6 +163,9 @@ struct Inner {
     /// See `free_nothing`.
     no_free: AtomicBool,
     opened: Mutex<Opened>,
+    /// The folders that programs looked into last, the newest first.
+    listed: Mutex<VecDeque<PathBuf>>,
+    news: OnceLock<News>,
     /// Only one program may show this folder.
     _only: File,
 }
@@ -156,6 +173,16 @@ struct Inner {
 /// The shown folder.
 #[derive(Clone)]
 pub struct Tree(Arc<Inner>);
+
+/// The same, but it does not keep the folder from ending.
+#[derive(Clone, Default)]
+pub struct WeakTree(Weak<Inner>);
+
+impl WeakTree {
+    pub fn get(&self) -> Option<Tree> {
+        self.0.upgrade().map(Tree)
+    }
+}
 
 fn err<T>(code: i32) -> io::Result<T> {
     Err(io::Error::from_raw_os_error(code))
@@ -192,6 +219,16 @@ fn no_trash(path: &Path) -> io::Result<()> {
         return err(libc::EPERM);
     }
     Ok(())
+}
+
+impl Near {
+    fn add(&mut self, at: &Path, kind: fs::FileType) {
+        if kind.is_file() {
+            self.here = true
+        } else if kind.is_symlink() && Mark::read(at).is_some() {
+            self.away = true
+        }
+    }
 }
 
 fn who(m: &Metadata) -> Who {
@@ -369,6 +406,8 @@ impl Tree {
                 root.join(OWN_DIR).join("opened"),
                 today(),
             )),
+            listed: Mutex::default(),
+            news: OnceLock::new(),
             _only: only,
         })))
     }
@@ -498,6 +537,99 @@ impl Tree {
             .is_ok_and(|(w, _)| matches!(w, Who::Mark(_)))
     }
 
+    pub fn weak(&self) -> WeakTree {
+        WeakTree(Arc::downgrade(&self.0))
+    }
+
+    /// Who hears about news. Only the first one counts.
+    pub fn on_news(&self, tell: News) {
+        let _ = self.0.news.set(tell);
+    }
+
+    fn news(&self) {
+        if let Some(tell) = self.0.news.get() {
+            tell()
+        }
+    }
+
+    /// The folders that programs looked into last, the newest first.
+    pub fn listed(&self) -> Vec<PathBuf> {
+        self.0.listed.lock().unwrap().iter().cloned().collect()
+    }
+
+    fn note_list(&self, path: &Path) {
+        let mut all = self.0.listed.lock().unwrap();
+        let known = all.iter().position(|p| p == path);
+        if known == Some(0) {
+            return;
+        }
+        if let Some(i) = known {
+            all.remove(i);
+        }
+        all.push_front(path.into());
+        all.truncate(LISTED);
+        drop(all);
+        self.news()
+    }
+
+    /// What is in this folder, and whether that is on this computer. It looks
+    /// at `most` files, and leaves out what it did not get to.
+    pub fn near(
+        &self,
+        dir: &Path,
+        most: &mut usize,
+    ) -> io::Result<Vec<(OsString, Near)>> {
+        let mut out = vec![];
+        for e in fs::read_dir(self.full(dir))? {
+            let e = e?;
+            let (name, kind) = (e.file_name(), e.file_type()?);
+            if dir == Path::new("") && name == OWN_DIR {
+                continue;
+            }
+            let mut near = Near::default();
+            let whole = if kind.is_dir() {
+                self.look(e.path(), &mut near, most)?
+            } else {
+                *most = most.saturating_sub(1);
+                near.add(&e.path(), kind);
+                true
+            };
+            if whole {
+                out.push((name, near))
+            }
+        }
+        Ok(out)
+    }
+
+    /// False: there is too much in it.
+    fn look(
+        &self,
+        dir: PathBuf,
+        near: &mut Near,
+        most: &mut usize,
+    ) -> io::Result<bool> {
+        let mut todo = vec![dir];
+        while let Some(dir) = todo.pop() {
+            for e in fs::read_dir(dir)? {
+                if near.here && near.away {
+                    return Ok(true);
+                }
+                if *most == 0 {
+                    return Ok(false);
+                }
+                *most -= 1;
+                let e = e?;
+                let kind = e.file_type()?;
+                if kind.is_dir() {
+                    todo.push(e.path())
+                } else {
+                    near.add(&e.path(), kind)
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// The names in a folder. A number is only for those that have one.
     pub fn list(&self, ino: u64) -> io::Result<Vec<(OsString, What)>> {
         let path = self.path(ino)?;
@@ -518,6 +650,7 @@ impl Tree {
             };
             out.push((name, what))
         }
+        self.note_list(&path);
         Ok(out)
     }
 
@@ -824,6 +957,7 @@ impl Tree {
                 *f = Some(file.clone())
             }
         }
+        self.news();
         Ok(true)
     }
 
@@ -935,6 +1069,7 @@ impl Tree {
         if let Some(ino) = nodes.by_path.get(path).copied() {
             nodes.all.get_mut(&ino).unwrap().who = Who::Mark(mark.clone())
         }
+        self.news();
         Ok(Freed::Yes(mark.size))
     }
 
@@ -1068,7 +1203,9 @@ impl Tree {
                 let mode = fs::Permissions::from_mode(mode & 0o777);
                 fs::set_permissions(&full, mode)?
             }
-            if c.accessed.is_some() || c.modified.is_some() {
+            // Only the time of the last use: nobody needs that, and the file
+            // would count as changed today.
+            if c.modified.is_some() {
                 set_times(&full, c.accessed, c.modified)?
             }
         }

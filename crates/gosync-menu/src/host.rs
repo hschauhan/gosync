@@ -4,8 +4,11 @@
 //! What the file manager sees: a type that provides menu entries.
 
 use crate::ask;
+use crate::emblem::{self, Emblems};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::os::unix::ffi::OsStrExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
@@ -85,6 +88,140 @@ struct Host {
         u32,
     ) -> GType,
     implement: unsafe extern "C" fn(GType, GType, *const InterfaceInfo),
+}
+
+/// What the desktop has noted about files, from GIO.
+struct Notes {
+    file: unsafe extern "C" fn(*const c_char) -> Ptr,
+    query:
+        unsafe extern "C" fn(Ptr, *const c_char, c_int, Ptr, *mut Ptr) -> Ptr,
+    list: unsafe extern "C" fn(Ptr, *const c_char) -> *const *const c_char,
+    set: unsafe extern "C" fn(
+        Ptr,
+        *const c_char,
+        c_int,
+        *const c_void,
+        c_int,
+        Ptr,
+        *mut Ptr,
+    ) -> c_int,
+    unref: unsafe extern "C" fn(Ptr),
+}
+
+/// The emblems of a file. The first one is drawn at the lower right.
+const EMBLEMS: &CStr = c"metadata::emblems";
+/// On the synced folder: there may be emblems of ours in it.
+const OURS: &CStr = c"metadata::gosync-emblems";
+const PREFIX: &str = "emblem-gosync-";
+
+/// GFileAttributeType
+const INVALID: c_int = 0;
+const STRINGV: c_int = 9;
+/// Of links, not of what they lead to.
+const NOFOLLOW: c_int = 1;
+
+impl Notes {
+    fn new() -> Option<Notes> {
+        // SAFETY: the types are those in the header files of GIO.
+        unsafe {
+            Some(Notes {
+                file: find("g_file_new_for_path")?,
+                query: find("g_file_query_info")?,
+                list: find("g_file_info_get_attribute_stringv")?,
+                set: find("g_file_set_attribute")?,
+                unref: find("g_object_unref")?,
+            })
+        }
+    }
+
+    /// Does something with a file object.
+    fn with<T>(&self, path: &Path, work: impl FnOnce(Ptr) -> T) -> Option<T> {
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: the object lives until it is given back.
+        unsafe {
+            let file = (self.file)(path.as_ptr());
+            let done = work(file);
+            (self.unref)(file);
+            Some(done)
+        }
+    }
+
+    /// None if the file is not there.
+    fn read(&self, path: &Path, what: &CStr) -> Option<Vec<CString>> {
+        // SAFETY: the texts are copied before their owner goes. Without a place
+        // for an error, GIO makes none.
+        let read = |file| unsafe {
+            let info = (self.query)(
+                file,
+                what.as_ptr(),
+                NOFOLLOW,
+                null_mut(),
+                null_mut(),
+            );
+            if info.is_null() {
+                return None;
+            }
+            let (mut out, mut at) = (vec![], (self.list)(info, what.as_ptr()));
+            while !at.is_null() && !(*at).is_null() {
+                out.push(CStr::from_ptr(*at).to_owned());
+                at = at.add(1)
+            }
+            (self.unref)(info);
+            Some(out)
+        };
+        self.with(path, read)?
+    }
+
+    fn write(&self, path: &Path, what: &CStr, all: &[CString]) -> bool {
+        let mut list: Vec<_> = all.iter().map(|t| t.as_ptr()).collect();
+        list.push(null());
+        let (kind, value) = if all.is_empty() {
+            (INVALID, null())
+        } else {
+            (STRINGV, list.as_ptr().cast())
+        };
+        // SAFETY: GIO copies the list.
+        let write = |file| unsafe {
+            let none = null_mut();
+            let what = what.as_ptr();
+            (self.set)(file, what, kind, value, NOFOLLOW, none, null_mut())
+        };
+        self.with(path, write).is_some_and(|ok| ok != 0)
+    }
+}
+
+/// With ours in front, and those of the user behind it.
+fn merge(old: &[CString], emblem: &str) -> Vec<CString> {
+    let name = CString::new(format!("{PREFIX}{emblem}")).ok();
+    let ours = name.filter(|_| !emblem.is_empty());
+    let users = old
+        .iter()
+        .filter(|e| !e.to_bytes().starts_with(PREFIX.as_bytes()));
+    ours.into_iter().chain(users.cloned()).collect()
+}
+
+impl Emblems for Notes {
+    fn set(&self, path: &Path, emblem: &str) -> bool {
+        let Some(old) = self.read(path, EMBLEMS) else {
+            return false;
+        };
+        let new = merge(&old, emblem);
+        new != old && self.write(path, EMBLEMS, &new)
+    }
+
+    fn begin(&self, root: &Path) {
+        if self.read(root, OURS).is_some_and(|o| o.is_empty()) {
+            self.write(root, OURS, &[c"1".into()]);
+        }
+    }
+
+    fn end(&self, root: &Path) -> bool {
+        let ours = self.read(root, OURS).is_some_and(|o| !o.is_empty());
+        if ours {
+            self.write(root, OURS, &[]);
+        }
+        ours
+    }
 }
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
@@ -299,9 +436,18 @@ unsafe fn menu_for(mut l: *mut List) -> *mut List {
 
 unsafe fn begin(who: &str) {
     let _ = catch_unwind(|| {
-        if let Some(h) = HOST.get_or_init(|| Host::new(who)) {
-            h.register()
+        if TYPE.load(Relaxed) != 0 {
+            return;
         }
+        let Some(h) = HOST.get_or_init(|| Host::new(who)) else {
+            return;
+        };
+        h.register();
+        std::thread::spawn(|| {
+            if let Some(n) = Notes::new() {
+                emblem::follow(&n)
+            }
+        });
     });
 }
 
@@ -356,4 +502,22 @@ pub unsafe extern "C" fn nautilus_module_list_types(
     n: *mut c_int,
 ) {
     types(list, n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_emblems_of_the_user() {
+        let list = |all: &[&str]| -> Vec<CString> {
+            all.iter().map(|t| CString::new(*t).unwrap()).collect()
+        };
+        let mine = list(&["emblem-favorite", "emblem-gosync-cloud"]);
+        assert_eq!(merge(&mine, ""), list(&["emblem-favorite"]));
+        let tick = ["emblem-gosync-keep", "emblem-favorite"];
+        assert_eq!(merge(&mine, "keep"), list(&tick));
+        assert_eq!(merge(&[], "cloud"), list(&["emblem-gosync-cloud"]));
+        assert!(merge(&[], "").is_empty());
+    }
 }

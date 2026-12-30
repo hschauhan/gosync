@@ -166,6 +166,46 @@ fn world() -> World {
     w
 }
 
+/// A file manager that is busy for longer than others may be: it still hears
+/// about every file.
+#[test]
+#[ignore = "needs a computer that may show a folder"]
+fn a_slow_file_manager_hears_everything() {
+    use std::io::{BufRead, BufReader};
+    let mut w = world();
+    w.start();
+    until(&w, "the first sync", || w.status()["state"] == "idle");
+    ask(&w, &["on-demand", "on"]);
+    shown(&w);
+    // Much more than fits on the way between two programs.
+    fs::create_dir(w.at("names")).unwrap();
+    let names: std::collections::BTreeSet<_> =
+        (0..3000).map(|i| format!("{i:0200}")).collect();
+    for n in &names {
+        fs::write(w.at("names").join(n), "").unwrap()
+    }
+    let to = std::os::unix::net::UnixStream::connect(crate::link::socket(&w.e))
+        .unwrap();
+    to.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    (&to).write_all(b"{\"do\": [\"emblems\"]}\n").unwrap();
+    assert_eq!(fs::read_dir(w.at("names")).unwrap().count(), 3000);
+    // A limit of 5 seconds ends it after 10: once with half a line sent, and
+    // once more.
+    std::thread::sleep(Duration::from_secs(14));
+    let (mut heard, mut lines) = (
+        std::collections::BTreeSet::new(),
+        BufReader::new(&to).lines(),
+    );
+    while !names.is_subset(&heard) {
+        let line = lines.next().expect("gosyncd hung up").unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if v["dir"] == serde_json::json!(w.at("names")) {
+            let files = v["files"].as_object().unwrap();
+            heard.extend(files.keys().cloned())
+        }
+    }
+}
+
 #[test]
 #[ignore]
 fn a_day_with_files_on_demand() {

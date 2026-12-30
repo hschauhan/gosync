@@ -5,6 +5,7 @@
 
 use crate::autostart;
 use crate::daemon::{Daemon, CALM};
+use crate::emblems::Emblems;
 use crate::files;
 use crate::link::{read, socket, PROTOCOL};
 use crate::mirror::Teller;
@@ -284,6 +285,7 @@ impl Control {
             let d = &self.daemon;
             match &words[..] {
                 ["watch"] => return self.watch(tell),
+                ["emblems"] => return self.emblems(from, &s, &tell),
                 ["view"] => return self.window(from, &s, &tell),
                 // From here on, the socket belongs to the sign-in.
                 ["login"] => {
@@ -303,6 +305,40 @@ impl Control {
             }
             d.bell.ring()
         }
+        Ok(())
+    }
+
+    /// Tells a file manager what is on this computer, until it closes.
+    fn emblems(
+        &self,
+        mut from: BufReader<UnixStream>,
+        s: &UnixStream,
+        tell: &(dyn Fn(Value) -> io::Result<()> + Sync),
+    ) -> io::Result<()> {
+        // It takes its time with a large folder. Only this thread waits.
+        s.set_write_timeout(None)?;
+        let (gone, bell) = (AtomicBool::new(false), &self.daemon.bell);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                let (mut teller, mut rung) = (Emblems::default(), u64::MAX);
+                while !gone.load(Relaxed) && !self.stop.load(Relaxed) {
+                    let begin = Instant::now();
+                    let news = self.handle().map(|w| teller.news(&w));
+                    let mut news = news.into_iter().flatten();
+                    if news.any(|v| tell(v).is_err()) {
+                        break;
+                    }
+                    // Never more than a small part of the processor.
+                    std::thread::sleep(CALM.max(begin.elapsed() * 10));
+                    bell.wait(&mut rung, IDLE)
+                }
+                let _ = s.shutdown(Shutdown::Both);
+            });
+            // It says nothing more. This ends when it goes away.
+            while let Ok(Some(_)) = read(&mut from) {}
+            gone.store(true, Relaxed);
+            bell.ring()
+        });
         Ok(())
     }
 
