@@ -745,3 +745,51 @@ fn lock_files_of_programs_are_not_sent() {
     sync(&w);
     assert!(names.iter().all(|n| !w.at(n).exists()));
 }
+
+/// A folder is deleted here, and a file gets its name, or the other way round.
+/// Those are two things, and both are kept.
+#[test]
+fn something_else_gets_the_name() {
+    let w = world();
+    fs::remove_dir_all(w.at("dir")).unwrap();
+    w.write("dir", "a file");
+    fs::remove_file(w.at("a.txt")).unwrap();
+    w.write("a.txt/new", "in a folder");
+    for _ in 0..3 {
+        sync(&w);
+    }
+    let there = w.drive.d().tree();
+    assert_eq!(w.paths(), there.keys().cloned().collect::<Vec<_>>());
+    for text in ["aaa", "bbb", "ccc", "a file", "in a folder"] {
+        let is = |d: &Option<String>| d.as_deref() == Some(text);
+        assert!(there.values().any(is), "{text}: {there:?}");
+    }
+    assert_eq!(w.drive.d().trashed(), 0);
+}
+
+/// Some programs save like this. It is an edit, and never a second file.
+#[test]
+fn deleted_and_written_again() {
+    let w = world();
+    open(&w, "a.txt");
+    sync(&w);
+    let (id, file) = (w.id("a.txt"), w.at("a.txt"));
+    fs::remove_file(&file).unwrap();
+    let mut e = engine(&w);
+    let mut new = Some(file);
+    // At the first step of the sync that brings it back.
+    e.crash = Some(Box::new(move || {
+        if let Some(f) = new.take() {
+            fs::write(f, "written again").unwrap()
+        }
+        false
+    }));
+    e.sync().unwrap();
+    drop(e);
+    sync(&w);
+    assert_eq!(w.paths(), ["a.txt", "b.txt", "dir", "dir/c.txt", "empty"]);
+    assert_eq!(w.id("a.txt"), id);
+    assert_eq!(w.read("a.txt"), "written again");
+    let d = w.drive.d();
+    assert_eq!(d.tree()["a.txt"].as_deref(), Some("written again"));
+}
