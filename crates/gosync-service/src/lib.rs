@@ -31,6 +31,8 @@ pub mod master;
 pub mod mirror;
 pub mod place;
 pub mod questions;
+#[cfg(all(test, unix))]
+mod real;
 #[cfg(debug_assertions)]
 pub mod scene;
 #[cfg(test)]
