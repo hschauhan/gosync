@@ -528,3 +528,77 @@ fn marks_are_on_the_disk_before_the_record() {
     assert!(mark(&w, "dir/new.txt").is_some());
     ON_DISK.with_borrow(|all| assert!(all.contains(&w.at("dir"))));
 }
+
+/// "Always keep" for a file and for a folder, also for what comes later.
+#[test]
+fn what_is_kept_comes_here() {
+    let w = world();
+    let (a, dir) = (w.id("a.txt"), w.id("dir"));
+    let sync = |keep: &[&String]| {
+        let mut e = engine(&w);
+        e.options.keep = keep.iter().map(|k| k.to_string()).collect();
+        let r = e.sync().unwrap();
+        assert!(r.failed.is_empty(), "{r:?}");
+    };
+    sync(&[&a, &dir]);
+    let here = |p: &str| mark(&w, p).is_none() && w.at(p).exists();
+    assert!(here("a.txt") && here("dir/c.txt") && !here("b.txt"));
+    let sub = w.drive.d().mkdir(&dir, "sub");
+    w.drive.d().add(&sub, "new.txt", "new");
+    w.drive.d().add("root", "other.txt", "other");
+    sync(&[&a, &dir]);
+    assert!(here("dir/sub/new.txt") && !here("other.txt"));
+    assert_eq!(fs::read(w.at("dir/sub/new.txt")).unwrap(), b"new");
+    // Moved into it here.
+    fs::rename(w.at("b.txt"), w.at("dir/b.txt")).unwrap();
+    sync(&[&a, &dir]);
+    sync(&[&a, &dir]);
+    assert!(here("dir/b.txt"));
+    // Nothing goes away because that has ended.
+    let before = traffic(&w);
+    sync(&[]);
+    assert!(here("a.txt") && here("dir/b.txt") && here("dir/c.txt"));
+    assert_eq!(traffic(&w), before);
+}
+
+/// With "Download only", a new copy of a mark stays a mark. But not if there
+/// should not be any.
+#[test]
+fn switching_it_off_brings_every_new_mark() {
+    let w = world();
+    let m = mark(&w, "a.txt").unwrap();
+    m.write(&w.at("copy.txt")).unwrap();
+    let mut e = engine(&w);
+    (e.options.mode, e.options.on_demand) = (Mode::DownloadOnly, false);
+    e.options.shown = true;
+    let writes = traffic(&w).0;
+    for _ in 0..2 {
+        let r = e.sync().unwrap();
+        assert!(r.failed.is_empty(), "{r:?}");
+    }
+    for (p, _) in w.tree() {
+        assert!(mark(&w, &p).is_none(), "{p}")
+    }
+    assert_eq!(fs::read(w.at("copy.txt")).unwrap(), b"aaa");
+    assert_eq!(traffic(&w).0, writes, "nothing is sent");
+}
+
+/// While marks are being replaced, the folder is still shown.
+#[test]
+fn takes_turns_until_it_is_over() {
+    let w = world();
+    let turn = Turn::take(&w.folder()).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut e = engine(&w);
+            (e.options.on_demand, e.options.shown) = (false, true);
+            e.sync().unwrap();
+            done.store(true, SeqCst)
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!done.load(SeqCst) && mark(&w, "a.txt").is_some());
+        drop(turn)
+    });
+    assert!(mark(&w, "a.txt").is_none());
+}
