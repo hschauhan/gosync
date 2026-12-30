@@ -133,6 +133,8 @@ pub struct Settings {
     /// Files are downloaded when they are opened. None: an older version has
     /// saved the settings and did not know this. Then the folder decides.
     pub on_demand: Option<bool>,
+    /// Free up space by itself after so many months. 0: never.
+    pub free_after: u32,
     /// Files and folders that are always here nevertheless, by ID.
     pub always_here: HashSet<String>,
     /// The user has chosen folders and pressed Start.
@@ -168,6 +170,7 @@ impl Default for Settings {
             included: HashSet::new(),
             rules: Default::default(),
             on_demand: None,
+            free_after: 0,
             always_here: HashSet::new(),
             ready: false,
             theme: "system".into(),
@@ -175,6 +178,9 @@ impl Default for Settings {
         }
     }
 }
+
+/// After how many months without use a file may be freed. 0: never.
+pub const MONTHS: [u32; 5] = [0, 1, 3, 6, 12];
 
 /// More downloads than this at the same time only annoy Google.
 pub const MOST_LANES: usize = 10;
@@ -239,6 +245,9 @@ impl Env {
             s.folder = self.folder.clone()
         }
         s.every_min = s.every_min.clamp(1, 60);
+        if !MONTHS.contains(&s.free_after) {
+            s.free_after = 0
+        }
         s.lanes = s.lanes.clamp(1, MOST_LANES);
         s
     }

@@ -5,8 +5,8 @@
 #![cfg(unix)]
 
 use crate::demand::KEEP_FREE;
-use crate::words::{count, size, FREE, OFFLINE};
-use crate::worker::{Cmd, Found, Handle, Note};
+use crate::words::{count, months, size, DELETE, FREE, OFFLINE};
+use crate::worker::{Cmd, Found, Handle, Note, Question};
 pub use crate::worker::{Far, Outcome};
 use gosync_core::local::{Mark, OWN_DIR};
 use gosync_folder::tree::Freed;
@@ -18,7 +18,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::channel;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
+
+/// `UNUSED`, but nobody has asked for it just now.
+pub(crate) const AUTO: &str = "auto";
+const UNUSED: &str = "unused";
+/// Does not do it yet, but asks in the window.
+const ASK: &str = "ask-";
 
 /// How often the front end hears how far it is.
 const NEWS: Duration = Duration::from_millis(500);
@@ -181,7 +187,57 @@ fn fetch(w: &Handle, found: &Found, tell: Tell) -> Result<Outcome, String> {
             ),
         },
         skipped,
+        ..Default::default()
     })
+}
+
+/// The files that nobody has opened for so many months, with their sizes.
+fn unused(found: &Found, months: u32) -> Vec<(String, u64, Option<Mark>)> {
+    let all = found.files.iter().flatten().filter(|k| !k.kept);
+    let old = all.filter(|k| {
+        let at = Path::new(&k.path);
+        k.mark.is_some()
+            && found.tree.is_unused(at, months * 30).unwrap_or(false)
+    });
+    old.map(|k| {
+        let size = k.mark.as_ref().map_or(0, |m| m.size);
+        (k.path.clone(), size, k.mark.clone())
+    })
+    .collect()
+}
+
+/// Removes everything that nobody has opened for so many months.
+fn free_unused(w: &Handle, tell: Tell) -> Result<Outcome, String> {
+    let months = w.view().free_after;
+    if months == 0 {
+        return Err("Please say after how many months: gosync free --auto \
+            1, 3, 6 or 12"
+            .into());
+    }
+    let found = known(w, &[String::new()])?;
+    let still = |p: &str| found.tree.is_unused(Path::new(p), months * 30);
+    let done = remove(w, &found, unused(&found, months), &still, tell)?;
+    if done.freed == 0 {
+        return Ok(Outcome {
+            text: format!(
+                "Every file was opened or changed in the last {}, or GoSync \
+                    does not know it yet: it counts since files on demand are \
+                    on.",
+                months_long(months)
+            ),
+            ..Default::default()
+        });
+    }
+    Ok(done)
+}
+
+/// "month", "3 months", "year"
+fn months_long(n: u32) -> String {
+    match n {
+        1 => "month".into(),
+        12 => "year".into(),
+        n => months(n),
+    }
 }
 
 /// Removes what is safe on Drive.
@@ -214,9 +270,23 @@ fn free(w: &Handle, found: &Found, tell: Tell) -> Result<Outcome, String> {
         // There is nothing to gain.
         .filter(|a| a.2.is_none() || a.1 > 0)
         .collect();
+    let mut done = remove(w, found, all, &|_| Ok(true), tell)?;
+    done.skipped.append(&mut skipped);
+    done.skipped.sort();
+    Ok(done)
+}
+
+/// Removes these files. `still`: asked right before each of them.
+fn remove(
+    w: &Handle,
+    found: &Found,
+    all: Vec<(String, u64, Option<Mark>)>,
+    still: &(dyn Fn(&str) -> io::Result<bool> + Sync),
+    tell: Tell,
+) -> Result<Outcome, String> {
     let (files, bytes) = (AtomicUsize::new(0), Mutex::new(0));
     let lanes = w.view().pace.lanes.get();
-    let mut more = each(&all, lanes, tell, |path, mark, go_on| {
+    let skipped = each(&all, lanes, tell, |path, mark, go_on| {
         if !go_on(0) {
             return Ok(());
         }
@@ -224,6 +294,9 @@ fn free(w: &Handle, found: &Found, tell: Tell) -> Result<Outcome, String> {
         let Some(mark) = mark else {
             return no("it is not on Drive yet");
         };
+        if !still(path).unwrap_or(false) {
+            return Ok(());
+        }
         match found.tree.free(Path::new(path), mark) {
             Ok(Freed::Yes(n)) => {
                 files.fetch_add(1, Relaxed);
@@ -243,10 +316,9 @@ fn free(w: &Handle, found: &Found, tell: Tell) -> Result<Outcome, String> {
             Err(e) => Err(reason(&e)),
         }
     })?;
-    skipped.append(&mut more);
-    skipped.sort();
     let n = files.into_inner();
     Ok(Outcome {
+        freed: n,
         text: match n {
             0 => "No space was freed.".into(),
             n => format!(
@@ -256,6 +328,53 @@ fn free(w: &Handle, found: &Found, tell: Tell) -> Result<Outcome, String> {
             ),
         },
         skipped,
+    })
+}
+
+/// Asks the worker to count these, or to delete them on Drive and here.
+fn delete(
+    w: &Handle,
+    paths: &[String],
+    really: bool,
+) -> Result<(usize, u64), String> {
+    let (to, answer) = channel();
+    w.send(Cmd::Delete(paths.to_vec(), really, to));
+    answer
+        .recv_timeout(Duration::from_secs(120))
+        .map_err(|_| "GoSync does not answer.")?
+}
+
+/// What has to be answered with yes before something happens.
+fn question(
+    w: &Handle,
+    how: &str,
+    full: Vec<PathBuf>,
+) -> Result<Question, String> {
+    let folder = w.view().folder.clone();
+    let months = w.view().free_after;
+    let (names, (files, bytes)) = if how == UNUSED {
+        let found = known(w, &[String::new()])?;
+        let all = unused(&found, months);
+        (vec![], (all.len(), all.iter().map(|a| a.1).sum()))
+    } else {
+        let names: Vec<_> = full
+            .iter()
+            .map(|p| below(&folder, p))
+            .collect::<Result<_, _>>()?;
+        if names.is_empty() {
+            return Err("Please name a file or folder.".into());
+        }
+        let sum = delete(w, &names, false)?;
+        (names, sum)
+    };
+    Ok(Question {
+        asked: UNIX_EPOCH.elapsed().map_or(0, |t| t.as_millis() as usize),
+        how: how.into(),
+        paths: full,
+        names,
+        files,
+        bytes,
+        months,
     })
 }
 
@@ -269,12 +388,30 @@ pub fn run(
     let folder = w.view().folder.clone();
     let paths: Vec<PathBuf> = serde_json::from_value(with["paths"].clone())
         .map_err(|e| e.to_string())?;
+    if let Some(how) = how.strip_prefix(ASK) {
+        return Ok(json!(question(w, how, paths)?));
+    }
+    if how == UNUSED || how == AUTO {
+        return Ok(json!(free_unused(w, tell)?));
+    }
     let paths = paths
         .iter()
         .map(|p| below(&folder, p))
         .collect::<Result<Vec<_>, _>>()?;
     if paths.is_empty() {
         return Err("Please name a file or folder.".into());
+    }
+    if how == "delete" {
+        let (files, bytes) = delete(w, &paths, true)?;
+        return Ok(json!(Outcome {
+            text: format!(
+                "Deleted: {} ({}). Google keeps what it had in Drive's trash \
+                    for 30 days.",
+                count(files, "file", "files"),
+                size(bytes)
+            ),
+            ..Default::default()
+        }));
     }
     let found = known(w, &paths)?;
     let ids = || found.files.iter().map(|f| f[0].id.clone()).collect();
@@ -327,12 +464,12 @@ pub struct Entry {
 pub fn menu(w: &Handle, with: &Value) -> Vec<Entry> {
     let paths: Vec<PathBuf> =
         serde_json::from_value(with["paths"].clone()).unwrap_or_default();
-    let (folder, kept) = {
+    let (folder, kept, two_way) = {
         let v = w.view();
         if !v.on_demand || !v.shown {
             return vec![];
         }
-        (v.folder.clone(), v.kept_paths.clone())
+        (v.folder.clone(), v.kept_paths.clone(), v.two_way)
     };
     let paths: Result<Vec<_>, _> =
         paths.iter().map(|p| below(&folder, p)).collect();
@@ -351,13 +488,17 @@ pub fn menu(w: &Handle, with: &Value) -> Vec<Entry> {
         !p.is_empty() && kept.iter().any(up)
     };
     // What is in a folder that is kept can only be changed there.
-    if paths.iter().any(above) {
-        return vec![];
+    let mut all = if paths.iter().any(above) {
+        vec![]
+    } else if paths.iter().all(own) {
+        vec![entry("unkeep", OFFLINE, true)]
+    } else {
+        vec![entry("keep", OFFLINE, false), entry("free", FREE, false)]
+    };
+    if two_way && !paths.iter().any(String::is_empty) {
+        all.push(entry("ask-delete", DELETE, false))
     }
-    if paths.iter().all(own) {
-        return vec![entry("unkeep", OFFLINE, true)];
-    }
-    vec![entry("keep", OFFLINE, false), entry("free", FREE, false)]
+    all
 }
 
 /// The same as `run`, but nobody waits for it: the view tells how far it is.
@@ -370,8 +511,16 @@ pub fn later(
 ) -> Result<(), String> {
     {
         let mut v = w.view();
+        // Whatever comes now, the question was answered.
+        if how == "no" {
+            v.question = None;
+            return Ok(());
+        }
         if v.handling.is_some() {
             return Err("GoSync is still busy with other files.".into());
+        }
+        if how != AUTO {
+            v.question = None
         }
         v.handling = Some((how.clone(), Far::default()));
     }
@@ -389,6 +538,24 @@ pub fn later(
         };
         let done = run(&w, &how, &json!({ "paths": paths }), &tell);
         let done = match done {
+            Ok(q) if how.starts_with(ASK) => {
+                let q = serde_json::from_value::<Question>(q).ok();
+                let mut v = w.view();
+                v.handling = None;
+                if q.as_ref().is_some_and(|q| q.how != UNUSED || q.files > 0) {
+                    v.question = q;
+                    return;
+                }
+                Outcome {
+                    text: format!(
+                        "Every file was opened or changed in the last {}, or \
+                            GoSync does not know it yet: it counts since \
+                            files on demand are on.",
+                        months_long(v.free_after)
+                    ),
+                    ..Default::default()
+                }
+            }
             Ok(d) => serde_json::from_value(d).unwrap_or_default(),
             Err(text) => Outcome {
                 text,
@@ -402,6 +569,10 @@ pub fn later(
         }
         let mut v = w.view();
         v.handling = None;
+        // Nobody waits for this.
+        if how == AUTO && done.freed == 0 {
+            return;
+        }
         if notify {
             let mut text = done.text.clone();
             if let Some((path, why)) = done.skipped.first() {
@@ -444,7 +615,9 @@ pub fn switch(w: &Handle, on: bool) -> Result<String, String> {
             return Ok(
                 "Files on demand are on. New files are downloaded when \
                 you open them.\nFiles that are here stay here. To make room: \
-                gosync free PATH"
+                gosync free PATH, or just delete them.\nFrom now on, \
+                deleting here deletes nothing on Drive. For that: \
+                gosync delete --remote PATH"
                     .into(),
             );
         }

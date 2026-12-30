@@ -900,6 +900,10 @@ pub fn plan(
             && !p.unwanted(path)
             && p.ready(parent(path))
         {
+            // Deleting them later would only bring them back.
+            if keep.is_some() && crate::local::is_lock(path) {
+                continue;
+            }
             files.push(UploadNew { path: path.clone() });
         }
     }

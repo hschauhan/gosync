@@ -5,7 +5,7 @@
 
 use crate::icons::Icon;
 use crate::theme::*;
-use crate::ui::{count, size, FREE, OFFLINE};
+use crate::ui::{count, size, DELETE, FREE, OFFLINE};
 use eframe::egui::{vec2, Color32, Response, Role, Ui, WidgetInfo};
 use gosync_core::Picks;
 pub use gosync_service::tree::*;
@@ -18,6 +18,8 @@ pub struct Offline<'a> {
     pub kept: &'a HashSet<String>,
     /// Something is being downloaded or removed already.
     pub busy: bool,
+    /// Deleting on Drive is offered.
+    pub two_way: bool,
     /// What was chosen: `keep`, `unkeep` or `free`, and for which path.
     pub chosen: Option<(&'static str, String)>,
 }
@@ -35,20 +37,30 @@ impl Offline<'_> {
         let (own, above) = (self.kept.contains(path), self.above(path));
         if above {
             dim(ui, "The folder it is in is always available offline.");
-            return;
         }
         ui.add_enabled_ui(!self.busy, |ui| {
-            let mut on = own;
-            if ui.checkbox(&mut on, OFFLINE).clicked() {
-                let how = if own { "unkeep" } else { "keep" };
-                self.chosen = Some((how, path.into()));
-                ui.close()
+            if !above {
+                self.keep_or_free(ui, path, own)
             }
-            if !own && ui.button(FREE).clicked() {
-                self.chosen = Some(("free", path.into()));
+            let delete = self.two_way && !path.is_empty();
+            if delete && ui.button(DELETE).clicked() {
+                self.chosen = Some(("ask-delete", path.into()));
                 ui.close()
             }
         });
+    }
+
+    fn keep_or_free(&mut self, ui: &mut Ui, path: &str, own: bool) {
+        let mut on = own;
+        if ui.checkbox(&mut on, OFFLINE).clicked() {
+            let how = if own { "unkeep" } else { "keep" };
+            self.chosen = Some((how, path.into()));
+            ui.close()
+        }
+        if !own && ui.button(FREE).clicked() {
+            self.chosen = Some(("free", path.into()));
+            ui.close()
+        }
     }
 
     /// A row with the button for the menu at its end. A right click opens the

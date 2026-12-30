@@ -70,6 +70,10 @@ without a window:
   gosync fetch PATH...                  download these now
   gosync keep [--off] PATH...           always keep these on this computer
   gosync free PATH...                   have these on Drive only
+  gosync free --auto [MONTHS | off]     do it by itself with files that were
+                                        not opened for 1, 3, 6 or 12 months
+  gosync free --unused                  do that now
+  gosync delete --remote PATH...        delete here and on Drive
   gosync limit [down | up SPEED]        slow it down: 500K, 2M or off
   gosync limit files NUMBER             downloads at the same time, 1 to 10
   gosync deletions [allow | restore]    a large deletion that waits for you

@@ -109,9 +109,12 @@ fn moving_and_deleting_needs_no_download() {
     sync(&w);
     assert_eq!(w.id("folder/c.txt"), c);
     assert_eq!(w.id("folder/x.txt"), a);
-    assert!(w.drive.d().in_trash(&b));
+    // Moving is done on Drive too, deleting is not.
+    assert!(!w.drive.d().in_trash(&b));
     assert!(mark(&w, "folder/x.txt").is_some());
     assert_eq!(w.drive.d().sent, 0);
+    sync(&w);
+    assert_eq!(mark(&w, "b.txt").unwrap().id, b);
     assert!(sync(&w).done.is_empty());
 }
 
@@ -222,8 +225,11 @@ fn moved_over_another_file() {
     sync(&w);
     assert_eq!(w.drive.d().tree()["a.txt"].as_deref(), Some("bbb"));
     assert_eq!(w.id("a.txt"), a);
-    assert!(w.drive.d().in_trash(&b));
     assert_eq!(w.read("a.txt"), "bbb");
+    // The place where it was is not a reason to delete it.
+    sync(&w);
+    assert!(!w.drive.d().in_trash(&b));
+    assert_eq!(mark(&w, "b.txt").unwrap().id, b);
 }
 
 #[test]
@@ -601,4 +607,141 @@ fn takes_turns_until_it_is_over() {
         drop(turn)
     });
     assert!(mark(&w, "a.txt").is_none());
+}
+
+/// Deleting here only makes room. Whatever the rule for an ordinary folder is.
+#[test]
+fn deleting_here_deletes_nothing_on_drive() {
+    let w = world();
+    open(&w, "a.txt");
+    sync(&w);
+    let (all, writes) = {
+        let d = w.drive.d();
+        (d.tree(), d.writes)
+    };
+    fs::remove_file(w.at("a.txt")).unwrap();
+    fs::remove_file(w.at("empty")).unwrap();
+    fs::remove_dir_all(w.at("dir")).unwrap();
+    for _ in 0..3 {
+        sync(&w);
+    }
+    assert_eq!(w.paths(), ["a.txt", "b.txt", "dir", "dir/c.txt", "empty"]);
+    assert!(mark(&w, "a.txt").is_some() && mark(&w, "dir/c.txt").is_some());
+    // Everything at once, too. Nobody is asked: nothing can be lost.
+    for p in ["a.txt", "b.txt", "empty"] {
+        fs::remove_file(w.at(p)).unwrap()
+    }
+    fs::remove_dir_all(w.at("dir")).unwrap();
+    let mut e = engine(&w);
+    e.options.deletes = Deletes::Ask;
+    e.options.delete_limit = 1;
+    for _ in 0..3 {
+        assert!(e.sync().unwrap().held.is_empty());
+    }
+    assert_eq!(w.paths().len(), 5);
+    // While it is being switched off it is the same.
+    fs::remove_file(w.at("b.txt")).unwrap();
+    (e.options.on_demand, e.options.shown) = (false, true);
+    for _ in 0..3 {
+        e.sync().unwrap();
+    }
+    assert_eq!(w.read("b.txt"), "bbb");
+    let d = w.drive.d();
+    assert_eq!((d.tree(), d.writes), (all, writes));
+}
+
+#[test]
+fn deletes_on_drive_only_when_asked_for() {
+    let w = world();
+    open(&w, "a.txt");
+    sync(&w);
+    let mut e = engine(&w);
+    // An edit that was not sent goes to GoSync's trash, and is not lost.
+    w.write("a.txt", "an edit");
+    assert_eq!(e.delete("a.txt").unwrap(), 1);
+    open(&w, "dir/c.txt");
+    w.write("dir/new", "not on Drive yet");
+    assert_eq!(e.delete("dir").unwrap(), 1);
+    assert_eq!(e.delete("b.txt").unwrap(), 1);
+    assert!(e.sync().unwrap().done.is_empty());
+    assert_eq!(w.paths(), ["empty"]);
+    assert_eq!(w.drive.d().tree().len(), 1);
+    // They are in Drive's trash, not gone.
+    assert_eq!(w.drive.d().trashed(), 4);
+    let day = fs::read_dir(w.at(".gosync/trash")).unwrap().next();
+    let day = day.unwrap().unwrap().path();
+    let read = |p: &str| fs::read_to_string(day.join(p)).unwrap();
+    assert_eq!(
+        (read("a.txt"), read("dir/c.txt")),
+        ("an edit".into(), "ccc".into())
+    );
+    assert_eq!(read("dir/new"), "not on Drive yet");
+    assert!(!day.join("b.txt").exists());
+
+    // Never everything, and never what nobody knows.
+    w.write("mine", "mine");
+    for p in ["", "mine", "nope", "empt"] {
+        assert!(e.delete(p).is_err(), "{p}")
+    }
+    assert_eq!(
+        (w.read("mine"), w.drive.d().tree().len()),
+        ("mine".into(), 1)
+    );
+}
+
+/// Cut off in the middle: it comes back, or is deleted. Nothing is lost.
+#[test]
+fn a_delete_can_be_cut_off() {
+    for at in 1..=2 {
+        let w = world();
+        open(&w, "a.txt");
+        sync(&w);
+        w.write("a.txt", "an edit");
+        let mut e = engine(&w);
+        let mut n = 0;
+        e.crash = Some(Box::new(move || {
+            n += 1;
+            n == at
+        }));
+        assert!(e.delete("a.txt").is_err());
+        drop(e);
+        for _ in 0..3 {
+            sync(&w);
+        }
+        let here = w.at("a.txt").exists();
+        let edit = here && w.read("a.txt") == "an edit"
+            || w.at(".gosync/trash").exists();
+        assert!(edit, "{at}: the edit is gone");
+        let d = w.drive.d();
+        assert_eq!(d.tree().contains_key("a.txt"), here, "{at}");
+        assert_eq!(d.trashed(), 1, "{at}");
+    }
+}
+
+/// They come and go with the document, and would come back for ever.
+#[test]
+fn lock_files_of_programs_are_not_sent() {
+    let w = world();
+    let names = [
+        ".~lock.letter.odt#",
+        "~$letter.docx",
+        ".letter.txt.swp",
+        ".goutputstream-AB12CD",
+    ];
+    for n in names {
+        w.write(n, "me");
+        w.write(&format!("dir/{n}"), "me");
+    }
+    // These only look a little like it.
+    for n in ["~letter", "a.swp", ".swp", ".~lock.x", "lock#"] {
+        w.write(n, n);
+    }
+    sync(&w);
+    assert_eq!(w.drive.d().tree().len(), 5 + 5);
+    for n in names {
+        assert_eq!(w.read(n), "me");
+        fs::remove_file(w.at(n)).unwrap();
+    }
+    sync(&w);
+    assert!(names.iter().all(|n| !w.at(n).exists()));
 }

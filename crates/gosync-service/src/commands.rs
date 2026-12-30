@@ -14,7 +14,7 @@ use crate::settings::{Env, Settings};
 use crate::to_send::ToSend;
 use crate::tree::{pick, Chosen};
 use crate::words::{count, size};
-use crate::worker::FolderRow;
+use crate::worker::{FolderRow, Question};
 use gosync_core::Picks;
 use serde_json::{json, Value};
 use std::io::{self, IsTerminal, Write};
@@ -138,7 +138,7 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
             | ["setup" | "logout" | "start" | "stop" | "pause" | "resume"]
             | ["sync" | "log" | "autostart" | "limit" | "deletions", ..]
             | ["folders" | "status" | "on-demand", ..]
-            | ["fetch" | "keep" | "free", ..]
+            | ["fetch" | "keep" | "free" | "delete", ..]
     );
     // gosyncd knows everything, so it has to be there before it is asked.
     if known {
@@ -173,6 +173,26 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
             }
         }
         ["status", "--watch"] => return watch(env, io),
+        ["free", "--unused"] => return on_files(env, io, "unused", &[]),
+        ["free", "--auto"] => ask(env, io, &["free-after"]),
+        ["free", "--auto", n] => ask(env, io, &["free-after", n]),
+        ["delete", "--remote", "--yes", paths @ ..] => {
+            return on_files(env, io, "delete", paths)
+        }
+        ["delete", "--remote", paths @ ..] => {
+            match ask_to_delete(env, io, paths) {
+                Ok(true) => return on_files(env, io, "delete", paths),
+                Ok(false) => {
+                    io.say("Nothing was deleted.");
+                    return 1;
+                }
+                Err(e) => Err(e),
+            }
+        }
+        ["delete", ..] => Err("this deletes on Google Drive too, so please \
+            say it: gosync delete --remote PATH\nOnly to make room on this \
+            computer: gosync free PATH"
+            .into()),
         ["keep", "--off", paths @ ..] => {
             return on_files(env, io, "unkeep", paths)
         }
@@ -802,6 +822,26 @@ fn ask_to_send(env: &Env, io: &Io, v: &Value) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Says what would be deleted. Only a clear yes counts.
+fn ask_to_delete(env: &Env, io: &Io, paths: &[&str]) -> Result<bool, String> {
+    let paths: Vec<PathBuf> =
+        paths.iter().map(|p| full(p)).collect::<Result<_, _>>()?;
+    let with = json!({ "paths": paths });
+    let v = tell(env, &["files", "ask-delete"], with)?;
+    let q: Question = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    for n in &q.names {
+        io.say(&format!("  {n}"))
+    }
+    let text = format!(
+        "Delete this here and on Google Drive, {} ({})? It goes to Drive's \
+            trash. [y/N]\n> ",
+        count(q.files, "file", "files"),
+        size(q.bytes)
+    );
+    let answer = io.ask(&text).unwrap_or_default().to_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes"))
+}
+
 /// An order to gosyncd, with its answer.
 fn tell(env: &Env, words: &[&str], with: Value) -> Result<Value, String> {
     let v = call_with(env, words, with).map_err(|e| unreachable(&e))?;
@@ -1365,6 +1405,70 @@ mod tests {
         assert_eq!(go(&["keep", "--off", &dir]).0, 0);
         new("late.txt");
         until("its mark", || away("Keep/late.txt"));
+
+        // Deleting here only makes room.
+        until("the edits are on Drive", || {
+            let t = s.drive.d().tree();
+            t.contains_key("Keep/unsent.txt")
+                && t["Keep/a2.txt"].as_deref() == Some("edit")
+        });
+        settled();
+        let all = s.drive.d().tree();
+        std::fs::remove_file(real.join("Keep/a1.txt")).unwrap();
+        std::fs::remove_file(real.join("Keep/late.txt")).unwrap();
+        go(&["sync"]);
+        until("they are back", || {
+            away("Keep/a1.txt") && away("Keep/late.txt")
+        });
+        assert_eq!(s.drive.d().tree(), all);
+
+        // On Drive it needs the word for it, and a yes.
+        let (code, text) = go(&["delete", &one]);
+        assert!(code == 1 && text.contains("--remote PATH"), "{text}");
+        for no in [&[][..], &["n"], &[""], &["maybe"]] {
+            let (code, text) = self::go(env, &["delete", "--remote", &one], no);
+            assert!(
+                code == 1
+                    && text.contains("1 file (")
+                    && text.contains("Nothing was deleted"),
+                "{text}"
+            );
+        }
+        for bad in [path(""), path("nope")] {
+            assert_eq!(go(&["delete", "--remote", "--yes", &bad]).0, 1);
+        }
+        assert_eq!(s.drive.d().tree(), all);
+        let del = ["delete", "--remote", one.as_str()];
+        let (code, text) = self::go(env, &del, &["y"]);
+        assert!(code == 0 && text.contains("Deleted: 1 file"), "{text}");
+        assert!(!here("Keep/a1.txt") && !away("Keep/a1.txt"));
+        let mut left = all.clone();
+        assert!(left.remove("Keep/a1.txt").is_some());
+        settled();
+        assert!(s.drive.d().tree() == left && !away("Keep/a1.txt"));
+
+        // What was not opened for long goes by itself, but only then.
+        use gosync_folder::tree::DAYS_AHEAD;
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(go(&["free", "--auto"]).1.contains("not freed by itself"));
+        assert_eq!(go(&["free", "--auto", "2"]).0, 1);
+        assert_eq!(go(&["free", "--unused"]).0, 1);
+        go(&["fetch", &path("Keep/a3.txt")]);
+        assert_eq!(go(&["keep", &path("Keep/a4.txt")]).0, 0);
+        let (code, text) = go(&["free", "--auto", "3"]);
+        assert!(code == 0 && text.contains("3 months"), "{text}");
+        settled();
+        let (code, text) = go(&["free", "--unused"]);
+        assert!(code == 0 && text.contains("last 3 months"), "{text}");
+        assert!(here("Keep/a3.txt"));
+        DAYS_AHEAD.store(91, Relaxed);
+        assert_eq!(go(&["free", "--auto", "3"]).0, 0);
+        until("it is freed", || away("Keep/a3.txt"));
+        assert!(!away("Keep/a4.txt"));
+        until("it is remembered", || env.load_settings().free_after == 3);
+        go(&["free", "--auto", "off"]);
+        DAYS_AHEAD.store(0, Relaxed);
+        assert_eq!(s.drive.d().tree(), left);
 
         // Nobody signs out while something is only on Drive.
         let (code, text) = go(&["logout"]);

@@ -9,8 +9,8 @@
 #![cfg(unix)]
 
 pub mod arrive;
+pub mod opened;
 pub mod serve;
-
 pub mod tree;
 
 pub use arrive::Source;

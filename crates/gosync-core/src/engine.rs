@@ -231,6 +231,23 @@ impl fmt::Display for SyncError {
 
 impl std::error::Error for SyncError {}
 
+/// Removes the marks in a folder that is in GoSync's trash. They are worth
+/// nothing there.
+fn drop_marks(dir: &Path) -> io::Result<()> {
+    for e in fs::read_dir(dir)? {
+        let (at, kind) = {
+            let e = e?;
+            (e.path(), e.file_type()?)
+        };
+        if kind.is_dir() {
+            drop_marks(&at)?
+        } else if kind.is_symlink() && Mark::read(&at).is_some() {
+            fs::remove_file(at)?
+        }
+    }
+    Ok(())
+}
+
 impl From<rusqlite::Error> for SyncError {
     fn from(e: rusqlite::Error) -> Self {
         SyncError::Record(e)
@@ -952,7 +969,7 @@ impl<R: Remote> Engine<R> {
             &now.view,
             &now.local,
             &self.root_id,
-            &self.options.rules,
+            &self.rules(),
             self.options.keeps(),
         );
         // Many deletions at once are more likely an accident than a wish.
@@ -1000,6 +1017,7 @@ impl<R: Remote> Engine<R> {
         self.gone.0 = gone;
         let deleting = self.gone.1.elapsed() < self.options.calm;
 
+        let rules = self.rules();
         let mut todo = vec![];
         let mut later = 0;
         // Making folders on Drive takes long. Files that do not wait for them
@@ -1021,6 +1039,9 @@ impl<R: Remote> Engine<R> {
                     )
                 });
             for a in phase {
+                // Also if it will be brought back: not while somebody is still
+                // deleting around it.
+                let removal = matches!(a, Action::TrashRemote { .. });
                 let a = match a {
                     Action::TrashLocal { id, path }
                     | Action::TrashRemote { id, path }
@@ -1028,7 +1049,7 @@ impl<R: Remote> Engine<R> {
                     {
                         Action::Forget { id, path }
                     }
-                    a => a.chosen(&self.options.rules),
+                    a => a.chosen(&rules),
                 };
                 // Only a mark is here, and Drive wants the content of it.
                 let a = match a {
@@ -1053,7 +1074,7 @@ impl<R: Remote> Engine<R> {
                 {
                     pass.report.not_sent += 1;
                     continue;
-                } else if deleting && matches!(a, Action::TrashRemote { .. }) {
+                } else if deleting && removal {
                     pass.report.fresh += 1;
                     continue;
                 } else if a.deletes() && too_many {
@@ -1221,6 +1242,58 @@ impl<R: Remote> Engine<R> {
         Ok(out)
     }
 
+    /// The rules that count now. With files on demand, nothing is deleted on
+    /// Drive because it is gone here: that only makes room, and it is shown
+    /// again. See `delete`.
+    fn rules(&self) -> Rules {
+        let mut rules = self.options.rules;
+        if self.options.on_demand || self.options.shown {
+            rules.deleted_here = crate::OneSide::BringBack
+        }
+        rules
+    }
+
+    /// Deletes a file or folder on both sides, because the user has asked for
+    /// exactly that. It goes to Drive's trash, and what is here to GoSync's
+    /// trash. Returns the number of files that were known in it.
+    pub fn delete(&mut self, path: &str) -> Result<usize> {
+        let no = |why: &str| {
+            let why = format!("\"{path}\" {why}");
+            Err(SyncError::Io(io::Error::new(io::ErrorKind::NotFound, why)))
+        };
+        self.check_folder()?;
+        self.finish_rename()?;
+        let all = self.known(path)?;
+        let top = all.iter().find(|k| !path.is_empty() && k.path == path);
+        let Some(top) = top else {
+            return no("is not on Drive, or was not synced yet");
+        };
+        // First there: if that does not work, nothing has happened here.
+        let f = self.remote.trash(&top.id)?;
+        self.step()?;
+        self.store.put_remote(&f)?;
+        let turn = self.turn()?;
+        let from = self.full(path);
+        match fs::symlink_metadata(&from) {
+            Ok(m) if m.is_symlink() => fs::remove_file(&from)?,
+            Ok(m) => {
+                let to = self.trash_name(path)?;
+                fs::rename(&from, &to)?;
+                if m.is_dir() {
+                    drop_marks(&to)?
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        drop(turn);
+        self.step()?;
+        for k in &all {
+            self.store.forget(&k.id)?
+        }
+        Ok(all.iter().filter(|k| k.mark.is_some()).count())
+    }
+
     /// Where the files and folders are that are always kept here.
     pub fn kept_paths(&self) -> Result<HashSet<String>> {
         let keep = &self.options.keep;
@@ -1365,7 +1438,7 @@ impl<R: Remote> Engine<R> {
             root: &self.root_id,
             names: self.options.names,
             picks: &self.options.picks,
-            rules: self.options.rules,
+            rules: self.rules(),
             keep: self.options.keeps(),
             renamed: HashMap::new(),
         };

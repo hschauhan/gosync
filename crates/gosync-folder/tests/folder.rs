@@ -947,3 +947,56 @@ fn a_program_stays() {
     assert_eq!(w.free("dir/a", b"#!/bin/sh").unwrap(), Freed::Program);
     assert!(!w.away("dir/a"));
 }
+
+#[test]
+fn finds_what_was_not_opened_for_long() {
+    use gosync_folder::tree::DAYS_AHEAD;
+    let w = World::new(&[("a", b"aaa"), ("b", b"bbb"), ("dir/c", b"ccc")]);
+    for p in ["a", "b", "dir/c"] {
+        w.read(p).unwrap();
+    }
+    until("all are here", || {
+        ["a", "b", "dir/c"].iter().all(|p| !w.away(p))
+    });
+    let unused = |days: u32| {
+        let mut all = w.tree.files("".as_ref()).unwrap();
+        all.retain(|p| w.tree.is_unused(p, days).unwrap());
+        all.sort();
+        all.iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    let go = |days: u32| DAYS_AHEAD.store(days, SeqCst);
+    assert!(unused(1).is_empty());
+    go(80);
+    assert!(unused(90).is_empty());
+    assert_eq!(unused(80).len(), 3);
+    // One is read, one is moved, and that is no reason to forget it.
+    w.read("a").unwrap();
+    let (from, to) = (w.at("dir/c"), w.at("c"));
+    w.tree.rename(from, to, false).unwrap();
+    go(100);
+    assert_eq!(unused(90), ["b", "c"]);
+    // Open all the time, and closed only now.
+    let fh = w.open("b", false);
+    go(300);
+    assert_eq!(unused(90), ["a", "c"]);
+    w.tree.close(fh);
+    assert_eq!(unused(90), ["a", "c"]);
+    go(0);
+}
+
+/// What a file manager puts there would be moved on Drive.
+#[test]
+fn no_trash_inside() {
+    let w = World::new(&[("a", b"aaa"), ("dir/b", b"bbb")]);
+    for name in [".Trash", ".Trash-1001"] {
+        let made = w.tree.make_folder(TOP, OsStr::new(name), 0o700);
+        assert_eq!(code(made), libc::EPERM);
+        let moved = w.tree.rename(w.at("dir"), (TOP, OsStr::new(name)), false);
+        assert_eq!(code(moved), libc::EPERM);
+    }
+    // Only there: anywhere else it is a name like others.
+    let dir = w.at("dir/.Trash");
+    w.tree.make_folder(dir.0, dir.1, 0o700).unwrap();
+}

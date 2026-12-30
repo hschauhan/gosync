@@ -9,13 +9,13 @@ use crate::files;
 use crate::link::{read, socket, PROTOCOL};
 use crate::mirror::Teller;
 use crate::place;
-use crate::settings::{Env, Settings, MOST_LANES};
+use crate::settings::{Env, Settings, MONTHS, MOST_LANES};
 use crate::to_send::ToSend;
 use crate::transfer::{
     limit_words, overall, parse_limit, percent, summary, Speed,
 };
 use crate::tree::{pick, Chosen, Mark};
-use crate::words::{ago, headline};
+use crate::words::{ago, headline, months};
 use crate::worker::{describe, Cmd, FolderRow, Handle, Phase};
 use gosync_core::{Deletes, Mode, Picks};
 use serde::{Deserialize, Serialize};
@@ -596,6 +596,34 @@ impl Control {
                         "Files on demand end when everything is downloaded."
                     }
                     _ => "Files on demand are off.",
+                })
+            }
+            ["free-after", rest @ ..] => {
+                let n = match rest {
+                    [] => None,
+                    ["off"] => Some(0),
+                    [n] => n.parse().ok().filter(|n| MONTHS.contains(n)),
+                    _ => Some(u32::MAX),
+                };
+                if !rest.is_empty() && n.is_none_or(|n| n == u32::MAX) {
+                    return Err("Please say 1, 3, 6, 12 or off.".into());
+                }
+                let on = w.view().on_demand;
+                if let Some(n) = n {
+                    if n > 0 && !on {
+                        return Err("Files on demand are off. Switch them on \
+                            with: gosync on-demand on"
+                            .into());
+                    }
+                    w.send(Cmd::FreeAfter(n));
+                }
+                let n = n.unwrap_or(w.view().free_after);
+                json!(match n {
+                    0 => "Space is not freed by itself.".into(),
+                    n => format!(
+                        "Freed by itself: files that were not opened for {}.",
+                        months(n)
+                    ),
                 })
             }
             ["on-demand", on @ ("on" | "off")] => {

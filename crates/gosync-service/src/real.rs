@@ -220,7 +220,8 @@ fn a_day_with_files_on_demand() {
     fs::write(w.at("docs/6.bin"), "new content").unwrap();
     fs::rename(w.at("docs/7.bin"), w.at("seven")).unwrap();
     fs::rename(w.at("docs/deep er"), w.at("deeper")).unwrap();
-    fs::remove_file(w.at("docs/8.bin")).unwrap();
+    // Only a lock of a program, which has nothing to do on Drive.
+    fs::write(w.at("docs/.~lock.a.odt#"), "me").unwrap();
     fs::write(w.at("mine.txt"), "mine").unwrap();
     let mut want = all.clone();
     want.get_mut("docs/5.bin").unwrap().extend(b" and more");
@@ -229,9 +230,48 @@ fn a_day_with_files_on_demand() {
     want.insert("seven".into(), seven);
     let hello = want.remove("docs/deep er/नमस्ते.txt").unwrap();
     want.insert("deeper/नमस्ते.txt".into(), hello);
-    want.remove("docs/8.bin");
     want.insert("mine.txt".into(), b"mine".to_vec());
     until(&w, "Drive has all of it", || on_drive(&w) == want);
+    idle(&w);
+    fs::remove_file(w.at("docs/.~lock.a.odt#")).unwrap();
+    same("after the work", &read(&w.e.folder), &want);
+
+    // Deleting here only makes room: a file, a folder, and nearly everything.
+    let writes = w.s.drive.d().writes;
+    let away = |p: &str| {
+        let at = hidden(&w.e.folder).join(p);
+        gosync_core::local::Mark::read(&at).is_some()
+    };
+    fs::remove_file(w.at("docs/8.bin")).unwrap();
+    fs::remove_dir_all(w.at("deeper")).unwrap();
+    assert!(!w.at("deeper").exists());
+    until(&w, "both are back", || {
+        away("docs/8.bin") && away("deeper/नमस्ते.txt")
+    });
+    fs::remove_dir_all(w.at("docs")).unwrap();
+    until(&w, "all are back", || {
+        (0..40)
+            .filter(|i| *i != 7)
+            .all(|i| away(&format!("docs/{i}.bin")))
+    });
+    idle(&w);
+    assert!(w.status()["needs_you"] == false, "nobody is asked");
+    same("after deleting", &read(&w.e.folder), &want);
+    let d = w.s.drive.d();
+    assert_eq!((d.writes, d.trashed()), (writes, 0));
+    drop(d);
+    // No file manager gets a trash in it.
+    let trash = fs::create_dir(w.at(".Trash-1001")).unwrap_err();
+    assert_eq!(trash.raw_os_error(), Some(libc::EPERM));
+
+    // On Drive only with the command for it.
+    files(&w, "delete", "deeper").unwrap();
+    want.remove("deeper/नमस्ते.txt");
+    same("deleted on Drive", &on_drive(&w), &want);
+    // The system remembers a name for a moment.
+    let begin = Instant::now();
+    until(&w, "it is gone here", || !w.at("deeper").exists());
+    println!("it is gone here: {:?}", begin.elapsed());
     idle(&w);
     same("after the work", &read(&w.e.folder), &want);
 
