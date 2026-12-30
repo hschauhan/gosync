@@ -1755,6 +1755,8 @@ impl<R: Remote> Engine<R> {
                 let to = self.conflict_name(path, now)?;
                 self.rename(path, &to)
             }
+            // Never planned.
+            Action::Free { .. } => Ok(Outcome::Changed),
             // The user's version is moved to the trash, never deleted.
             Action::SetAside { path } => {
                 let _turn = self.turn()?;

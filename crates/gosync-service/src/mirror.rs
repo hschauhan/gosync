@@ -60,7 +60,20 @@ struct Now {
     bytes_total: u64,
     whole: Option<Whole>,
     /// What, its size, and how much of it is through.
-    rows: Vec<(Action, u64, u64)>,
+    rows: Vec<Moving>,
+}
+
+type Moving = (Action, u64, u64);
+
+fn moving(rows: &[Row]) -> Vec<Moving> {
+    let one = |r: &Row| (r.what.clone(), r.size, r.moved());
+    rows.iter().map(one).collect()
+}
+
+fn as_rows(all: &[Moving]) -> Vec<Row> {
+    let moved = |n: &u64| Arc::new(AtomicU64::new(*n));
+    let one = |(a, size, n): &Moving| Row::new(a, *size, moved(n));
+    all.iter().map(one).collect()
 }
 
 /// What gosyncd knows beside the view of its worker.
@@ -164,12 +177,9 @@ impl Teller {
                     bytes_done: s.at.bytes_done,
                     bytes_total: s.at.bytes_total,
                     whole: s.at.whole,
-                    rows: s
-                        .rows
-                        .iter()
-                        .map(|r| (r.what.clone(), r.size, r.moved()))
-                        .collect(),
+                    rows: moving(&s.rows),
                 }),
+                "arriving": moving(&v.arriving),
             });
             if let (Value::Object(n), Value::Object(m)) = (&mut now, more) {
                 n.extend(m)
@@ -339,15 +349,12 @@ fn apply(h: &Handle, m: &mut Map<String, Value>) {
         }
         v.events.truncate(200)
     }
+    if let Some(all) = get::<Vec<Moving>>(m, "arriving") {
+        v.arriving = as_rows(&all)
+    }
     if let Some(now) = get::<Option<Now>>(m, "progress") {
         v.progress = now.map(|n| Step {
-            rows: n
-                .rows
-                .iter()
-                .map(|(a, size, moved)| {
-                    Row::new(a, *size, Arc::new(AtomicU64::new(*moved)))
-                })
-                .collect(),
+            rows: as_rows(&n.rows),
             at: Progress {
                 done: n.done,
                 total: n.total,

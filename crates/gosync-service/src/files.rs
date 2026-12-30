@@ -10,7 +10,7 @@ use crate::worker::{Cmd, Handle, Note, Question};
 pub use crate::worker::{Far, Outcome};
 use gosync_core::local::{Mark, OWN_DIR};
 use gosync_core::store::Store;
-use gosync_core::Known;
+use gosync_core::{Action, Known};
 use gosync_folder::tree::Freed;
 use gosync_folder::Tree;
 use serde::{Deserialize, Serialize};
@@ -196,11 +196,6 @@ fn fetch(w: &Handle, found: &Found, tell: Tell) -> Result<Outcome, String> {
         let done = found.tree.fetch(Path::new(path), &news);
         done.map_err(|e| reason(&e))
     })?;
-    for (path, n, ()) in &all {
-        if !skipped.iter().any(|s| s.0 == *path) {
-            w.view().usage.arrived(path, *n)
-        }
-    }
     let missing: u64 = all
         .iter()
         .filter(|a| skipped.iter().any(|s| s.0 == a.0))
@@ -331,7 +326,9 @@ fn remove(
             Ok(Freed::Yes(n)) => {
                 files.fetch_add(1, Relaxed);
                 *bytes.lock().unwrap() += n;
-                w.view().usage.left(path, n);
+                let mut v = w.view();
+                v.usage.left(path, n);
+                v.log(Action::Free { path: path.into() });
                 Ok(())
             }
             Ok(Freed::Already) => Ok(()),

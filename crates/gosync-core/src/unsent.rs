@@ -250,6 +250,7 @@ impl Paper<'_> {
                 self.local.entries.remove(&path);
                 self.forget(&id);
             }
+            Free { .. } => {}
             SetAside { path } => {
                 self.local.entries.remove(&path);
             }
