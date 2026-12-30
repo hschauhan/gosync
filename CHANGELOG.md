@@ -13,13 +13,14 @@ Two things about each release: what's new, and what's fixed.
   GoSync already, it is off until you switch it on, in the settings or with
   `gosync on-demand on`. FreeBSD has to allow it once; GoSync says how.
   - **Always available offline** and **Free up space** are in the list of folders
-    in the window, and in the right-click menu of Thunar and Nautilus.
+    in the window, and in the right-click menu of Thunar, Nautilus and Dolphin
+    (#101).
   - **Deleting in the folder never deletes on Drive** while files on demand are on.
     It only makes room here, and the file shows up again. To delete on Drive,
     choose **Delete from Google Drive** in the same menus, or run `gosync delete
     --remote PATH`. It asks first.
-  - **Thunar and Nautilus show where a file is** (#98): a small cloud on the icon
-    means that it is only on Drive, a green tick that it is always here.
+  - **The file manager shows where a file is** (#98, #101): a small cloud on the
+    icon means that it is only on Drive, a green tick that it is always here.
   - A look into a folder downloads nothing (#99). Programs that make small pictures of
     the files, or an index of their words, only get files that are here already.
   - **Free up space by itself** (#96): files that were not opened for 1, 3, 6 or 12

@@ -184,9 +184,10 @@ folder with their real size, but take no space until you open them.
 The setup asks about it before anything is downloaded, in the window and with
 `gosync setup`. Later, the switch is in the settings. When it is on, each folder in "What to
 sync?" has a menu with **Always available offline**, **Free up space** and **Delete
-from Google Drive**. The same three are in the right-click menu of Thunar (Xfce)
-and Nautilus (GNOME), for files too. They come with the packages; start the file manager again after the
-installation. Other file managers, such as Dolphin, do not have them yet.
+from Google Drive**. The same three are in the right-click menu of Thunar (Xfce),
+Nautilus (GNOME) and Dolphin (KDE Plasma 6), for files too. They come with the
+packages; start the file manager again after the installation. Dolphin of KDE 5 does
+not have them.
 
 In the terminal:
 

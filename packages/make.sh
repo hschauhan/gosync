@@ -6,12 +6,22 @@
 # without gosync-window. It needs none of the libraries of the window, and has no
 # menu entry.
 # Only one of the two can be installed.
+#
+# The plugins for Dolphin need KDE Frameworks 6 to be built, maybe on another
+# computer with the same system:
+#     cmake -S dolphin -B target/dolphin -DCMAKE_BUILD_TYPE=Release \
+#         -DCMAKE_INSTALL_PREFIX=/usr      (on FreeBSD: /usr/local)
+#     cmake --build target/dolphin
+#     DESTDIR=$PWD/target/dolphin-files cmake --install target/dolphin
+# The package takes them from target/dolphin-files, or from the folder in DOLPHIN.
+# KDE is not needed to install the package.
 set -eu
 usage="usage: packages/make.sh pkg | deb | rpm [server]"
 cd "$(dirname "$0")/.."
 top=$PWD
 built=${CARGO_TARGET_DIR:-target}/release
 out=$top/target/packages
+dolphin=${DOLPHIN:-$top/target/dolphin-files}
 site=https://github.com/hschauhan/gosync
 who="Himanshu Chauhan <himanshu@thechauhan.dev>"
 short="Keeps Google Drive in sync with this computer"
@@ -77,6 +87,17 @@ files() {
         install -d "$p/$lib/$at"
         ln -s "$1/$lib/gosync/$menu" "$p/$lib/$at/gosync-menu.so"
     done
+    if [ -d "$dolphin$1" ]; then
+        for f in overlayicon/gosync_emblems kfileitemaction/gosync_actions; do
+            from=$(cd "$dolphin$1" && find . -path "*/kf6/$f.so")
+            [ -n "$from" ] || fail "$f.so is missing in $dolphin"
+            install -d "$p/$(dirname "$from")"
+            install -m 755 "$dolphin$1/$from" "$p/$from"
+            strip "$p/$from"
+        done
+    else
+        echo "Without the plugins for Dolphin: see the top of make.sh" >&2
+    fi
     install -m 644 assets/fonts/OFL.txt "$p/$2/LICENSE-FONTS"
     install -d "$p/share/applications"
     install -m 644 assets/gosync.desktop "$p/share/applications/"
@@ -156,7 +177,9 @@ EOS
 END
     } > "$meta/+MANIFEST"
     (cd "$root" && find usr -type f -o -type l | sed 's,^,/,') > "$root/plist"
-    pkg create -q -m "$meta" -r "$root" -p "$root/plist" -o "$out"
+    # Only Dolphin loads its plugins, and it brings these libraries.
+    pkg -o 'SHLIB_REQUIRE_IGNORE_GLOB=libKF6*,libQt6*' \
+        create -q -m "$meta" -r "$root" -p "$root/plist" -o "$out"
 }
 
 # What only the package with the window needs.
@@ -275,6 +298,8 @@ Recommends: xdg-utils"
 /usr/$lib/thunarx-3/gosync-menu.so
 /usr/$lib/nautilus/extensions-4/gosync-menu.so
 /usr/$lib/nautilus/extensions-3.0/gosync-menu.so"
+        [ ! -d "$dolphin/usr" ] || more="$more
+/usr/$lib/qt6/plugins/kf6/*/gosync_*.so"
     }
     cat > "$root.spec" <<END
 Name: $name
