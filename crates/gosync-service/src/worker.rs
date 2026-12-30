@@ -108,6 +108,9 @@ pub enum Cmd {
         folder: PathBuf,
         two_way: bool,
         rules: Rules,
+        /// Files on demand, on or off. None: as it is.
+        #[serde(default)]
+        on_demand: Option<bool>,
         /// The folder may have files in it already.
         #[serde(default)]
         keep: bool,
@@ -1166,7 +1169,8 @@ impl Loop {
                         picks,
                         folder,
                         two_way,
-                        rules,
+                        mut rules,
+                        on_demand,
                         keep,
                     } => {
                         // Made only here: a folder that vanishes later must not
@@ -1182,7 +1186,22 @@ impl Loop {
                                 format!("{}: {e}", folder.display())
                             })
                         };
-                        let made = if known { Ok(()) } else { make() };
+                        // Not half: without files on demand everything would be
+                        // downloaded.
+                        let can = match on_demand {
+                            Some(true) => can_show(),
+                            _ => Ok(()),
+                        };
+                        let made =
+                            can.and_then(
+                                |_| {
+                                    if known {
+                                        Ok(())
+                                    } else {
+                                        make()
+                                    }
+                                },
+                            );
                         if let Err(why) = made {
                             let found = place::look(&folder);
                             self.set(|v| {
@@ -1190,6 +1209,18 @@ impl Loop {
                             });
                             due = planned; // or the error would be gone at once
                             continue;
+                        }
+                        #[cfg(unix)]
+                        if let Some(on) = on_demand.filter(|_| known) {
+                            self.want(&demand, &mut engine, on)
+                        }
+                        let on = if known {
+                            self.view.lock().unwrap().on_demand
+                        } else {
+                            on_demand == Some(true)
+                        };
+                        if on {
+                            rules.deleted_here = gosync_core::OneSide::BringBack
                         }
                         engine.options.picks = picks.clone();
                         // What was changed here until now is not sent without
@@ -1209,6 +1240,7 @@ impl Loop {
                         }
                         self.set(|v| {
                             (v.two_way, v.rules) = (now, rules);
+                            v.on_demand = on;
                             (v.picks, v.folder, v.ready, v.phase) =
                                 (picks, folder, true, Phase::Idle);
                             v.to_send = None;
@@ -1263,6 +1295,14 @@ impl Loop {
             None => {
                 self.set(|v| v.leaving = leaving);
                 true
+            }
+            // Chosen in the setup. Going on without it would download
+            // everything, and the disk may be too small for that.
+            Some(Trouble::Undone(why))
+                if want && !engine.was_synced().unwrap_or(false) =>
+            {
+                self.set(|v| (v.phase, v.error) = (Phase::Stuck, why));
+                false
             }
             Some(Trouble::Undone(why)) => {
                 engine.options.on_demand = false;
@@ -1685,6 +1725,14 @@ fn was_on(folder: &std::path::Path) -> bool {
         let _ = folder;
         false
     }
+}
+
+/// Whether files on demand are possible on this computer. If not: what to do.
+pub fn can_show() -> Result<(), String> {
+    #[cfg(unix)]
+    return show().ready();
+    #[cfg(not(unix))]
+    Err("Files on demand do not work on this system.".into())
 }
 
 /// How the folder is shown. Tests on a computer that may not do it pretend.

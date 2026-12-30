@@ -15,7 +15,7 @@ use gosync_core::Picks;
 use gosync_core::{BothChanged, OneSide};
 use gosync_service::place::{meaning, Place};
 pub use gosync_service::questions::*;
-use gosync_service::worker::{Cmd, FolderRow, Phase};
+use gosync_service::worker::{can_show, Cmd, FolderRow, Phase};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -283,13 +283,22 @@ impl Gui {
             to.is_absolute()
                 && self.found().is_some()
                 && self.wizard.answers.has(Step::Place)
-                && fits(self.ticked(rows).total(), free_space(&to))
+                && self.has_room(rows)
+        };
+        // Asked again each time, for the user may do something about it.
+        let files = || {
+            let a = &self.wizard.answers;
+            a.has(Step::Files) && (!a.demand() || can_show().is_ok())
         };
         match step {
+            Step::Files => files(),
             Step::Folders => folders(),
             Step::Place => place(),
             Step::Summary => {
-                folders() && place() && self.wizard.answers.all().is_some()
+                files()
+                    && folders()
+                    && place()
+                    && self.wizard.answers.all().is_some()
             }
             s => self.wizard.answers.has(s),
         }
@@ -301,6 +310,18 @@ impl Gui {
         let two_way = a.two_way == Some(true);
         match step {
             Step::Way => ask(ui, &mut a.two_way, WAYS),
+            Step::Files => {
+                ask(ui, &mut a.on_demand, FILES);
+                if !a.demand() {
+                    return;
+                }
+                if let Err(why) = can_show() {
+                    ui.add_space(4.0);
+                    // To be copied into a terminal.
+                    ui.add(Label::new(why).wrap().selectable(true));
+                    ui.ctx().request_repaint_after(Duration::from_secs(1))
+                }
+            }
             Step::Folders => self.which_folders(ui, rows),
             Step::Place => self.which_place(ui, rows),
             Step::Edited => ask(ui, &mut a.edited, &edited()),
@@ -344,15 +365,21 @@ impl Gui {
         );
     }
 
+    /// Files on demand need no room in advance.
+    fn has_room(&self, rows: &[FolderRow]) -> bool {
+        let free = free_space(Path::new(self.where_to.trim()));
+        self.wizard.answers.demand() || fits(self.ticked(rows).total(), free)
+    }
+
     /// What will be downloaded, in red if there is no room for it.
     fn how_much(&self, ui: &mut Ui, rows: &[FolderRow]) {
         let p = pal(ui);
         let free = free_space(Path::new(self.where_to.trim()));
         let need = self.ticked(rows).total();
-        let (text, ink) = if fits(need, free) {
-            (room(need, free), p.dim)
+        let text = room(need, free, self.wizard.answers.demand());
+        let (text, ink) = if self.has_room(rows) {
+            (text, p.dim)
         } else {
-            let text = room(need, free);
             (format!("{text}. Choose less, or another disk."), p.red)
         };
         ui.label(RichText::new(text).color(ink));
@@ -484,6 +511,7 @@ impl Gui {
             folder: PathBuf::from(self.where_to.trim()),
             two_way,
             rules,
+            on_demand: self.wizard.answers.on_demand,
             keep: self.wizard.answers.keeps(),
         });
     }
@@ -503,6 +531,7 @@ impl Gui {
         self.w().view().ready = false;
         self.wizard.answers = Answers {
             two_way: Some(true),
+            on_demand: Some(false),
             edited: Some(BothChanged::KeepBoth),
             deleted_here: Some(OneSide::DeleteToo),
             deleted_on_drive: Some(OneSide::DeleteToo),

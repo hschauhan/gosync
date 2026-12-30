@@ -92,9 +92,13 @@ pub struct Choices {
 /// Starts to sync with these choices, or goes on with them.
 fn begin(
     w: &Handle,
-    s: Settings,
+    mut s: Settings,
     keep: bool,
 ) -> Result<Option<ToSend>, String> {
+    if s.on_demand == Some(true) {
+        crate::worker::can_show()?;
+        s.rules.deleted_here = gosync_core::OneSide::BringBack
+    }
     if !s.folder.is_absolute() {
         return Err("Please give a full path.".into());
     }
@@ -114,17 +118,28 @@ fn begin(
         off: s.excluded,
         on: s.included,
     };
-    let before = w.view().asked;
+    let before = {
+        let mut v = w.view();
+        v.demand_trouble.clear();
+        v.asked
+    };
     w.send(Cmd::Start {
         picks: picks.clone(),
         folder: s.folder,
         two_way: s.two_way,
         rules: s.rules,
+        on_demand: s.on_demand,
         keep,
     });
     // It answers at once, unless it has to break off a transfer first.
     for _ in 0..PATIENCE {
         let v = w.view();
+        // Such as no room for everything, when it is switched off.
+        if s.on_demand.is_some_and(|on| on != v.on_demand)
+            && !v.demand_trouble.is_empty()
+        {
+            return Err(v.demand_trouble.clone());
+        }
         if v.ready && v.picks == picks && v.rules == s.rules {
             if v.two_way == s.two_way {
                 return Ok(None);
