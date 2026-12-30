@@ -1367,7 +1367,8 @@ mod tests {
             let menu = crate::link::call_with(env, &["menu"], ask).unwrap();
             let menu = menu.to_string();
             assert!(menu.contains("\"keep\""), "{menu}");
-            menu.contains("\"free\"")
+            assert!(menu.contains("\"free\""), "{menu}");
+            !menu.contains("\"off\":true")
         };
         assert!(!can_free(&["Keep/a1.txt"]) && can_free(&["Keep/a2.txt"]));
         assert!(

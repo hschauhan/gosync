@@ -456,6 +456,8 @@ pub struct Entry {
     pub text: String,
     /// It holds already, and choosing it ends that.
     pub on: bool,
+    /// Shown grey: there is nothing to do.
+    pub off: bool,
 }
 
 /// The menu looks at so many files in a folder, and at so many chosen ones.
@@ -486,6 +488,7 @@ pub fn menu(w: &Handle, with: &Value) -> Vec<Entry> {
         how: how.into(),
         text: text.into(),
         on,
+        off: false,
     };
     let own = |p: &String| kept.contains(p);
     let above = |p: &String| {
@@ -499,15 +502,17 @@ pub fn menu(w: &Handle, with: &Value) -> Vec<Entry> {
         vec![entry("unkeep", OFFLINE, true)]
     } else {
         let mut all = vec![entry("keep", OFFLINE, false)];
-        // Not for what is only on Drive already. The menu waits for this, so
+        // Grey for what is only on Drive already. The menu waits for this, so
         // a large folder is not looked through: there it may be offered.
         let here = |p: &String| {
             let near = tree.as_ref().and_then(|t| t.near_one(p.as_ref(), MOST));
             near.is_none_or(|n| n.here)
         };
-        if paths.iter().take(LOOK).any(here) || paths.len() > LOOK {
-            all.push(entry("free", FREE, false))
-        }
+        let some = paths.iter().take(LOOK).any(here) || paths.len() > LOOK;
+        all.push(Entry {
+            off: !some,
+            ..entry("free", FREE, false)
+        });
         all
     };
     if two_way && !paths.iter().any(String::is_empty) {
