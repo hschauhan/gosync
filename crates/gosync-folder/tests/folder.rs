@@ -957,6 +957,31 @@ fn an_edited_file_stays() {
     assert_eq!(fs::read(w.hidden("dir/a")).unwrap(), new);
 }
 
+/// UFS notes a rename in the file some seconds later. Nobody has changed it.
+#[test]
+fn a_late_note_of_the_system_is_no_edit() {
+    let data = big(5, MB);
+    let w = here(&data);
+    let at = w.hidden("dir/a");
+    let stamp = {
+        use std::os::unix::fs::MetadataExt;
+        |at: &PathBuf| {
+            let m = fs::metadata(at).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        }
+    };
+    let before = stamp(&at);
+    *w.net.meanwhile.lock().unwrap() = Some(Box::new(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        let same = fs::metadata(&at).unwrap().permissions();
+        fs::set_permissions(&at, same).unwrap();
+        assert_ne!(stamp(&at), before, "this would prove nothing");
+    }));
+    let size = data.len() as u64;
+    assert_eq!(w.free("dir/a", &data).unwrap(), Freed::Yes(size));
+    assert_eq!(w.read("dir/a").unwrap(), data);
+}
+
 #[test]
 fn what_drive_does_not_have_stays() {
     let data = big(6, MB);

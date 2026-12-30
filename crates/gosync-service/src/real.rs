@@ -116,6 +116,13 @@ fn files(w: &World, how: &str, path: &str) -> Option<Outcome> {
         .ok()?;
     loop {
         let mut v = l.next().ok()?;
+        // Right after a start, it says so and does nothing.
+        if v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("just starting"))
+        {
+            return None;
+        }
         assert!(v["error"].is_null(), "{how} {path}: {v}");
         if let Some(d) = v.get_mut("done") {
             return serde_json::from_value(d.take()).ok();
