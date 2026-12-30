@@ -1,14 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <g fill="#fff" stroke="#fff" stroke-width="10" stroke-linejoin="round">
-    <circle cx="20" cy="38" r="12"/>
-    <circle cx="32" cy="27" r="15"/>
-    <circle cx="46" cy="38" r="12"/>
-    <rect x="20" y="34" width="26" height="16"/>
-  </g>
-  <g fill="#1f7ae0">
-    <circle cx="20" cy="38" r="12"/>
-    <circle cx="32" cy="27" r="15"/>
-    <circle cx="46" cy="38" r="12"/>
-    <rect x="20" y="34" width="26" height="16"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0.5 -1 65 65">
+  <path fill="#fff" stroke="#fff" stroke-width="13" stroke-linejoin="round"
+      d="M20 50A12 12 0 0 1 17 26.4A15 15 0 0 1 47 26A12 12 0 0 1 46 50Z"/>
+  <!-- One dash never bends around a corner. -->
+  <g fill="none" stroke="#1f5fae" stroke-width="5">
+    <path stroke-dasharray="7 4.51" stroke-dashoffset="-2.25"
+        d="M20 50A12 12 0 0 1 17 26.4"/>
+    <path stroke-dasharray="7 4.78" stroke-dashoffset="-2.39"
+        d="M17 26.4A15 15 0 0 1 47 26"/>
+    <path stroke-dasharray="7 5.58" stroke-dashoffset="-2.79"
+        d="M47 26A12 12 0 0 1 46 50"/>
+    <path stroke-dasharray="7 6.00" stroke-dashoffset="-3.00"
+        d="M46 50H20"/>
   </g>
 </svg>
