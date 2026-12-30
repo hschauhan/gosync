@@ -192,6 +192,22 @@ fn a_day_with_files_on_demand() {
         assert_eq!(fs::metadata(w.at(p)).unwrap().len(), d.len() as u64)
     }
     assert_eq!(w.s.drive.d().sent, sent);
+    // Nor for a program that only draws small pictures of the files, until the
+    // file is here for another reason.
+    let draws = w.e.folder.with_file_name("tumblerd");
+    fs::copy("/bin/cat", &draws).unwrap();
+    let draw = || {
+        let mut c = std::process::Command::new(&draws);
+        c.arg(w.at("docs/1.bin")).output().unwrap()
+    };
+    let done = draw();
+    assert!(!done.status.success() && done.stdout.is_empty(), "{done:?}");
+    assert_eq!(w.s.drive.d().sent, sent);
+    assert_eq!(fs::read(w.at("docs/1.bin")).unwrap(), all["docs/1.bin"]);
+    let real = hidden(&w.e.folder).join("docs/1.bin");
+    until(&w, "the small file", || real.is_file());
+    assert_eq!(draw().stdout, all["docs/1.bin"]);
+    files(&w, "free", "docs/1.bin").unwrap();
 
     // The end of a large file first.
     let begin = Instant::now();

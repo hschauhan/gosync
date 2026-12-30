@@ -214,6 +214,9 @@ Good to know:
   and Google keeps the file in Drive's trash for 30 days. After you switch files
   on demand off, deleting still leaves Drive alone, until you change that in the
   settings.
+- Files that are only on Drive have no preview picture, and a search of the desktop
+  does not know their words. Otherwise a look into a folder would download all of
+  it.
 - What you have opened stays here until you free it. GoSync can do that by itself
   with files that were not opened for 1, 3, 6 or 12 months: see "Free up space by
   itself" in the settings. It counts from the day files on demand were switched
