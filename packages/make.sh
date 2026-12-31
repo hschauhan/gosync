@@ -91,9 +91,11 @@ files() {
         for f in overlayicon/gosync_emblems kfileitemaction/gosync_actions; do
             from=$(cd "$dolphin$1" && find . -path "*/kf6/$f.so")
             [ -n "$from" ] || fail "$f.so is missing in $dolphin"
-            install -d "$p/$(dirname "$from")"
-            install -m 755 "$dolphin$1/$from" "$p/$from"
-            strip "$p/$from"
+            # Not always where the system that built them has its plugins.
+            to=$p/$lib/qt6/plugins/kf6/$f.so
+            install -d "$(dirname "$to")"
+            install -m 755 "$dolphin$1/$from" "$to"
+            strip "$to"
         done
     else
         echo "Without the plugins for Dolphin: see the top of make.sh" >&2
@@ -227,7 +229,8 @@ END
     needs="libc6 (>= $(glibc)), libgcc-s1"
     # For files on demand.
     likes="fuse3"
-    # The libraries are loaded when the window opens. No tool finds them.
+    # The libraries are loaded when the window opens. No tool finds them. Only
+    # Dolphin loads its plugins, and it brings what they need.
     [ $name != gosync ] || needs="$needs, libx11-6, libx11-xcb1, libxcb1,
  libxcursor1, libxi6, libxrender1, libxkbcommon0, libxkbcommon-x11-0,
  libwayland-client0, libwayland-egl1, libegl1, libgl1"
@@ -329,7 +332,9 @@ END
     rpmbuild -bb --quiet --buildroot "$root/build" \
         --define "_rpmdir $out" --define "_build_id_links none" \
         --define "_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm" \
-        --define "__os_install_post %{nil}" "$root.spec"
+        --define "__os_install_post %{nil}" \
+        --define "__requires_exclude_from ^.*/kf6/.*$" \
+        --define "__provides_exclude_from ^.*/kf6/.*$" "$root.spec"
     rm -f "$root.spec"
 }
 
