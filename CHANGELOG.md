@@ -6,7 +6,8 @@ Two things about each release: what's new, and what's fixed.
 
 ### What's new
 
-Nothing yet.
+- The window always shows the version, below the account. A click copies it, for a
+  report (#107).
 
 ### What's fixed
 
