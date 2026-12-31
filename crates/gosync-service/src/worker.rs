@@ -1181,7 +1181,9 @@ impl Loop {
                         })
                     }
                     Cmd::Delete(paths, really, to) => {
-                        let _ = to.send(delete(&mut engine, &paths, really));
+                        let tell = |a| self.set(|v| v.log(a));
+                        let done = delete(&mut engine, &paths, really, &tell);
+                        let _ = to.send(done);
                         if !really {
                             due = planned
                         }
@@ -1702,6 +1704,7 @@ fn delete(
     engine: &mut Engine<Drive>,
     paths: &[String],
     really: bool,
+    tell: &dyn Fn(Action),
 ) -> Result<(usize, u64), String> {
     if engine.options.mode == Mode::DownloadOnly {
         return Err("GoSync only downloads, and never changes Drive. To \
@@ -1730,6 +1733,8 @@ fn delete(
                 continue;
             }
             engine.delete(p).map_err(|e| format!("\"{p}\": {e}"))?;
+            let (id, path) = (String::new(), p.clone());
+            tell(Action::TrashRemote { id, path });
         }
     }
     Ok(sum)
