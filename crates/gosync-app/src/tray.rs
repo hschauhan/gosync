@@ -126,7 +126,7 @@ mod imp {
         /// the panel is ready.
         pub fn new(look: Look, on: OnEvent, early: bool) -> Option<Tray> {
             Item {
-                cloud: Cloud::load(),
+                cloud: Cloud::tray(),
                 look,
                 on,
             }
@@ -182,7 +182,7 @@ mod imp {
             let t = Tray {
                 icon,
                 pause,
-                cloud: Cloud::load(),
+                cloud: Cloud::tray(),
             };
             t.set(&look);
             Some(t)
