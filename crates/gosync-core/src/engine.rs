@@ -511,6 +511,8 @@ struct Post {
     file: PathBuf,
     home: Option<String>,
     seen: LocalEntry,
+    /// Which file on the disk that is, whatever its name becomes.
+    number: Option<(u64, u64)>,
 }
 
 /// The work of one thread.
@@ -534,7 +536,14 @@ struct Running {
     job: Job,
     t: Transfer,
     thread: Option<JoinHandle<()>>,
+    /// When its file was last found under another name.
+    moved: Option<Instant>,
+    /// It was broken off, because its file was deleted.
+    over: bool,
 }
+
+/// A renamed file is looked for this often while it is being sent.
+const SEARCH: Duration = Duration::from_secs(10);
 
 /// The files on their way. Letting go of it breaks them off and waits for the
 /// threads.
@@ -559,6 +568,16 @@ impl Pool {
     /// Whether this step is on its way already.
     fn has(&self, a: &Action) -> bool {
         self.active.iter().any(|r| r.action == *a)
+    }
+
+    /// Whether this file is on its way to Drive already, under whatever name.
+    fn sends(&self, file: &Path) -> bool {
+        let number = local::number(file);
+        number.is_some()
+            && self.active.iter().any(|r| match &r.job {
+                Job::Post(s) => s.number == number && !r.over,
+                Job::Fetch(_) => false,
+            })
     }
 
     /// Uploads on their way, new folders included.
@@ -860,6 +879,10 @@ impl<R: Remote> Engine<R> {
                         Action::Download { .. } | Action::Bring { .. } => {
                             down.push_back(a)
                         }
+                        // Renamed while it is being sent. That ends first, and
+                        // then it gets the new name on Drive.
+                        Action::UploadNew { ref path }
+                            if pool.sends(&self.full(path)) => {}
                         Action::UploadNew { .. }
                         | Action::UploadEdit { .. } => up.push_back(a),
                         a => others.push(a),
@@ -972,6 +995,8 @@ impl<R: Remote> Engine<R> {
                             job,
                             t: t.clone(),
                             thread: None,
+                            moved: None,
+                            over: false,
                         });
                         self.tell(&mut pass, &a, size, pool.show())?;
                         pool.start(n, self.remote.helper(&t));
@@ -993,7 +1018,15 @@ impl<R: Remote> Engine<R> {
             if let Ok((n, got)) = pool.ended.recv_timeout(wait) {
                 if let Some(i) = pool.active.iter().position(|r| r.n == n) {
                     let r = pool.active.remove(i);
-                    let result = got.and_then(|got| self.arrange(&r.job, got));
+                    let result = match got.and_then(|g| self.arrange(&r.job, g))
+                    {
+                        Err(SyncError::Remote(RemoteError::Stopped))
+                            if r.over =>
+                        {
+                            Ok(Changed)
+                        }
+                        r => r,
+                    };
                     if let (Ok(Done), Action::MakeRemoteFolder { path }) =
                         (&result, &r.action)
                     {
@@ -1014,6 +1047,9 @@ impl<R: Remote> Engine<R> {
                 if more && Instant::now() < look_at {
                     continue;
                 }
+            }
+            for r in &mut pool.active {
+                self.stop_if_deleted(r)
             }
             let shown = pool.show();
             if let Some(first) = shown.first() {
@@ -2154,9 +2190,30 @@ impl<R: Remote> Engine<R> {
             id,
             path: path.clone(),
             file: self.full(path),
+            number: local::number(&self.full(path)),
             home,
             seen,
         }))))
+    }
+
+    /// Nobody wants a file on Drive that was deleted here before all of it was
+    /// sent. The system keeps the content for as long as we read it, so the
+    /// upload itself does not notice. A file that only has another name goes on.
+    fn stop_if_deleted(&self, r: &mut Running) {
+        let Job::Post(s) = &r.job else { return };
+        let Some(number) = s.number.filter(|_| !r.over) else {
+            return;
+        };
+        if self.exists(&s.path) || r.moved.is_some_and(|t| t.elapsed() < SEARCH)
+        {
+            return;
+        }
+        if local::has_number(&self.root, number) {
+            r.moved = Some(Instant::now())
+        } else {
+            r.over = true;
+            r.t.cancel.store(true, Relaxed)
+        }
     }
 
     /// Finishes a transfer: the record, and the file in its place.

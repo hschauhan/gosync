@@ -293,6 +293,49 @@ impl Looking {
     }
 }
 
+/// The disk and the number of a file. It keeps them when it is renamed. None if
+/// there is no file, or the system does not tell.
+pub fn number(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::symlink_metadata(path).ok()?;
+        m.is_file().then(|| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether the file with this number is anywhere in the folder. Also true if a
+/// part of the folder could not be read.
+pub fn has_number(root: &Path, wanted: (u64, u64)) -> bool {
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        let list = match fs::read_dir(&dir) {
+            Ok(l) => l,
+            // Deleted since then.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
+        };
+        for e in list.flatten() {
+            if dir == root && e.file_name() == OWN_DIR {
+                continue;
+            }
+            match e.file_type() {
+                Ok(t) if t.is_dir() => todo.push(e.path()),
+                Ok(t) if t.is_file() && number(&e.path()) == Some(wanted) => {
+                    return true
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 /// Whether somebody is probably still writing a file. `calm` is how long it has
 /// to rest, `now` and `mtime` are nanoseconds.
 fn is_fresh(mtime: i64, now: i64, calm: i64) -> bool {

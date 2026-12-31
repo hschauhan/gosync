@@ -1561,3 +1561,73 @@ fn a_file_that_is_being_written_is_left_alone() {
     same(&w);
     assert_eq!(w.read("Work/report.txt"), "two and even more");
 }
+
+/// Uploads two files, and does something to one while both are on their way.
+/// The other one keeps the pass going.
+fn sent_meanwhile(
+    on_demand: bool,
+    change: impl Fn(&std::path::Path) + Send + 'static,
+) -> (World, Vec<Action>) {
+    use std::time::{Duration, Instant};
+    let w = synced();
+    w.write("film.mkv", "a long film");
+    w.write("other.mkv", "another film");
+    let mut e = w.engine();
+    (e.options.on_demand, e.options.shown) = (on_demand, on_demand);
+    (e.options.lanes, e.options.look_every) =
+        (4.into(), Duration::from_millis(200));
+    w.drive.d().slow = Duration::from_secs(4);
+    let root = w.folder();
+    let mut at = None;
+    e.progress = Some(Box::new(move |p| {
+        let up = matches!(p.next, Action::UploadNew { .. });
+        if up && at.is_none() {
+            at = Some(Instant::now())
+        } else if at.is_some_and(|t| t.elapsed().as_millis() > 500)
+            && root.join("film.mkv").exists()
+        {
+            change(&root)
+        }
+        true
+    }));
+    let r = e.sync().unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    assert_eq!(
+        w.drive.d().tree()["other.mkv"].as_deref(),
+        Some("another film")
+    );
+    let mut done = r.done;
+    done.retain(
+        |a| !matches!(a, Action::UploadNew { path } if path == "other.mkv"),
+    );
+    (w, done)
+}
+
+#[test]
+fn a_file_deleted_during_its_upload_is_not_sent() {
+    for on_demand in [false, true] {
+        let (w, done) = sent_meanwhile(on_demand, |root| {
+            fs::remove_file(root.join("film.mkv")).unwrap()
+        });
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(w.drive.d().broken, 1, "it was broken off");
+        assert!(!w.drive.d().tree().contains_key("film.mkv"));
+        assert_eq!(w.drive.d().trashed(), 0);
+        assert!(!w.at("film.mkv").exists(), "it does not come back");
+    }
+}
+
+#[test]
+fn a_file_renamed_during_its_upload_is_sent_once() {
+    let (w, done) = sent_meanwhile(false, |root| {
+        fs::rename(root.join("film.mkv"), root.join("holiday.mkv")).unwrap()
+    });
+    assert_eq!(w.drive.d().broken, 0, "all of it was sent once");
+    assert!(matches!(done[0], Action::UploadNew { .. }), "{done:?}");
+    assert!(matches!(done[1], Action::MoveRemote { .. }), "{done:?}");
+    assert_eq!(
+        w.drive.d().tree()["holiday.mkv"].as_deref(),
+        Some("a long film")
+    );
+    same(&w);
+}
