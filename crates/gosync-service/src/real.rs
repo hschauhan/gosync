@@ -472,6 +472,63 @@ fn from_alpha_3_and_back() {
     assert!(on_drive(&w) == all);
 }
 
+/// The computer starts without what files on demand need, for example with
+/// another boot environment. The folder looks empty then, and that must never be
+/// taken for a deletion. GOSYNC_SWITCH: a program that gets "off" and "on".
+#[test]
+#[ignore = "needs a computer that may show a folder, and somebody to forbid it"]
+fn not_allowed_after_a_restart() {
+    let by = std::env::var_os("GOSYNC_SWITCH").expect("GOSYNC_SWITCH");
+    let switch = |to: &str| {
+        let done = std::process::Command::new(&by).arg(to).status().unwrap();
+        assert!(done.success(), "{to}")
+    };
+    let mut w = world();
+    let quit = |w: &mut World| {
+        assert_eq!(ask(w, &["quit"]), "GoSync ends.");
+        assert!(w.run.take().unwrap().wait().unwrap().success());
+    };
+    w.start();
+    until(&w, "the first sync", || {
+        w.status()["state"] == "idle" && w.at("big.bin").exists()
+    });
+    ask(&w, &["on-demand", "on"]);
+    shown(&w);
+    assert!(files(&w, "free", "docs").unwrap().skipped.is_empty());
+    idle(&w);
+    let (mut all, writes) = (on_drive(&w), w.s.drive.d().writes);
+    quit(&mut w);
+
+    switch("off");
+    w.start();
+    until(&w, "it says so", || w.status()["state"] == "stuck");
+    let s = w.status();
+    println!("{} {}", s["headline"], s["detail"]);
+    let _ = call(&w.e, &["sync"]);
+    // Somebody does not notice, and saves something.
+    let bare = fs::write(w.at("meanwhile.txt"), "saved meanwhile");
+    println!("saved meanwhile: {bare:?}");
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(w.status()["state"], "stuck", "{}", w.status());
+    assert!(on_drive(&w) == all && is_moved(&w.e.folder));
+    let d = w.s.drive.d();
+    assert_eq!((d.writes, d.trashed()), (writes, 0));
+    drop(d);
+
+    // Allowed again: it goes on by itself, and nothing is missing.
+    switch("on");
+    ask(&w, &["sync"]);
+    shown(&w);
+    if bare.is_ok() {
+        all.insert("meanwhile.txt".into(), b"saved meanwhile".to_vec());
+    }
+    until(&w, "all of it is on Drive", || on_drive(&w) == all);
+    idle(&w);
+    same("after that", &read(&w.e.folder), &all);
+    assert_eq!(w.s.drive.d().trashed(), 0);
+    quit(&mut w);
+}
+
 /// Killed again and again, in the middle of everything. Nothing on either side
 /// may be lost or changed.
 #[test]
