@@ -7,12 +7,14 @@
 # menu entry.
 # Only one of the two can be installed.
 #
-# The plugins for Dolphin need KDE Frameworks 6 to be built, maybe on another
+# The plugins for Dolphin need KDE Frameworks to be built, maybe on another
 # computer with the same system:
 #     cmake -S dolphin -B target/dolphin -DCMAKE_BUILD_TYPE=Release \
 #         -DCMAKE_INSTALL_PREFIX=/usr      (on FreeBSD: /usr/local)
 #     cmake --build target/dolphin
 #     DESTDIR=$PWD/target/dolphin-files cmake --install target/dolphin
+# The packages for Linux also need those for KDE Frameworks 5: the same again, in
+# target/dolphin5 and with -DKF=5. Build them on the oldest system.
 # The package takes them from target/dolphin-files, or from the folder in DOLPHIN.
 # KDE is not needed to install the package.
 set -eu
@@ -88,14 +90,20 @@ files() {
         ln -s "$1/$lib/gosync/$menu" "$p/$lib/$at/gosync-menu.so"
     done
     if [ -d "$dolphin$1" ]; then
-        for f in overlayicon/gosync_emblems kfileitemaction/gosync_actions; do
-            from=$(cd "$dolphin$1" && find . -path "*/kf6/$f.so")
-            [ -n "$from" ] || fail "$f.so is missing in $dolphin"
-            # Not always where the system that built them has its plugins.
-            to=$p/$lib/qt6/plugins/kf6/$f.so
-            install -d "$(dirname "$to")"
-            install -m 755 "$dolphin$1/$from" "$to"
-            strip "$to"
+        # FreeBSD only has the Dolphin of KDE Frameworks 6.
+        versions="5 6"
+        [ "$1" != /usr/local ] || versions=6
+        for kf in $versions; do
+            for f in overlayicon/gosync_emblems \
+                kfileitemaction/gosync_actions; do
+                from=$(cd "$dolphin$1" && find . -path "*/kf$kf/$f.so")
+                [ -n "$from" ] || fail "kf$kf/$f.so is missing in $dolphin"
+                # Not always where the system that built them has its plugins.
+                to=$p/$lib/qt$kf/plugins/kf$kf/$f.so
+                install -d "$(dirname "$to")"
+                install -m 755 "$dolphin$1/$from" "$to"
+                strip "$to"
+            done
         done
     else
         echo "Without the plugins for Dolphin: see the top of make.sh" >&2
@@ -302,6 +310,7 @@ Recommends: xdg-utils"
 /usr/$lib/nautilus/extensions-4/gosync-menu.so
 /usr/$lib/nautilus/extensions-3.0/gosync-menu.so"
         [ ! -d "$dolphin/usr" ] || more="$more
+/usr/$lib/qt5/plugins/kf5/*/gosync_*.so
 /usr/$lib/qt6/plugins/kf6/*/gosync_*.so"
     }
     cat > "$root.spec" <<END
@@ -333,8 +342,8 @@ END
         --define "_rpmdir $out" --define "_build_id_links none" \
         --define "_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm" \
         --define "__os_install_post %{nil}" \
-        --define "__requires_exclude_from ^.*/kf6/.*$" \
-        --define "__provides_exclude_from ^.*/kf6/.*$" "$root.spec"
+        --define "__requires_exclude_from ^.*/kf[56]/.*$" \
+        --define "__provides_exclude_from ^.*/kf[56]/.*$" "$root.spec"
     rm -f "$root.spec"
 }
 

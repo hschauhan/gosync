@@ -22,7 +22,8 @@ constexpr int Pause = 20 * 1000;
 class GoSyncEmblems : public KOverlayIconPlugin
 {
     Q_OBJECT
-    Q_PLUGIN_METADATA(IID "org.kde.overlayicon.gosync")
+    // An older Dolphin of KDE 5 leaves out plugins that do not say who they are.
+    Q_PLUGIN_METADATA(IID "org.kde.overlayicon.gosync" FILE "emblems.json")
 
 public:
     GoSyncEmblems()
