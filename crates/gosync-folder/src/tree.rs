@@ -6,6 +6,7 @@
 //! back that could get lost.
 
 use crate::arrive::{read_at, Source, Way};
+use crate::echo::{Found, Names};
 use crate::opened::{day, Day, Opened};
 use gosync_core::engine::part_name;
 use gosync_core::local::{hash_file, Mark, OWN_DIR};
@@ -16,10 +17,12 @@ use std::fs::{self, File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{
-    DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    DirBuilderExt, DirEntryExt, FileExt, MetadataExt, OpenOptionsExt,
+    PermissionsExt,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -139,6 +142,9 @@ struct Handle {
 /// Hears that a folder was looked into, or that a file came or went.
 type News = Box<dyn Fn() + Send + Sync>;
 
+/// Rings when something may have changed behind the shown folder.
+type Bell = SyncSender<()>;
+
 /// So often a file is looked at, if the system moves its times meanwhile.
 const LOOKS: usize = 5;
 
@@ -169,6 +175,7 @@ struct Inner {
     /// The folders that programs looked into last, the newest first.
     listed: Mutex<VecDeque<PathBuf>>,
     news: OnceLock<News>,
+    bell: OnceLock<Bell>,
     /// Only one program may show this folder.
     _only: File,
 }
@@ -414,6 +421,7 @@ impl Tree {
             )),
             listed: Mutex::default(),
             news: OnceLock::new(),
+            bell: OnceLock::new(),
             _only: only,
         })))
     }
@@ -423,7 +431,7 @@ impl Tree {
     }
 
     /// Where something is now, below the hidden folder.
-    fn path(&self, ino: u64) -> io::Result<PathBuf> {
+    pub(crate) fn path(&self, ino: u64) -> io::Result<PathBuf> {
         let nodes = self.0.nodes.lock().unwrap();
         match nodes.all.get(&ino).and_then(|n| n.path.clone()) {
             Some(p) => Ok(p),
@@ -558,6 +566,21 @@ impl Tree {
         }
     }
 
+    /// To be called after the engine has done something to the files, so that
+    /// open file managers hear of it.
+    pub fn changed(&self) {
+        if let Some(bell) = self.0.bell.get() {
+            // If it is full, then it rings already.
+            let _ = bell.try_send(());
+        }
+    }
+
+    pub(crate) fn on_change(&self) -> Receiver<()> {
+        let (bell, rings) = sync_channel(1);
+        let _ = self.0.bell.set(bell);
+        rings
+    }
+
     /// The folders that programs looked into last, the newest first.
     pub fn listed(&self) -> Vec<PathBuf> {
         self.0.listed.lock().unwrap().iter().cloned().collect()
@@ -649,14 +672,21 @@ impl Tree {
         Ok(true)
     }
 
-    /// The names in a folder. A number is only for those that have one.
+    /// The names in a folder.
     pub fn list(&self, ino: u64) -> io::Result<Vec<(OsString, What)>> {
         let path = self.path(ino)?;
-        let mut out = vec![];
-        for e in fs::read_dir(self.full(&path))? {
+        let names = self.names(&path)?;
+        self.note_list(&path);
+        Ok(names.into_iter().map(|(n, f)| (n, f.0)).collect())
+    }
+
+    /// The same with the numbers of the files on the disk.
+    pub(crate) fn names(&self, path: &Path) -> io::Result<Names> {
+        let mut out = Names::new();
+        for e in fs::read_dir(self.full(path))? {
             let e = e?;
             let name = e.file_name();
-            if ino == TOP && name == OWN_DIR {
+            if path.as_os_str().is_empty() && name == OWN_DIR {
                 continue;
             }
             let kind = e.file_type()?;
@@ -667,10 +697,25 @@ impl Tree {
             } else {
                 What::File
             };
-            out.push((name, what))
+            out.insert(name, (what, e.ino()));
         }
-        self.note_list(&path);
         Ok(out)
+    }
+
+    /// The same for one name.
+    pub(crate) fn found(&self, path: &Path) -> Option<Found> {
+        let (who, m) = self.see(path).ok()?;
+        let what = match who {
+            Who::Mark(_) => What::File,
+            _ => attr(0, &m).what,
+        };
+        Some((what, m.ino()))
+    }
+
+    /// When something came to a folder or went from it.
+    pub(crate) fn time(&self, path: &Path) -> Option<SystemTime> {
+        let m = fs::symlink_metadata(self.full(path)).ok()?;
+        m.is_dir().then(|| m.modified().ok())?
     }
 
     /// The content of a mark, shared by everybody who wants it.
@@ -1003,6 +1048,7 @@ impl Tree {
             }
         }
         self.news();
+        self.changed();
         Ok(true)
     }
 
@@ -1134,6 +1180,7 @@ impl Tree {
             nodes.all.get_mut(&ino).unwrap().who = Who::Mark(mark.clone())
         }
         self.news();
+        self.changed();
         Ok(Some(Freed::Yes(mark.size)))
     }
 

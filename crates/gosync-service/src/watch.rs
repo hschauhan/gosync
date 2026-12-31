@@ -714,3 +714,47 @@ mod tests {
         assert!(Watch::new(&dir.path().join("file"), || {}).is_err());
     }
 }
+
+/// For tests: what a file manager hears about one folder.
+#[cfg(test)]
+pub struct Reports(OwnedFd);
+
+#[cfg(test)]
+impl Reports {
+    pub fn of(dir: &Path) -> Reports {
+        let queue = sys::init().unwrap();
+        sys::add(&queue, dir, WANTED).unwrap();
+        // It has looked into the folder too.
+        let _ = std::fs::read_dir(dir).unwrap().count();
+        Reports(queue)
+    }
+
+    /// Since the last time. `+` came, `-` went, `*` something about it is new.
+    pub fn new(&self) -> Vec<String> {
+        let mut buf = vec![0u8; 256 * 1024];
+        // SAFETY: at most as many bytes as there is room for.
+        let n = unsafe {
+            libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+        };
+        let mut rest = &buf[..n.max(0) as usize];
+        let mut out = vec![];
+        while !rest.is_empty() {
+            let part = |i: usize| {
+                u32::from_ne_bytes(rest[i..i + 4].try_into().unwrap())
+            };
+            let (what, end) = (part(4), 16 + part(12) as usize);
+            let name = rest[16..end].split(|b| *b == 0).next().unwrap();
+            let sign = match what {
+                w if w & (CREATE | MOVED_TO) != 0 => "+",
+                w if w & (DELETE | MOVED_FROM) != 0 => "-",
+                w if w & ATTRIB != 0 => "*",
+                _ => "",
+            };
+            if !sign.is_empty() && !name.is_empty() {
+                out.push(format!("{sign}{}", String::from_utf8_lossy(name)))
+            }
+            rest = &rest[end..]
+        }
+        out
+    }
+}

@@ -453,6 +453,14 @@ impl View {
         #[cfg(not(any(test, feature = "pretend", debug_assertions)))]
         false
     }
+
+    /// Open file managers hear of what the engine has done.
+    #[cfg(unix)]
+    fn files_changed(&self) {
+        if let Some(t) = self.tree.get() {
+            t.changed()
+        }
+    }
 }
 
 /// Tells the window to draw itself again.
@@ -1181,7 +1189,13 @@ impl Loop {
                         })
                     }
                     Cmd::Delete(paths, really, to) => {
-                        let tell = |a| self.set(|v| v.log(a));
+                        let tell = |a| {
+                            self.set(|v| {
+                                #[cfg(unix)]
+                                v.files_changed();
+                                v.log(a)
+                            })
+                        };
                         let done = delete(&mut engine, &paths, really, &tell);
                         let _ = to.send(done);
                         if !really {
@@ -1583,6 +1597,8 @@ impl Loop {
                     rows.push(Row::new(&p.next, p.size, v.moved.clone()));
                 }
                 v.progress = Some(Step { at: p, rows });
+                #[cfg(unix)]
+                v.files_changed();
             }
             wake();
             !halt.load(Relaxed) && waiting.load(Relaxed) == 0
@@ -1685,6 +1701,8 @@ impl Loop {
                 }
                 Err(e) => self.failed(v, e),
             }
+            #[cfg(unix)]
+            v.files_changed();
             if let Some((note, text)) = message.filter(|_| v.notify) {
                 let n = v.note.as_ref().map_or(0, |n| n.0);
                 v.note = Some((n + 1, note, text))
