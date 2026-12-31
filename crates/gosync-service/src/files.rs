@@ -8,7 +8,7 @@ use crate::demand::KEEP_FREE;
 use crate::words::{count, months, size, DELETE, FREE, OFFLINE};
 use crate::worker::{Cmd, Handle, Note, Question};
 pub use crate::worker::{Far, Outcome};
-use gosync_core::local::{Mark, OWN_DIR};
+use gosync_core::local::{self, Mark, OWN_DIR};
 use gosync_core::store::Store;
 use gosync_core::{Action, Known};
 use gosync_folder::tree::Freed;
@@ -292,8 +292,11 @@ fn free(w: &Handle, found: &Found, tell: Tell) -> Result<Outcome, String> {
     let all: Vec<_> = all
         .into_iter()
         .map(|(p, m)| (p, m.as_ref().map_or(0, |m| m.size), m))
-        // There is nothing to gain.
-        .filter(|a| a.2.is_none() || a.1 > 0)
+        // There is nothing to gain, or it never goes to Drive.
+        .filter(|(p, size, mark)| match mark {
+            Some(_) => *size > 0,
+            None => !local::is_lock(p) && !local::ignored(local::name(p)),
+        })
         .collect();
     let mut done = remove(w, found, all, &|_| Ok(true), tell)?;
     done.skipped.append(&mut skipped);
