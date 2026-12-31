@@ -3,7 +3,7 @@
 
 //! Content that is on its way from Drive, and who waits for it.
 
-use gosync_core::local::Mark;
+use gosync_core::local::{hash, Mark};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -203,11 +203,11 @@ impl Way {
     }
 
     /// Whether such a read is only somebody who looks what kind of file it is.
-    /// A file that is not longer than that comes as a whole, for then it is
-    /// here and can be checked.
-    pub fn only_a_look(&self, from: u64, len: u64) -> bool {
-        self.mark.size > HEAD
-            && from.saturating_add(len) <= HEAD
+    /// A file that is not longer than that comes as a whole and stays, unless
+    /// it is read by a file manager: that would look into every small file.
+    pub fn only_a_look(&self, from: u64, len: u64, manager: bool) -> bool {
+        let small = self.mark.size <= HEAD;
+        (manager && small || !small && from.saturating_add(len) <= HEAD)
             && matches!(self.state.lock().unwrap().whole, Whole::Not)
     }
 
@@ -294,7 +294,9 @@ impl Way {
         drop(s);
         let got = source.piece(&self.mark, start, size).and_then(|d| {
             // Less than asked for would look like the end of the file.
-            if d.len() as u64 == size {
+            // A whole file may be copied from here, so it is checked.
+            let whole = size == self.mark.size;
+            if d.len() as u64 == size && (!whole || hash(&d) == self.mark.md5) {
                 Ok(Arc::new(d))
             } else {
                 Err(io::Error::from_raw_os_error(libc::EIO))

@@ -173,6 +173,44 @@ fn world() -> World {
     w
 }
 
+/// It reads small files whose ending it does not know. They stay on Drive only,
+/// until a program opens them.
+#[test]
+#[ignore = "needs a computer that may show a folder"]
+fn a_file_manager_brings_no_small_files() {
+    let mut w = world();
+    w.start();
+    until(&w, "the first sync", || w.status()["state"] == "idle");
+    ask(&w, &["on-demand", "on"]);
+    shown(&w);
+    idle(&w);
+    let (one, good) = ("docs/7.bin", bytes(7, 7001));
+    let away = || {
+        let at = crate::demand::hidden(&w.e.folder).join(one);
+        fs::symlink_metadata(at).unwrap().is_symlink()
+    };
+    let cat = ["/bin/cat", "/usr/bin/cat"].map(Path::new);
+    let cat = cat.into_iter().find(|p| p.exists()).unwrap();
+    // GoSync knows a file manager by its name.
+    let programs = tempfile::tempdir().unwrap();
+    let nautilus = programs.path().join("nautilus");
+    fs::copy(cat, &nautilus).unwrap();
+    let reads = |program: &Path| {
+        let mut c = std::process::Command::new(program);
+        let out = c.arg(w.at(one)).output().unwrap();
+        assert!(out.stdout == good, "{program:?}: {out:?}")
+    };
+    for _ in 0..3 {
+        files(&w, "free", one).unwrap();
+        assert!(away(), "it was freed");
+        reads(&nautilus);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(away(), "only looking at it has brought it here");
+        reads(cat);
+        until(&w, "the file is here", || !away());
+    }
+}
+
 /// A file manager that is busy for longer than others may be: it still hears
 /// about every file.
 #[test]

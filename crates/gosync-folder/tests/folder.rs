@@ -361,6 +361,44 @@ fn a_look_at_the_beginning_downloads_nothing() {
     assert!(w.away("big"));
 }
 
+/// It does not know every ending. The user has just freed such a file, or only
+/// opens the folder.
+#[test]
+fn a_file_manager_brings_no_small_files() {
+    let w = World::new(&[("a.gdb", b"set x = 1"), ("b", b"bb")]);
+    let ino = w.attr("a.gdb").unwrap().ino;
+    let look = || {
+        let fh = w.tree.open_for(ino, false, true).unwrap();
+        let all = w.tree.read(fh, 0, 131072);
+        w.tree.close(fh);
+        all
+    };
+    for _ in 0..3 {
+        assert_eq!(look().unwrap(), b"set x = 1");
+    }
+    assert_eq!(w.traffic(), (9, 0), "and Drive is asked only once");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(w.away("a.gdb"));
+    // Opened by a program, also while the file manager has it open.
+    let fh = w.tree.open_for(ino, false, true).unwrap();
+    assert_eq!(w.read("a.gdb").unwrap(), b"set x = 1");
+    until("the file is here", || !w.away("a.gdb"));
+    assert_eq!(w.tree.read(fh, 4, 100).unwrap(), b"x = 1");
+    w.tree.close(fh);
+    // Freed again: that is what it was about.
+    assert!(matches!(w.free("a.gdb", b"set x = 1"), Ok(Freed::Yes(9))));
+    assert_eq!(look().unwrap(), b"set x = 1");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(w.away("a.gdb"));
+    // What it writes is an edit like any other.
+    let ino = w.attr("b").unwrap().ino;
+    let fh = w.tree.open_for(ino, true, true).unwrap();
+    w.tree.write(fh, 0, b"B").unwrap();
+    w.tree.close(fh);
+    assert!(!w.away("b"));
+    assert_eq!(w.read("b").unwrap(), b"Bb");
+}
+
 #[test]
 fn a_file_that_was_read_is_here() {
     let data = big(3, 3 * MB + 7);
