@@ -414,10 +414,13 @@ impl Filesystem for Shown {
         r: ReplyOpen,
     ) {
         // It gets the picture of an unknown file, and nothing is downloaded.
-        if self.tree.is_away(ino.0) && reader::by_itself(q.pid()) {
+        let away = self.tree.is_away(ino.0);
+        if away && reader::by_itself(q.pid()) {
             return r.error(Errno::EACCES);
         }
-        match self.tree.open(ino.0, writes(flags)) {
+        // To find out what kind of file it is, if the name does not say it.
+        let manager = away && reader::is_file_manager(q.pid());
+        match self.tree.open_for(ino.0, writes(flags), manager) {
             Ok(fh) => r.opened(FileHandle(fh), FopenFlags::empty()),
             Err(e) => r.error(e.into()),
         }

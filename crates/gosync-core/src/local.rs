@@ -217,6 +217,12 @@ pub fn full(root: &Path, rel: &str) -> PathBuf {
     p
 }
 
+/// The checksum of what is in memory.
+pub fn hash(data: &[u8]) -> String {
+    let all = Md5::digest(data);
+    all.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Reads in small pieces, so that large files need no more memory than small
 /// ones.
 pub fn hash_file(path: &Path) -> io::Result<String> {

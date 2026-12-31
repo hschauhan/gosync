@@ -15,6 +15,35 @@ pub fn nobody_asked(name: &str) -> bool {
         || PART.iter().any(|p| name.contains(p))
 }
 
+/// Programs that show folders and the desktop. If the name of a file does not
+/// say what it is, they read its beginning.
+const MANAGERS: [&str; 13] = [
+    "thunar",
+    "nautilus",
+    "nemo",
+    "nemo-desktop",
+    "caja",
+    "dolphin",
+    "konqueror",
+    "krusader",
+    "plasmashell",
+    "pcmanfm",
+    "pcmanfm-qt",
+    "io.elementary.f",
+    "xfdesktop",
+];
+
+fn shows_folders(name: &str) -> bool {
+    // The window in which other programs let the user choose a file.
+    name.starts_with("xdg-desktop-por")
+        || MANAGERS.contains(&name.to_lowercase().as_str())
+}
+
+/// Whether this program is a file manager.
+pub fn is_file_manager(pid: u32) -> bool {
+    name(pid).is_some_and(|n| shows_folders(&n))
+}
+
 /// Helpers of KDE. They have one name for all they do, also for copying. What it
 /// is stands in the first arguments.
 const HELPERS: [&str; 2] = ["kioworker", "kioslave5"];
@@ -133,6 +162,17 @@ mod tests {
         for n in ["thunar", "nautilus", "cp", "evince", "firefox", "mpv"] {
             assert!(!nobody_asked(n), "{n}")
         }
+    }
+
+    #[test]
+    fn who_is_a_file_manager() {
+        for n in ["Thunar", "nautilus", "dolphin", "xdg-desktop-portal-gnome"] {
+            assert!(shows_folders(n), "{n}")
+        }
+        for n in ["cp", "firefox", "mousepad", "nautilus-x", "kioworker", ""] {
+            assert!(!shows_folders(n), "{n}")
+        }
+        assert!(!is_file_manager(std::process::id()));
     }
 
     #[test]

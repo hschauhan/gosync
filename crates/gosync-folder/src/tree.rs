@@ -137,6 +137,8 @@ struct Handle {
     file: Mutex<Option<Arc<File>>>,
     /// Where it comes from, if it was not here at first.
     way: Option<Arc<Way>>,
+    /// A file manager has it open.
+    manager: bool,
 }
 
 /// Hears that a folder was looked into, or that a file came or went.
@@ -736,10 +738,16 @@ impl Tree {
         ino: u64,
         file: Option<Arc<File>>,
         way: Option<Arc<Way>>,
+        manager: bool,
     ) -> u64 {
         let fh = self.0.next.fetch_add(1, Relaxed);
         let file = Mutex::new(file);
-        let handle = Arc::new(Handle { ino, file, way });
+        let handle = Arc::new(Handle {
+            ino,
+            file,
+            way,
+            manager,
+        });
         self.0.open.lock().unwrap().insert(fh, handle);
         fh
     }
@@ -765,6 +773,16 @@ impl Tree {
 
     /// Opens a file. This never waits for Drive.
     pub fn open(&self, ino: u64, write: bool) -> io::Result<u64> {
+        self.open_for(ino, write, false)
+    }
+
+    /// The same. What a file manager only reads, stays on Drive if it is small.
+    pub fn open_for(
+        &self,
+        ino: u64,
+        write: bool,
+        manager: bool,
+    ) -> io::Result<u64> {
         // Nobody may replace the file between the look and the opening.
         let _turn = Turn::take(&self.0.root)?;
         let path = self.path(ino)?;
@@ -782,13 +800,16 @@ impl Tree {
             n.who = now.clone()
         }
         match now {
-            Who::Mark(mark) => Ok(self.add(ino, None, Some(self.way(&mark)))),
+            Who::Mark(mark) => {
+                let way = Some(self.way(&mark));
+                Ok(self.add(ino, None, way, manager))
+            }
             _ if m.is_dir() => err(libc::EISDIR),
             _ if !m.is_file() => err(libc::ELOOP),
             _ => {
                 let f = self.open_here(&path, write)?;
                 self.used(&f);
-                Ok(self.add(ino, Some(Arc::new(f)), None))
+                Ok(self.add(ino, Some(Arc::new(f)), None, manager))
             }
         }
     }
@@ -811,7 +832,7 @@ impl Tree {
         match made {
             Ok(f) => {
                 let a = self.number(&path, 1)?;
-                let fh = self.add(a.ino, Some(Arc::new(f)), None);
+                let fh = self.add(a.ino, Some(Arc::new(f)), None, false);
                 Ok((a, fh))
             }
             // It came from Drive a moment ago.
@@ -846,7 +867,7 @@ impl Tree {
         match (here, &h.way) {
             (Some(f), _) => read_at(&f, from, len),
             (None, Some(way)) => {
-                if way.only_a_look(from, len) {
+                if way.only_a_look(from, len, h.manager) {
                     self.remember(way)
                 } else {
                     self.begin(way)
