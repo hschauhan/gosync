@@ -42,6 +42,9 @@ Two things about each release: what's new, and what's fixed.
 - A large file that is being copied into the folder is left alone until it is
   finished (#102). Before, GoSync read it again and again, and said that it "keeps
   changing".
+- The upload of a file stops if you delete the file meanwhile, also while other
+  files are being uploaded. If you rename it, it is uploaded once and not twice
+  (#103).
 - On FreeBSD and Linux, the window closed by itself when it was about to show a
   notification. The sync went on (#97).
 - An edit that you had undone could come back if the connection was lost at the

@@ -39,6 +39,8 @@ pub struct Drive {
     pub writes: usize,
     /// Makes every request take this long.
     pub delay: Duration,
+    /// An upload takes so much longer.
+    pub slow: Duration,
     /// So many uploads arrive with a wrong byte.
     pub garble: usize,
     /// Bytes handed out in downloads.
@@ -71,9 +73,10 @@ impl Sum {
 
 impl Drive {
     /// Reads a file that is being uploaded, and damages it if asked to.
-    fn receive(&mut self, from: &Path) -> Result<Vec<u8>> {
-        let mut data =
-            fs::read(from).map_err(|e| RemoteError::Other(e.to_string()))?;
+    fn receive(&mut self, mut from: fs::File) -> Result<Vec<u8>> {
+        let mut data = vec![];
+        std::io::Read::read_to_end(&mut from, &mut data)
+            .map_err(|e| RemoteError::Other(e.to_string()))?;
         if self.garble > 0 && !data.is_empty() {
             self.garble -= 1;
             data[0] ^= 1;
@@ -276,13 +279,8 @@ impl Fake {
         })
     }
 
-    /// Carries out a request with the delays and faults that were asked for.
-    fn call<T>(
-        &self,
-        write: bool,
-        f: impl FnOnce(&mut Drive) -> Result<T>,
-    ) -> Result<T> {
-        let delay = self.d().delay;
+    /// Until it is broken off.
+    fn wait(&self, delay: Duration) -> Result<()> {
         let end = Instant::now() + delay;
         while Instant::now() < end {
             if self.1.cancel.load(Relaxed) {
@@ -292,6 +290,17 @@ impl Fake {
             let left = end.saturating_duration_since(Instant::now());
             std::thread::sleep(left.min(Duration::from_millis(20)))
         }
+        Ok(())
+    }
+
+    /// Carries out a request with the delays and faults that were asked for.
+    fn call<T>(
+        &self,
+        write: bool,
+        f: impl FnOnce(&mut Drive) -> Result<T>,
+    ) -> Result<T> {
+        let delay = self.d().delay;
+        self.wait(delay)?;
         let mut d = self.d();
         let failing = match &mut d.fail_in {
             Some(0) => true,
@@ -312,6 +321,12 @@ impl Fake {
             r
         }
     }
+}
+
+/// At the start of an upload, as the real one does. Whatever becomes of the
+/// name after that, the content stays.
+fn open(from: &Path) -> Result<fs::File> {
+    fs::File::open(from).map_err(|e| RemoteError::Other(e.to_string()))
 }
 
 impl Remote for Fake {
@@ -418,6 +433,9 @@ impl Remote for Fake {
         name: &str,
         from: &Path,
     ) -> Result<RemoteFile> {
+        let from = open(from)?;
+        let slow = self.d().slow;
+        self.wait(slow)?;
         self.call(true, |d| {
             if d.items.contains_key(id) {
                 return Err(RemoteError::AlreadyExists);
@@ -428,6 +446,9 @@ impl Remote for Fake {
     }
 
     fn update_file(&mut self, id: &str, from: &Path) -> Result<RemoteFile> {
+        let from = open(from)?;
+        let slow = self.d().slow;
+        self.wait(slow)?;
         self.call(true, |d| {
             let data = d.receive(from)?;
             let was = d.items.get(id).map(|f| f.1.clone()).unwrap_or_default();
