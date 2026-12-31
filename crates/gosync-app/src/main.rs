@@ -37,9 +37,11 @@ use gosync_service::demo;
 #[cfg(debug_assertions)]
 use gosync_service::scene;
 use gosync_service::{link, settings, worker};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::mpsc::channel;
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{channel, sync_channel};
+use std::sync::{Arc, Mutex};
 
 use gosync_service::USAGE;
 /// The demo is for testing GoSync, so only debug builds have it.
@@ -98,114 +100,60 @@ fn main() -> eframe::Result {
         needs::say(&text);
         std::process::exit(1);
     }
-    let cloud = art::Cloud::load();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("GoSync")
-            .with_app_id("gosync")
-            .with_visible(!hidden)
-            .with_inner_size([860.0, 640.0])
-            .with_min_inner_size([700.0, 460.0])
-            .with_icon(egui::IconData {
-                rgba: cloud.rgba(128),
-                width: 128,
-                height: 128,
+    // Rings when there is something to do. A window has its own bell.
+    let (ring, woken) = sync_channel(1);
+    let shown: Arc<Mutex<Option<egui::Context>>> = Default::default();
+    let bell = shown.clone();
+    let wake: worker::Wake = Arc::new(move || {
+        let _ = ring.try_send(());
+        let window = bell.lock().unwrap().clone();
+        if let Some(c) = window {
+            c.request_repaint()
+        }
+    });
+    let make = move || new_gui(env, wake, hidden, demo);
+    let (mut make, gui) = (Some(make), Rc::new(RefCell::new(None)));
+    let no_hiding = no_hiding();
+    if hidden && no_hiding {
+        // It would be seen. So there is none, until somebody wants it.
+        let mut g = make.take().unwrap()();
+        g.background(&woken);
+        *gui.borrow_mut() = Some(g)
+    }
+    let end = loop {
+        if gui.borrow().as_ref().is_some_and(|g| g.ends()) {
+            break Ok(());
+        }
+        let (make, gui2, shown2) = (make.take(), gui.clone(), shown.clone());
+        let end = eframe::run_native(
+            "GoSync",
+            options(!hidden || no_hiding),
+            Box::new(move |cc| {
+                let ctx = &cc.egui_ctx;
+                theme::setup(ctx);
+                *shown2.lock().unwrap() = Some(ctx.clone());
+                if let Some(make) = make {
+                    let gui = make();
+                    if hidden && gui.visible {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(
+                            true,
+                        ))
+                    }
+                    #[cfg(debug_assertions)]
+                    let gui = show_for_picture(gui, ctx);
+                    *gui2.borrow_mut() = Some(gui)
+                }
+                Ok(Box::new(Window(gui2)))
             }),
-        ..Default::default()
+        );
+        *shown.lock().unwrap() = None;
+        let mut gui = gui.borrow_mut();
+        match gui.as_mut().filter(|g| end.is_ok() && g.only_tray()) {
+            Some(g) => g.background(&woken),
+            None => break end,
+        }
     };
-    let end = eframe::run_native(
-        "GoSync",
-        options,
-        Box::new(move |cc| {
-            theme::setup(&cc.egui_ctx);
-            let ctx = Arc::new(OnceLock::new());
-            let _ = ctx.set(cc.egui_ctx.clone());
-            let wake: worker::Wake = Arc::new(move || {
-                if let Some(c) = ctx.get() {
-                    c.request_repaint()
-                }
-            });
-            let (send, recv) = channel();
-            let poke = wake.clone();
-            let look = tray::Look {
-                phase: worker::Phase::Idle,
-                attention: false,
-                text: String::new(),
-            };
-            let on: tray::OnEvent = Arc::new(move |e| {
-                let _ = send.send(e);
-                poke();
-            });
-            let tray = tray::Tray::new(look, on, hidden);
-            // without a tray there would be no way in
-            let hide = hidden && tray.is_some();
-            let mut gui = ui::Gui::new(env, wake, recv).with_tray(tray);
-            #[cfg(any(test, debug_assertions))]
-            if demo {
-                gui.start_demo(false)
-            }
-            if !demo {
-                gui.connect()
-            }
-            gui.hide_frames = if hide { 3 } else { 0 };
-            gui.visible = !hide;
-            if hidden && !hide {
-                cc.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Visible(true))
-            }
-            // For pictures, for example GOSYNC_SHOW="settings dark"
-            #[cfg(debug_assertions)]
-            for word in std::env::var("GOSYNC_SHOW")
-                .unwrap_or_default()
-                .split_whitespace()
-            {
-                #[cfg(debug_assertions)]
-                if let Some(s) = scene::Scene::parse(word) {
-                    gui.leave_demo();
-                    gui.worker = Some(worker::Worker::scene(s));
-                }
-                if let Some(n) = word.strip_prefix("step") {
-                    gui.show_step(n.parse().unwrap_or(1))
-                }
-                if let Some(folder) = word.strip_prefix("in:") {
-                    gui.where_to = folder.into()
-                }
-                match word {
-                    "folders" => gui.page = ui::Page::Folders,
-                    "account" => gui.page = ui::Page::Account,
-                    "settings" => gui.page = ui::Page::Settings,
-                    "key" => gui.own_key = true,
-                    // Files on demand, with one folder that is always here.
-                    "demand" => {
-                        let mut v = gui.w().view();
-                        (v.on_demand, v.shown) = (true, true);
-                        let at = v.folders.iter().map(|f| f.path.clone());
-                        let one = at.skip(1).find(|p| !p.contains('/'));
-                        v.kept_paths = one.into_iter().collect()
-                    }
-                    "choose" => gui.choose_file(),
-                    "enable" => gui.show_step_three(false),
-                    "enabling" => gui.show_step_three(true),
-                    "signin" => gui.sign_in_button(),
-                    // with --demo: looks like the real thing
-                    "real" => gui.demo_home = None,
-                    "dark" => cc.egui_ctx.set_theme(egui::Theme::Dark),
-                    "light" => cc.egui_ctx.set_theme(egui::Theme::Light),
-                    "delete" => gui
-                        .w()
-                        .send(worker::Cmd::Demo(demo::DemoOp::DeleteMany)),
-                    "conflict" => {
-                        gui.w().send(worker::Cmd::Demo(demo::DemoOp::Conflict))
-                    }
-                    "offline" => gui
-                        .w()
-                        .send(worker::Cmd::Demo(demo::DemoOp::Connection)),
-                    _ => {}
-                }
-            }
-            Ok(Box::new(gui))
-        }),
-    );
+    drop(gui);
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Err(e) = &end {
         needs::say(&needs::failed(&e.to_string()));
@@ -222,4 +170,137 @@ fn main() -> eframe::Result {
         eprintln!("gosync: the new version does not start: {e}")
     }
     end
+}
+
+/// What is on the screen. The rest of it lives longer than that, if the window
+/// is closed and only the icon in the tray stays.
+struct Window(Rc<RefCell<Option<ui::Gui>>>);
+
+impl eframe::App for Window {
+    /// Also runs while the window is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(g) = &mut *self.0.borrow_mut() {
+            g.step(ctx)
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        if let Some(g) = &mut *self.0.borrow_mut() {
+            g.draw(ui)
+        }
+    }
+}
+
+fn options(visible: bool) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("GoSync")
+            .with_app_id("gosync")
+            .with_visible(visible)
+            .with_inner_size([860.0, 640.0])
+            .with_min_inner_size([700.0, 460.0])
+            .with_icon(egui::IconData {
+                rgba: art::Cloud::load().rgba(128),
+                width: 128,
+                height: 128,
+            }),
+        ..Default::default()
+    }
+}
+
+/// Whether the window will be one of Wayland, where a program cannot hide it.
+/// winit decides in the same way.
+fn no_hiding() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    cfg!(all(unix, not(target_os = "macos")))
+        && (set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"))
+}
+
+/// The tray icon, and what the window shows. Connects to gosyncd.
+fn new_gui(
+    env: settings::Env,
+    wake: worker::Wake,
+    hidden: bool,
+    demo: bool,
+) -> ui::Gui {
+    let (send, recv) = channel();
+    let poke = wake.clone();
+    let look = tray::Look {
+        phase: worker::Phase::Idle,
+        attention: false,
+        text: String::new(),
+    };
+    let on: tray::OnEvent = Arc::new(move |e| {
+        let _ = send.send(e);
+        poke();
+    });
+    let tray = tray::Tray::new(look, on, hidden);
+    // without a tray there would be no way in
+    let hide = hidden && tray.is_some();
+    let mut gui = ui::Gui::new(env, wake, recv).with_tray(tray);
+    #[cfg(any(test, debug_assertions))]
+    if demo {
+        gui.start_demo(false)
+    }
+    if !demo {
+        gui.connect()
+    }
+    gui.no_hiding = no_hiding();
+    gui.hide_frames = if hide && !gui.no_hiding { 3 } else { 0 };
+    gui.visible = !hide;
+    gui
+}
+
+/// For pictures, for example GOSYNC_SHOW="settings dark"
+#[cfg(debug_assertions)]
+fn show_for_picture(mut gui: ui::Gui, ctx: &egui::Context) -> ui::Gui {
+    for word in std::env::var("GOSYNC_SHOW")
+        .unwrap_or_default()
+        .split_whitespace()
+    {
+        #[cfg(debug_assertions)]
+        if let Some(s) = scene::Scene::parse(word) {
+            gui.leave_demo();
+            gui.worker = Some(worker::Worker::scene(s));
+        }
+        if let Some(n) = word.strip_prefix("step") {
+            gui.show_step(n.parse().unwrap_or(1))
+        }
+        if let Some(folder) = word.strip_prefix("in:") {
+            gui.where_to = folder.into()
+        }
+        match word {
+            "folders" => gui.page = ui::Page::Folders,
+            "account" => gui.page = ui::Page::Account,
+            "settings" => gui.page = ui::Page::Settings,
+            "key" => gui.own_key = true,
+            // Files on demand, with one folder that is always here.
+            "demand" => {
+                let mut v = gui.w().view();
+                (v.on_demand, v.shown) = (true, true);
+                let at = v.folders.iter().map(|f| f.path.clone());
+                let one = at.skip(1).find(|p| !p.contains('/'));
+                v.kept_paths = one.into_iter().collect()
+            }
+            "choose" => gui.choose_file(),
+            "enable" => gui.show_step_three(false),
+            "enabling" => gui.show_step_three(true),
+            "signin" => gui.sign_in_button(),
+            // with --demo: looks like the real thing
+            "real" => gui.demo_home = None,
+            "dark" => ctx.set_theme(egui::Theme::Dark),
+            "light" => ctx.set_theme(egui::Theme::Light),
+            "delete" => {
+                gui.w().send(worker::Cmd::Demo(demo::DemoOp::DeleteMany))
+            }
+            "conflict" => {
+                gui.w().send(worker::Cmd::Demo(demo::DemoOp::Conflict))
+            }
+            "offline" => {
+                gui.w().send(worker::Cmd::Demo(demo::DemoOp::Connection))
+            }
+            _ => {}
+        }
+    }
+    gui
 }
