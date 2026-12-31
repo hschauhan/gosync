@@ -1179,6 +1179,16 @@ fn what_is_here_and_what_is_not() {
     let ino = w.attr("a").unwrap().ino;
     w.tree.change(ino, None, &used).unwrap();
     assert_eq!(times("a"), old);
+    // The same for the rights that it has already.
+    let rights = |mode| Change {
+        mode: Some(mode),
+        ..Default::default()
+    };
+    let mode = w.attr("a").unwrap().mode;
+    w.tree.change(ino, None, &rights(mode)).unwrap();
+    assert_eq!(times("a"), old);
+    w.tree.change(ino, None, &rights(mode ^ 0o100)).unwrap();
+    assert_ne!(times("a"), old);
 }
 
 /// What a file manager puts there would be moved on Drive.

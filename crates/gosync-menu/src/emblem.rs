@@ -13,9 +13,8 @@
 
 use crate::ask;
 use serde_json::Value;
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -36,9 +35,25 @@ pub trait Emblems {
     fn end(&self, root: &Path) -> bool;
 }
 
-/// Makes file managers look at this file again.
+/// Makes file managers look at this file again: the rights it has are set once
+/// more. A new time of the last use is not enough, for Linux reports that like
+/// reading. In the shown folder this does not reach the disk.
+#[cfg(target_os = "linux")]
 fn look(path: &Path) {
-    let Ok(at) = CString::new(path.as_os_str().as_bytes()) else {
+    let Ok(m) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    // It would change what the link leads to.
+    if !m.is_symlink() {
+        let _ = std::fs::set_permissions(path, m.permissions());
+    }
+}
+
+/// Makes file managers look at this file again.
+#[cfg(not(target_os = "linux"))]
+fn look(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(at) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return;
     };
     let time = |tv_nsec| libc::timespec { tv_sec: 0, tv_nsec };
@@ -194,7 +209,42 @@ mod tests {
         std::fs::remove_file(&at).unwrap();
         let time = |m: &std::fs::Metadata| (m.mtime(), m.mtime_nsec());
         assert_eq!(time(&before), time(&after));
-        let used = |m: &std::fs::Metadata| (m.atime(), m.atime_nsec());
-        assert_ne!(used(&before), used(&after), "nothing was reported");
+        assert_eq!(before.mode(), after.mode());
+        #[cfg(not(target_os = "linux"))]
+        {
+            let used = |m: &std::fs::Metadata| (m.atime(), m.atime_nsec());
+            assert_ne!(used(&before), used(&after), "nothing was reported");
+        }
+    }
+
+    /// File managers only listen to this kind of news. Otherwise, the new
+    /// emblem of a folder is not seen until somebody presses F5.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_is_reported_as_a_change() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let top = std::env::temp_dir()
+            .join(format!("gosync-news-{}", std::process::id()));
+        std::fs::create_dir_all(top.join("folder")).unwrap();
+        std::fs::write(top.join("file"), "x").unwrap();
+        let at = std::ffi::CString::new(top.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the text lives long enough, and the number is a new file.
+        let mut news = unsafe {
+            let n = libc::inotify_init1(libc::IN_NONBLOCK);
+            assert!(
+                libc::inotify_add_watch(n, at.as_ptr(), libc::IN_ATTRIB) > 0
+            );
+            std::fs::File::from_raw_fd(n)
+        };
+        for name in ["file", "folder"] {
+            look(&top.join(name));
+            let mut b = [0; 256];
+            let n = news.read(&mut b).expect("nothing was reported");
+            let text = String::from_utf8_lossy(&b[16..n]).into_owned();
+            assert_eq!(text.trim_end_matches('\0'), name);
+        }
+        std::fs::remove_dir_all(top).unwrap();
     }
 }

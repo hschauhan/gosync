@@ -1350,8 +1350,12 @@ impl Tree {
         };
         if let (Who::Real(..), m) = self.see(&path)? {
             let full = self.full(&path);
-            if let (Some(mode), false) = (c.mode, m.is_symlink()) {
-                let mode = fs::Permissions::from_mode(mode & 0o777);
+            // Not if it has these rights already, as when a file manager only
+            // has to look again: the file would count as changed.
+            let mode = c.mode.map(|n| n & 0o777);
+            let mode = mode.filter(|n| *n != m.mode() & 0o777);
+            if let (Some(mode), false) = (mode, m.is_symlink()) {
+                let mode = fs::Permissions::from_mode(mode);
                 fs::set_permissions(&full, mode)?
             }
             // Only the time of the last use: nobody needs that, and the file
