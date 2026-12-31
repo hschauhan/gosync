@@ -146,6 +146,6 @@ mod tests {
             lines.filter(solid).count()
         };
         assert!(high(Cloud::load()) < 13);
-        assert!(high(Cloud::tray()) >= 14);
+        assert!(high(Cloud::tray()) == 16);
     }
 }
