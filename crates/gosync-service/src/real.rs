@@ -296,6 +296,8 @@ fn a_day_with_files_on_demand() {
     want.insert("mine.txt".into(), b"mine".to_vec());
     until(&w, "Drive has all of it", || on_drive(&w) == want);
     idle(&w);
+    let o = files(&w, "free", "docs").unwrap();
+    assert!(o.skipped.is_empty(), "nobody has to hear of a lock: {o:?}");
     fs::remove_file(w.at("docs/.~lock.a.odt#")).unwrap();
     same("after the work", &read(&w.e.folder), &want);
 
