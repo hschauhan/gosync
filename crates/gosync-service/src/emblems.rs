@@ -17,8 +17,9 @@ const CLOUD: &str = "cloud";
 const KEEP: &str = "keep";
 const NONE: &str = "";
 
-/// In each round. A folder with more in it has no emblem.
-const MOST: usize = 20_000;
+/// For each folder that is open. What is in it and has more files than that
+/// has no emblem.
+const MOST: usize = 200_000;
 
 /// So many names go into one line.
 const LINE: usize = 200;
@@ -64,12 +65,12 @@ impl Emblems {
             return vec![]; // it only starts, or ends
         };
         self.off = false;
-        let (mut out, mut most) = (vec![], MOST);
+        let mut out = vec![];
         let dirs = tree.listed();
         self.told.retain(|d, _| dirs.contains(d));
         for dir in dirs {
             // It may be gone by now.
-            let Ok(all) = tree.near(&dir, &mut most) else {
+            let Ok(all) = tree.near(&dir, &mut { MOST }) else {
                 self.told.remove(&dir);
                 continue;
             };

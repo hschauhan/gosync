@@ -151,8 +151,13 @@ const LOOKS: usize = 5;
 /// So many folders are remembered: about what is on the screen.
 const LISTED: usize = 8;
 
+/// `near` looks at so many files in every folder first, and only then at the
+/// rest of the large ones.
+const FIRST: usize = 1000;
+
 /// Whether files are on this computer. Both for a folder that has some of each,
-/// none for an empty one.
+/// none for an empty one. Empty files in a folder do not count: they are always
+/// here, for there is nothing to download.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Near {
     pub here: bool,
@@ -232,11 +237,12 @@ fn no_trash(path: &Path) -> io::Result<()> {
 }
 
 impl Near {
+    /// Looks at the disk only if the answer can change something.
     fn add(&mut self, at: &Path, kind: fs::FileType) {
-        if kind.is_file() {
-            self.here = true
-        } else if kind.is_symlink() && Mark::read(at).is_some() {
-            self.away = true
+        if kind.is_file() && !self.here {
+            self.here = fs::symlink_metadata(at).is_ok_and(|m| m.len() > 0)
+        } else if kind.is_symlink() && !self.away {
+            self.away = Mark::read(at).is_some()
         }
     }
 }
@@ -602,13 +608,14 @@ impl Tree {
     }
 
     /// What is in this folder, and whether that is on this computer. It looks
-    /// at `most` files, and leaves out what it did not get to.
+    /// at `most` files, and leaves out the large folders it did not get
+    /// through.
     pub fn near(
         &self,
         dir: &Path,
         most: &mut usize,
     ) -> io::Result<Vec<(OsString, Near)>> {
-        let mut out = vec![];
+        let (mut out, mut large) = (vec![], vec![]);
         for e in fs::read_dir(self.full(dir))? {
             let e = e?;
             let (name, kind) = (e.file_name(), e.file_type()?);
@@ -616,14 +623,26 @@ impl Tree {
                 continue;
             }
             let mut near = Near::default();
-            let whole = if kind.is_dir() {
-                self.look(e.path(), &mut near, most)?
-            } else {
-                *most = most.saturating_sub(1);
+            if !kind.is_dir() {
                 near.add(&e.path(), kind);
-                true
-            };
+                // An empty file has nothing around it that could say more.
+                near.here |= kind.is_file();
+                out.push((name, near));
+                continue;
+            }
+            let mut first = FIRST.min(*most);
+            *most -= first;
+            let whole = self.look(e.path(), &mut near, &mut first)?;
+            *most += first;
             if whole {
+                out.push((name, near))
+            } else {
+                large.push((name, e.path()))
+            }
+        }
+        for (name, at) in large {
+            let mut near = Near::default();
+            if self.look(at, &mut near, most)? {
                 out.push((name, near))
             }
         }

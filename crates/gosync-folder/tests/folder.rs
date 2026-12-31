@@ -1085,7 +1085,7 @@ fn what_is_here_and_what_is_not() {
 
     w.read("dir/b").unwrap();
     until("it is here", || !w.away("dir/b"));
-    assert!(news.load(SeqCst) > 2, "a file that arrives is news");
+    until("a file that arrives is news", || news.load(SeqCst) > 2);
     assert_eq!(near("", 99), is(&[("a", "away"), ("dir", "both")]));
     assert_eq!(near("dir", 99), is(&[("b", "here"), ("c", "away")]));
     let before = news.load(SeqCst);
@@ -1094,6 +1094,15 @@ fn what_is_here_and_what_is_not() {
     assert_eq!(near("dir", 99), is(&[("b", "away"), ("c", "away")]));
     std::fs::create_dir(w.hidden("empty")).unwrap();
     assert_eq!(near("", 99)["empty"], "none");
+    // An empty file is always here. In a folder it says nothing.
+    std::fs::write(w.hidden("dir/nothing"), "").unwrap();
+    assert_eq!(near("", 99)["dir"], "away");
+    assert_eq!(near("dir", 99)["nothing"], "here");
+    std::fs::write(w.hidden("empty/nothing"), "").unwrap();
+    assert_eq!(near("", 99)["empty"], "none");
+    std::fs::write(w.hidden("dir/some"), "some").unwrap();
+    assert_eq!(near("", 99)["dir"], "both");
+    std::fs::remove_file(w.hidden("dir/some")).unwrap();
     // Too much in it: it says nothing, rather than something wrong.
     assert!(!near("", 1).contains_key("dir"));
     assert_eq!(
@@ -1103,6 +1112,19 @@ fn what_is_here_and_what_is_not() {
             away: false
         }
     );
+
+    // Large folders do not use up what the small ones need, in any order.
+    for name in ["0-large", "a-large", "z-large"] {
+        std::fs::create_dir(w.hidden(name)).unwrap();
+        for i in 0..1500 {
+            std::fs::create_dir(w.hidden(&format!("{name}/{i}"))).unwrap()
+        }
+    }
+    let all = near("", 8000);
+    assert_eq!((all["dir"], all.contains_key("a-large")), ("away", true));
+    let all = near("", 3500);
+    assert_eq!(all["dir"], "away");
+    assert!(all.keys().filter(|n| n.ends_with("-large")).count() == 0);
 
     // Only the time of the last use: the file does not count as changed.
     w.read("a").unwrap();
