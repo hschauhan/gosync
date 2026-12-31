@@ -385,6 +385,8 @@ pub struct Outer {
     pub open: bool,
     /// This program was replaced by a new version, and should start again.
     pub outdated: bool,
+    /// The version of gosyncd, if it is another one than this program.
+    pub other: Option<String>,
     /// The user wants gosyncd to be started.
     start: bool,
 }
@@ -541,6 +543,8 @@ impl Reader {
                         self.out().outdated = true;
                         return (self.wake)();
                     }
+                    self.out().other = (l.version != crate::VERSION)
+                        .then(|| l.version.clone());
                     let _ = self.listen(l);
                     *self.line.now() = None;
                     since = Instant::now()

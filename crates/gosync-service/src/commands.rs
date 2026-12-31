@@ -466,7 +466,7 @@ fn show(s: &Status, io: &Io) -> i32 {
 /// Which GoSync is running. After an update, the old one goes on until it is
 /// ended. `status` starts the new one, and unlike `start` it does not turn on a
 /// sync that the user has stopped.
-fn version(running: &str) -> String {
+pub fn version(running: &str) -> String {
     let here = crate::VERSION;
     if running == here {
         return format!("GoSync {here}");

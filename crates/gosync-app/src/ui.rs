@@ -531,6 +531,9 @@ impl Gui {
             if self.demo_home.is_some() {
                 return self.demo_corner(ui);
             }
+            let other = self.other_version();
+            version_line(ui, other.as_deref());
+            ui.add_space(6.0);
             let email = self.w().view().about.email.clone();
             ui.add(
                 Label::new(
@@ -541,6 +544,11 @@ impl Gui {
             .on_hover_text(&email);
             ui.label(RichText::new("Signed in as").size(12.0).color(p.dim));
         });
+    }
+
+    /// The version of a gosyncd that an update has not reached.
+    fn other_version(&self) -> Option<String> {
+        self.far.as_ref()?.out().other.clone()
     }
 
     /// Says in the sidebar that this is only the demo.
@@ -1472,6 +1480,39 @@ impl Gui {
     }
 }
 
+/// The version below the account. A click copies it, for a report. `other` is
+/// the version of gosyncd, if an update has not reached it.
+fn version_line(ui: &mut Ui, other: Option<&str>) {
+    let p = pal(ui);
+    let all = format!("GoSync {}", gosync_service::VERSION);
+    // Without the commit. "not released" does not fit beside it.
+    let short = all.split(" (").next().unwrap_or(&all).replace(", ", "\n");
+    let (name, color) = match other {
+        Some(_) => ("Restart needed", p.accent),
+        None => (short.as_str(), p.dim),
+    };
+    let what = match other {
+        Some(o) => gosync_service::commands::version(o),
+        None => format!("{all}\nClick to copy"),
+    };
+    let text = RichText::new(name).size(12.0).color(color);
+    let line = Label::new(text).wrap().sense(Sense::click());
+    let line = ui.add(line).on_hover_cursor(CursorIcon::PointingHand);
+    let copied = line.id.with("copied");
+    if line.clicked() {
+        ui.ctx().copy_text(match other {
+            Some(o) => format!("{all}, running: {o}"),
+            None => all,
+        });
+        ui.data_mut(|d| d.insert_temp(copied, true));
+    }
+    if !line.hovered() {
+        ui.data_mut(|d| d.remove::<bool>(copied));
+    }
+    let done = ui.data(|d| d.get_temp::<bool>(copied)).unwrap_or(false);
+    line.on_hover_text(if done { "Copied" } else { &what });
+}
+
 /// Brings the window to the front, wherever it is.
 pub fn to_front(ctx: &egui::Context) {
     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -1788,6 +1829,44 @@ mod tests {
             }
             walk(&self.h.state().w().view().folder.clone())
         }
+    }
+
+    /// Draws only the version, clicks on it, and returns what was copied.
+    fn click_version(other: Option<&'static str>, name: &str) -> String {
+        let mut h = Harness::new_ui(move |ui| super::version_line(ui, other));
+        h.get_by_label(name).click();
+        let mut copied = vec![];
+        for _ in 0..3 {
+            h.step();
+            copied.extend(
+                h.output().platform_output.commands.iter().filter_map(|c| {
+                    match c {
+                        OutputCommand::CopyText(t) => Some(t.clone()),
+                        _ => None,
+                    }
+                }),
+            )
+        }
+        assert_eq!(copied.len(), 1, "{copied:?}");
+        copied.remove(0)
+    }
+
+    #[test]
+    fn the_version_is_below_the_account() {
+        let all = format!("GoSync {}", gosync_service::VERSION);
+        let short = all.split(" (").next().unwrap().replace(", ", "\n");
+        assert!(short.contains(env!("CARGO_PKG_VERSION")));
+        assert_eq!(click_version(None, &short), all);
+        assert_eq!(
+            click_version(Some("1.0.0-alpha.3"), "Restart needed"),
+            format!("{all}, running: 1.0.0-alpha.3")
+        );
+        // In the real window, and below the account.
+        let mut a = app();
+        a.h.state_mut().demo_home = None;
+        a.shows("Signed in as");
+        let y = |l: &str| a.h.get_by_label(l).rect().top();
+        assert!(y(&short) > y("Signed in as"));
     }
 
     #[test]
