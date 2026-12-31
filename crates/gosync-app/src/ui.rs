@@ -104,6 +104,11 @@ pub struct Gui {
     pub page: Page,
     events: Receiver<TrayEvent>,
     tray: Option<Tray>,
+    /// Closing the window leaves the icon in the tray.
+    stays: bool,
+    /// On Wayland a program cannot hide its window. It has to close it, and to
+    /// make a new one later. See `background`.
+    pub no_hiding: bool,
     /// What the tray icon shows, to change it only when needed.
     look: Option<Look>,
     logo: Option<TextureHandle>,
@@ -162,6 +167,8 @@ impl Gui {
             page: Page::Status,
             events,
             tray: None,
+            stays: false,
+            no_hiding: false,
             look: None,
             logo: None,
             draft: None,
@@ -306,8 +313,34 @@ impl Gui {
 
     /// Adds the tray icon, if this desktop has a tray.
     pub fn with_tray(mut self, tray: Option<Tray>) -> Gui {
+        self.stays = tray.is_some();
         self.tray = tray;
         self
+    }
+
+    /// The window is closed, and only the icon in the tray is left.
+    pub fn only_tray(&self) -> bool {
+        self.stays && !self.visible && !self.quitting
+    }
+
+    /// The program was asked to end, and not only its window.
+    pub fn ends(&self) -> bool {
+        self.quitting
+    }
+
+    /// Without a window, until somebody wants to see it again, or the end.
+    /// `woken` hears whenever there is something to do.
+    pub fn background(&mut self, woken: &Receiver<()>) {
+        let ctx = egui::Context::default();
+        while self.only_tray() {
+            self.step(&ctx);
+            if self.only_tray() {
+                let _ = woken.recv_timeout(Duration::from_secs(10));
+            }
+        }
+        // What belonged to the old window.
+        (self.logo, self.big_logo, self.portrait) = (None, None, None);
+        self.theme = None
     }
 
     /// Opens the synced folder in the file manager.
@@ -1479,9 +1512,9 @@ pub fn to_front(ctx: &egui::Context) {
     ctx.send_viewport_cmd(ViewportCommand::Focus);
 }
 
-impl eframe::App for Gui {
-    /// Also runs while the window is hidden.
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+impl Gui {
+    /// What has to be done all the time, also while the window is hidden.
+    pub fn step(&mut self, ctx: &egui::Context) {
         self.follow(ctx);
         let lost = self.far.as_ref().is_some_and(|f| f.out().lost.is_some());
         // The tray icon shows the same state as the window.
@@ -1542,17 +1575,15 @@ impl eframe::App for Gui {
         // Closing the window keeps GoSync in the tray, if there is one.
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
-            && self.tray.is_some()
+            && self.stays
         {
             self.visible = false;
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            if !self.no_hiding {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
         }
         ctx.request_repaint_after(Duration::from_secs(10)); // "2 minutes ago"
-    }
-
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.draw(ui);
     }
 }
 
@@ -1817,6 +1848,57 @@ mod tests {
         a.click("Bring them back");
         a.wait("answer", |v| v.held.is_empty());
         assert_eq!((a.files(), a.h.state().w().view().files), (24, 24));
+    }
+
+    /// What the window is told to do when somebody closes it.
+    fn close(gui: &mut Gui) -> Vec<ViewportCommand> {
+        use egui::{ViewportEvent, ViewportId};
+        let mut raw = egui::RawInput::default();
+        let root = raw.viewports.entry(ViewportId::ROOT).or_default();
+        root.events.push(ViewportEvent::Close);
+        let ctx = Context::default();
+        let mut out = ctx.run_ui(raw, |ui| gui.step(ui.ctx()));
+        out.textures_delta.clear();
+        out.viewport_output
+            .remove(&ViewportId::ROOT)
+            .unwrap()
+            .commands
+    }
+
+    #[test]
+    fn closing_leaves_the_icon_in_the_tray() {
+        let dir = tempfile::tempdir().unwrap();
+        let (click, clicks) = std::sync::mpsc::channel();
+        let env = env(dir.path(), Default::default());
+        let mut g = Gui::new(env, Arc::new(|| {}), clicks);
+        let refused = |c: &[_]| c.contains(&ViewportCommand::CancelClose);
+        // Without a tray it closes, and that is the end.
+        assert!(!refused(&close(&mut g)) && !g.only_tray());
+        g.stays = true;
+        let c = close(&mut g);
+        assert!(refused(&c) && c.contains(&ViewportCommand::Visible(false)));
+        // On Wayland it cannot be hidden, so it must not refuse to close.
+        (g.no_hiding, g.visible) = (true, true);
+        assert!(!refused(&close(&mut g)));
+        assert!(g.only_tray() && !g.ends());
+        // Then it waits for a click.
+        let (ring, woken) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            click.send(TrayEvent::Open).unwrap();
+            ring.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            click.send(TrayEvent::Quit).unwrap();
+            ring.send(()).unwrap();
+        });
+        let begin = Instant::now();
+        g.background(&woken);
+        assert!(g.visible && !g.ends());
+        assert!(begin.elapsed() >= Duration::from_millis(300));
+        close(&mut g);
+        g.background(&woken);
+        assert!(g.ends() && !g.visible);
+        assert!(begin.elapsed() < Duration::from_secs(8));
     }
 
     #[test]
