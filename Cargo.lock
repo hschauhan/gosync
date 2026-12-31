@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "gosync-app"
-version = "1.0.0-alpha.4"
+version = "1.0.0-alpha.5"
 dependencies = [
  "base64",
  "dirs",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "gosync-core"
-version = "1.0.0-alpha.4"
+version = "1.0.0-alpha.5"
 dependencies = [
  "fs4",
  "gosync-core",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "gosync-folder"
-version = "1.0.0-alpha.4"
+version = "1.0.0-alpha.5"
 dependencies = [
  "fs4",
  "fuser",
@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "gosync-google"
-version = "1.0.0-alpha.4"
+version = "1.0.0-alpha.5"
 dependencies = [
  "base64",
  "getrandom 0.4.4",
@@ -1754,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "gosync-menu"
-version = "1.0.0-alpha.4"
+version = "1.0.0-alpha.5"
 dependencies = [
  "libc",
  "serde_json",
@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "gosync-service"
-version = "1.0.0-alpha.4"
+version = "1.0.0-alpha.5"
 dependencies = [
  "base64",
  "dirs",
