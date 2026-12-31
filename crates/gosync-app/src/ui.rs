@@ -2086,7 +2086,11 @@ mod tests {
         assert!(!a.h.state().w().paused(), "stopped by accident");
         // Whoever really wants that can do it a moment later.
         let stopped = (0..20).any(|_| {
+            // The button counts from the moment it is drawn.
+            a.h.state().w().view().phase = Phase::Syncing;
+            a.h.run_steps(1);
             std::thread::sleep(STEADY);
+            a.h.state().w().view().phase = Phase::Syncing;
             a.click("Stop syncing");
             a.h.state().w().paused()
         });
