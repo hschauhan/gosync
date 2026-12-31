@@ -21,8 +21,7 @@ tens of thousands of files, but hardly anybody has tried it yet. So please start
 with "Download only", and [report](https://github.com/hschauhan/gosync/issues)
 what goes wrong. There is [no warranty](#no-warranty-and-license).
 
-The newest release is **1.0.0-alpha.3**. `master` is the coming
-**1.0.0-alpha.4**, which is not released yet. What's new and what's fixed in each
+The newest release is **1.0.0-alpha.4**. What's new and what's fixed in each
 version is in the [changelog](CHANGELOG.md).
 
 ## Install it
