@@ -6,15 +6,16 @@
 //! FreeBSD hands over one request at a time. So whatever may have to wait for
 //! Drive is answered from a thread of its own.
 
+use crate::echo::{self, Echo, Word};
 use crate::reader;
-use crate::tree::{Attr, Change, Tree, What};
+use crate::tree::{Attr, Change, Tree, What, TOP};
 use fuser::*;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -26,8 +27,14 @@ const TTL: Duration = Duration::from_secs(1);
 /// itself it has to stay within `arrive::HEAD`.
 const AHEAD: u32 = 64 * 1024;
 
+/// The handles of the tree begin after this one.
+const NO_HANDLE: u64 = 0;
+
 /// For names in a listing that have no number yet.
 const NO_NUMBER: u64 = 0xffff_ffff;
+
+/// From here on numbers are for names that are gone, see `echo`.
+const GONE: u64 = 1 << 62;
 
 /// The name of the file system in the system's list of mounted ones.
 pub const NAME: &str = "gosync";
@@ -72,6 +79,89 @@ struct Shown {
     /// Folders that are being listed.
     listings: Mutex<HashMap<u64, Listing>>,
     next: AtomicU64,
+    echo: Arc<Echo>,
+}
+
+impl Shown {
+    /// Whether this is one of our own requests, which change nothing. An error
+    /// if it is, but does not fit any more.
+    fn word(
+        &self,
+        q: &Request,
+        up: INodeNo,
+        name: &OsStr,
+    ) -> io::Result<Option<Word>> {
+        let word = self.echo.word(q.pid(), || self.tree.path(up.0), name);
+        if word.is_none() && self.echo.speaks(q.pid()) {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        Ok(word)
+    }
+
+    /// A program itself has done something to this name.
+    fn done<T>(&self, up: INodeNo, name: &OsStr, r: &io::Result<T>) {
+        if let (Ok(_), Ok(dir)) = (r, self.tree.path(up.0)) {
+            self.echo.done(&self.tree, &dir.join(name))
+        }
+    }
+
+    /// What has been there until a moment ago.
+    fn gone(&self, what: What) -> io::Result<Attr> {
+        let ino = GONE + self.next.fetch_add(1, Relaxed);
+        let mode = if what == What::Folder { 0o755 } else { 0o644 };
+        let top = self.tree.attr(TOP)?;
+        Ok(Attr {
+            ino,
+            what,
+            mode,
+            size: 0,
+            links: 1,
+            ..top
+        })
+    }
+
+    /// Makes something, or only says so if it is there already.
+    fn make(
+        &self,
+        q: &Request,
+        up: INodeNo,
+        name: &OsStr,
+        what: What,
+        f: impl FnOnce() -> io::Result<Attr>,
+    ) -> io::Result<Attr> {
+        match self.word(q, up, name)? {
+            Some(_) => self.there(up, name, what),
+            None => {
+                let made = f();
+                self.done(up, name, &made);
+                made
+            }
+        }
+    }
+
+    fn there(&self, up: INodeNo, name: &OsStr, w: What) -> io::Result<Attr> {
+        let a = self.tree.lookup(up.0, name)?;
+        if a.what != w {
+            self.tree.forget(a.ino, 1);
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        Ok(a)
+    }
+
+    fn delete(
+        &self,
+        q: &Request,
+        up: INodeNo,
+        name: &OsStr,
+        folder: bool,
+    ) -> io::Result<()> {
+        if self.word(q, up, name)?.is_some() {
+            return Ok(());
+        }
+        let done = self.tree.delete(up.0, name, folder);
+        self.done(up, name, &done);
+        done
+    }
 }
 
 /// Shows the folder at `at` and serves it on a thread of its own until it is
@@ -86,12 +176,18 @@ pub fn show(tree: Tree, at: &Path) -> io::Result<BackgroundSession> {
         #[cfg(target_os = "linux")]
         MountOption::NoDev,
     ];
+    let echo = Arc::new(Echo::default());
+    let (weak, bell) = (tree.weak(), tree.on_change());
     let shown = Shown {
         tree,
         listings: Mutex::default(),
         next: AtomicU64::new(1),
+        echo: echo.clone(),
     };
-    spawn_mount(shown, at, &config)
+    let session = spawn_mount(shown, at, &config)?;
+    let at = at.to_path_buf();
+    thread::spawn(move || echo::run(echo, weak, at, bell));
+    Ok(session)
 }
 
 fn kind(w: What) -> FileType {
@@ -151,8 +247,16 @@ impl Filesystem for Shown {
         Ok(())
     }
 
-    fn lookup(&self, _: &Request, up: INodeNo, name: &OsStr, r: ReplyEntry) {
-        entry(self.tree.lookup(up.0, name), r)
+    fn lookup(&self, q: &Request, up: INodeNo, name: &OsStr, r: ReplyEntry) {
+        let found = match self.word(q, up, name) {
+            Ok(Some(Word::Went(what))) => self.gone(what),
+            Ok(Some(Word::Came(_) | Word::Hello)) => {
+                Err(io::Error::from_raw_os_error(libc::ENOENT))
+            }
+            Ok(Some(Word::Changed) | None) => self.tree.lookup(up.0, name),
+            Err(e) => Err(e),
+        };
+        entry(found, r)
     }
 
     fn forget(&self, _: &Request, ino: INodeNo, times: u64) {
@@ -174,13 +278,19 @@ impl Filesystem for Shown {
 
     fn setattr(
         &self,
-        _: &Request,
+        q: &Request,
         ino: INodeNo,
         c: SetAttr,
         fh: Option<FileHandle>,
         _: bool,
         r: ReplyAttr,
     ) {
+        if self.echo.speaks(q.pid()) {
+            return match self.tree.attr(ino.0) {
+                Ok(a) => r.attr(&TTL, &attr(&a)),
+                Err(e) => r.error(e.into()),
+            };
+        }
         let when = |t: TimeOrNow| match t {
             TimeOrNow::SpecificTime(t) => t,
             TimeOrNow::Now => SystemTime::now(),
@@ -215,7 +325,7 @@ impl Filesystem for Shown {
 
     fn mkdir(
         &self,
-        _: &Request,
+        q: &Request,
         up: INodeNo,
         name: &OsStr,
         mode: Mode,
@@ -225,12 +335,13 @@ impl Filesystem for Shown {
         r: ReplyEntry,
     ) {
         let mode = u32::from(mode.bits());
-        entry(self.tree.make_folder(up.0, name, mode), r)
+        let make = || self.tree.make_folder(up.0, name, mode);
+        entry(self.make(q, up, name, What::Folder, make), r)
     }
 
     fn symlink(
         &self,
-        _: &Request,
+        q: &Request,
         up: INodeNo,
         name: &OsStr,
         to: &Path,
@@ -238,15 +349,16 @@ impl Filesystem for Shown {
         _: &[SecurityContext<'_>],
         r: ReplyEntry,
     ) {
-        entry(self.tree.make_link(up.0, name, to), r)
+        let make = || self.tree.make_link(up.0, name, to);
+        entry(self.make(q, up, name, What::Link, make), r)
     }
 
-    fn unlink(&self, _: &Request, up: INodeNo, name: &OsStr, r: ReplyEmpty) {
-        empty(self.tree.delete(up.0, name, false), r)
+    fn unlink(&self, q: &Request, up: INodeNo, name: &OsStr, r: ReplyEmpty) {
+        empty(self.delete(q, up, name, false), r)
     }
 
-    fn rmdir(&self, _: &Request, up: INodeNo, name: &OsStr, r: ReplyEmpty) {
-        empty(self.tree.delete(up.0, name, true), r)
+    fn rmdir(&self, q: &Request, up: INodeNo, name: &OsStr, r: ReplyEmpty) {
+        empty(self.delete(q, up, name, true), r)
     }
 
     fn rename(
@@ -270,7 +382,15 @@ impl Filesystem for Shown {
         if other {
             return r.error(Errno::EINVAL);
         }
-        empty(self.tree.rename((up.0, name), (up2.0, name2), keep), r)
+        let from = self.tree.path(up.0).map(|p| p.join(name));
+        let to = self.tree.path(up2.0).map(|p| p.join(name2));
+        let done = self.tree.rename((up.0, name), (up2.0, name2), keep);
+        if let (Ok(()), Ok(from), Ok(to)) = (&done, from, to) {
+            self.echo.renamed(&from, &to);
+        }
+        self.done(up, name, &done);
+        self.done(up2, name2, &done);
+        empty(done, r)
     }
 
     fn link(
@@ -305,7 +425,7 @@ impl Filesystem for Shown {
 
     fn create(
         &self,
-        _: &Request,
+        q: &Request,
         up: INodeNo,
         name: &OsStr,
         mode: Mode,
@@ -318,7 +438,19 @@ impl Filesystem for Shown {
     ) {
         let new = flags.0 & libc::O_EXCL != 0;
         let mode = u32::from(mode.bits());
-        match self.tree.create(up.0, name, mode, new) {
+        let made = match self.word(q, up, name) {
+            // Nobody reads or writes it, so it needs no handle.
+            Ok(Some(_)) => {
+                self.there(up, name, What::File).map(|a| (a, NO_HANDLE))
+            }
+            Ok(None) => {
+                let made = self.tree.create(up.0, name, mode, new);
+                self.done(up, name, &made);
+                made
+            }
+            Err(e) => Err(e),
+        };
+        match made {
             Ok((a, fh)) => r.created(
                 &TTL,
                 &attr(&a),
@@ -440,6 +572,11 @@ impl Filesystem for Shown {
             return r.error(Errno::EBADF);
         };
         if from == 0 {
+            // First, so that nothing is missed that comes in between.
+            if let Ok(p) = self.tree.path(ino.0) {
+                let names = || self.tree.names(&p).unwrap_or_default();
+                self.echo.listed(p.clone(), names)
+            }
             match self.tree.list(ino.0) {
                 Ok(now) => list.renew(now),
                 Err(e) => return r.error(e.into()),

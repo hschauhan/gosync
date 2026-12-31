@@ -9,6 +9,7 @@
 #![cfg(unix)]
 
 pub mod arrive;
+mod echo;
 pub mod opened;
 mod reader;
 pub mod serve;

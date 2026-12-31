@@ -362,6 +362,100 @@ fn a_day_with_files_on_demand() {
     assert_eq!(ask(&w, &["quit"]), "GoSync ends.");
 }
 
+/// A file manager that shows a folder hears of what GoSync does there, and does
+/// not have to look again by itself.
+#[test]
+#[ignore]
+fn file_managers_hear_of_everything() {
+    use crate::watch::Reports;
+    let mut w = world();
+    w.start();
+    until(&w, "the first sync", || w.status()["state"] == "idle");
+    ask(&w, &["on-demand", "on"]);
+    shown(&w);
+    idle(&w);
+    files(&w, "free", "docs").unwrap();
+    let (top, docs) = (Reports::of(&w.e.folder), Reports::of(&w.at("docs")));
+    let hears = |r: &Reports, want: &[&str]| {
+        let all = std::cell::RefCell::new(vec![]);
+        until(&w, &format!("it hears {want:?}"), || {
+            all.borrow_mut().extend(r.new());
+            want.iter().all(|n| all.borrow().iter().any(|h| h == n))
+        });
+        all.into_inner()
+    };
+
+    // Deleted with the menu of the file manager: this is what a user has found.
+    files(&w, "delete", "docs/2.bin").unwrap();
+    hears(&docs, &["-2.bin"]);
+    assert!(!w.at("docs/2.bin").exists());
+
+    // On another computer: new files and folders, a new version, another name,
+    // and into the trash.
+    {
+        let mut d = w.s.drive.d();
+        let up = d.id("docs");
+        add(&mut d, "root", "from Drive", b"hello");
+        d.mkdir("root", "folder from Drive");
+        let (three, four, five) =
+            (d.id("docs/3.bin"), d.id("docs/4.bin"), d.id("docs/5.bin"));
+        d.edit(&three, b"a new version");
+        d.mv(&four, &up, "4 new.bin");
+        d.trash_it(&five);
+    }
+    ask(&w, &["sync"]);
+    hears(&top, &["+from Drive", "+folder from Drive"]);
+    let want = ["*3.bin", "-4.bin", "+4 new.bin", "-5.bin"];
+    hears(&docs, &want);
+    let size = fs::metadata(w.at("docs/3.bin")).unwrap().len();
+    assert_eq!(size, "a new version".len() as u64);
+
+    // What a program deletes comes back, for it is still on Drive.
+    fs::remove_file(w.at("docs/8.bin")).unwrap();
+    let all = hears(&docs, &["-8.bin", "+8.bin"]);
+    let place = |n: &str| all.iter().position(|h| h == n);
+    assert!(place("-8.bin") < place("+8.bin"), "{all:?}");
+
+    // Many at once, as after a holiday.
+    {
+        let mut d = w.s.drive.d();
+        for i in 0..500 {
+            add(&mut d, "root", &format!("many {i}"), b"one of many")
+        }
+    }
+    ask(&w, &["sync"]);
+    let names: Vec<_> = (0..500).map(|i| format!("+many {i}")).collect();
+    hears(&top, &names.iter().map(|n| &**n).collect::<Vec<_>>());
+
+    // What a program does itself, the system has reported already.
+    idle(&w);
+    std::thread::sleep(Duration::from_secs(3));
+    (top.new(), docs.new());
+    fs::write(w.at("mine"), "mine").unwrap();
+    fs::rename(w.at("mine"), w.at("mine 2")).unwrap();
+    fs::create_dir(w.at("mine 3")).unwrap();
+    fs::remove_dir(w.at("mine 3")).unwrap();
+    until(&w, "it is sent", || on_drive(&w).contains_key("mine 2"));
+    idle(&w);
+    std::thread::sleep(Duration::from_secs(3));
+    let mut all = top.new();
+    all.retain(|h| !h.starts_with('*'));
+    let want = ["+mine", "-mine", "+mine 2", "+mine 3", "-mine 3"];
+    // The empty folder may have been on Drive for a moment, and then it comes
+    // back like every deleted one.
+    if all.len() == want.len() + 1 {
+        assert_eq!(all.pop().unwrap(), "+mine 3")
+    }
+    assert_eq!(all, want);
+
+    // And telling it has changed nothing.
+    let real = |p: &str| hidden(&w.e.folder).join(p);
+    assert!(real("folder from Drive").is_dir());
+    assert!(gosync_core::local::Mark::read(&real("many 7")).is_some());
+    same("told", &read(&w.e.folder), &on_drive(&w));
+    assert_eq!(ask(&w, &["quit"]), "GoSync ends.");
+}
+
 /// Somebody who has used alpha.3 installs this version over it, and switches
 /// files on demand on. Then alpha.3 again for a while, as with two boot
 /// environments, and this version once more. GOSYNC_OLD is the test program of
