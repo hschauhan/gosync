@@ -1469,6 +1469,10 @@ mod tests {
         let (code, text) = self::go(env, &del, &["y"]);
         assert!(code == 0 && text.contains("Deleted: 1 file"), "{text}");
         assert!(!here("Keep/a1.txt") && !away("Keep/a1.txt"));
+        let (_, text) = go(&["log"]);
+        let first = text.lines().next().unwrap_or_default();
+        let told = "Moved to Drive's trash: Keep/a1.txt";
+        assert!(first.contains(told), "{text}");
         let mut left = all.clone();
         assert!(left.remove("Keep/a1.txt").is_some());
         settled();
