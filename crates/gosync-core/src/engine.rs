@@ -282,6 +282,9 @@ pub struct Report {
     pub not_sent: usize,
     /// Files that were being edited just now. They need another pass soon.
     pub fresh: usize,
+    /// Files that somebody is still writing. `Engine::peek` tells when they are
+    /// finished.
+    pub writing: usize,
 }
 
 /// How a single step ended.
@@ -830,7 +833,7 @@ impl<R: Remote> Engine<R> {
                     );
                     if first_time
                         && report.failed.is_empty()
-                        && report.fresh == 0
+                        && report.fresh + report.writing == 0
                     {
                         self.store.set_meta("complete", &choice)?
                     }
@@ -1036,7 +1039,7 @@ impl<R: Remote> Engine<R> {
         pass: &mut Pass,
         first_time: bool,
     ) -> Result<(Now, Vec<Action>, usize)> {
-        let now = self.look()?;
+        let now = self.look(self.calm())?;
         let mut plan = plan(
             &now.base,
             &now.mirror,
@@ -1059,7 +1062,14 @@ impl<R: Remote> Engine<R> {
             && total * 5 > now.base.by_path.len() + pass.deleted;
         pass.report.held.clear();
         (pass.report.not_sent, pass.report.fresh) = (0, 0);
-        let calm = self.options.calm.as_nanos() as i64;
+        // Those in folders that are not synced do not count.
+        pass.report.writing = now
+            .local
+            .writing
+            .iter()
+            .filter(|p| !now.view.excluded.iter().any(|x| local::within(p, x)))
+            .count();
+        let calm = self.calm();
         let time = local::now_ns();
         let writing = |a: &Action| {
             let (Action::UploadNew { path } | Action::UploadEdit { path, .. }) =
@@ -1182,7 +1192,7 @@ impl<R: Remote> Engine<R> {
         if todo.is_empty()
             && !too_many
             && pass.report.failed.is_empty()
-            && pass.report.fresh == 0
+            && pass.report.fresh + pass.report.writing == 0
         {
             todo.extend(
                 plan.untangle
@@ -1194,8 +1204,13 @@ impl<R: Remote> Engine<R> {
 
     /// Something that changes when the folder does, for a quick look between
     /// passes.
-    pub fn peek(&self) -> u64 {
-        local::fingerprint(&self.root)
+    pub fn peek(&self) -> (u64, bool) {
+        local::fingerprint(&self.root, self.calm())
+    }
+
+    /// `Options::calm` in nanoseconds.
+    fn calm(&self) -> i64 {
+        self.options.calm.as_nanos() as i64
     }
 
     /// Reports progress to the window. An error here means that the user wants
@@ -1519,7 +1534,9 @@ impl<R: Remote> Engine<R> {
             Ok(_) | Err(SyncError::Remote(_) | SyncError::Stopped) => {}
             Err(e) => return Err(e),
         }
-        let now = self.look()?;
+        // Also what was written a moment ago: nothing may be sent later that
+        // was not in the list.
+        let now = self.look(0)?;
         let paper = Paper {
             base: now.base,
             mirror: now.mirror,
@@ -1536,13 +1553,14 @@ impl<R: Remote> Engine<R> {
     }
 
     /// Reads the record and scans the local folder.
-    fn look(&mut self) -> Result<Now> {
+    /// Files that were written less than `calm` nanoseconds ago are left out.
+    fn look(&mut self, calm: i64) -> Result<Now> {
         self.store.finish_edits()?;
         let mut base = self.store.base()?;
         let mirror = self.store.remote()?;
-        self.looked = self.peek();
+        self.looked = self.peek().0;
         self.looking.read();
-        let local = self.scan(&base)?;
+        let local = self.scan(&base, calm)?;
         // Another disk is in the way now. When it is gone again, the folder may
         // be empty. Without a record that is no deletion: what is on Drive is
         // downloaded.
@@ -1594,14 +1612,19 @@ impl<R: Remote> Engine<R> {
     /// Reads the folder. A file that is renamed at that moment could be missed,
     /// and then it would look as if nothing needed its content any more. So the
     /// folder is read again after a rename.
-    fn scan(&mut self, base: &Base) -> Result<Local> {
+    fn scan(&mut self, base: &Base, calm: i64) -> Result<Local> {
         let renames =
             |turn: &Option<Turn>| turn.as_ref().map(Turn::renames).transpose();
         // Files that were read once are not read again, so this gets quicker.
         for _ in 0..4 {
             let before = renames(&self.turn()?)?;
-            let found =
-                local::scan(&self.root, base, &mut self.cache, &self.looking)?;
+            let found = local::scan(
+                &self.root,
+                base,
+                &mut self.cache,
+                &self.looking,
+                calm,
+            )?;
             if renames(&self.turn()?)? == before {
                 return Ok(found);
             }
@@ -1613,6 +1636,7 @@ impl<R: Remote> Engine<R> {
             base,
             &mut self.cache,
             &self.looking,
+            calm,
         )?)
     }
 

@@ -450,9 +450,11 @@ fn below<'m, T>(
 }
 
 impl<'a> Planner<'a> {
-    /// We could not look at it, so we cannot say anything about it.
+    /// We could not look at it, so we cannot say anything about it. Or it is
+    /// not finished yet.
     fn unreadable(&self, path: &str) -> bool {
         any_above(|p| self.local.unreadable.contains_key(p), path)
+            || self.local.writing.contains(path)
     }
 
     /// Not to be touched in this round.
@@ -930,7 +932,13 @@ pub fn plan(
                     .filter(|k| parent(k) == path)
                     .peekable();
                 if kids.peek().is_none() {
-                    if below(&local.unreadable, &path).next().is_none() {
+                    let inside = format!("{path}/");
+                    let mut written = local.writing.range(inside.clone()..);
+                    if below(&local.unreadable, &path).next().is_none()
+                        && !written
+                            .next()
+                            .is_some_and(|w| w.starts_with(&inside))
+                    {
                         folders.push(TrashLocal { id, path });
                     }
                 // Something here was never on Drive. The folder stays, and goes

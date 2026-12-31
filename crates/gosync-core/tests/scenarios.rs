@@ -1148,12 +1148,12 @@ fn a_slow_large_deletion_is_still_one() {
 
 #[test]
 fn a_file_that_is_being_written_waits() {
-    let w = synced();
+    let w = rested();
     let mut e = w.engine();
     e.options.calm = std::time::Duration::from_millis(300);
     w.write("draft.txt", "half");
     let r = e.sync().unwrap();
-    assert!(r.fresh == 1 && r.done.is_empty(), "{r:?}");
+    assert!(r.writing == 1 && r.done.is_empty(), "{r:?}");
     std::thread::sleep(std::time::Duration::from_millis(350));
     assert_eq!(
         e.sync().unwrap().done,
@@ -1237,9 +1237,9 @@ fn a_change_with_the_old_time_is_noticed() {
     fs::rename(w.at("a.txt"), w.at("t")).unwrap();
     fs::rename(w.at("z.txt"), w.at("a.txt")).unwrap();
     fs::rename(w.at("t"), w.at("z.txt")).unwrap();
-    let print = gosync_core::local::fingerprint(&w.folder());
+    let print = gosync_core::local::fingerprint(&w.folder(), 0);
     sneak(&w, "docs/b.txt", "new");
-    assert_ne!(print, gosync_core::local::fingerprint(&w.folder()));
+    assert_ne!(print, gosync_core::local::fingerprint(&w.folder(), 0));
     sync(&w);
     assert_eq!(w.read("docs/b.txt"), "new");
     assert_eq!(
@@ -1477,4 +1477,87 @@ fn on_the_disk_before_the_record() {
         assert!(all.contains(&w.at("dir")) && all.contains(&w.folder()))
     });
     assert_eq!(w.read("dir/old2.txt"), "old");
+}
+
+/// Somebody copies a large film into the folder. It is not read before it is
+/// complete, for it would have changed again by the end, and nothing is said
+/// about it. Then it goes up once.
+#[test]
+fn a_film_that_is_being_copied_is_read_once() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let w = rested();
+    let mut e = w.engine();
+    e.options.calm = Duration::from_millis(400);
+    e.sync().unwrap();
+    let before = e.peek();
+    assert!(!before.1);
+    let writes = w.drive.d().writes;
+    let part = vec![7; 4_000_000];
+    let mut f = fs::File::create(w.at("film.mkv")).unwrap();
+    let (begin, mut parts) = (Instant::now(), 0);
+    while begin.elapsed() < Duration::from_secs(2) {
+        f.write_all(&part).unwrap();
+        parts += 1;
+        let r = e.sync().unwrap();
+        assert!(r.writing == 1 && r.done.is_empty(), "{r:?}");
+        assert!(r.failed.is_empty() && r.issues.is_empty(), "{r:?}");
+        // The few bytes are other files.
+        assert!(e.looking.get().bytes < 1000, "read too early");
+        // So no new pass begins because of it, but somebody looks again.
+        f.write_all(&part[..1]).unwrap();
+        assert_eq!(e.peek(), (before.0, true));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(f);
+    assert_eq!(w.drive.d().writes, writes);
+    std::thread::sleep(Duration::from_millis(500));
+    let now = e.peek();
+    assert!(now.0 != before.0 && !now.1, "now it is something new");
+    let r = e.sync().unwrap();
+    let path = "film.mkv".to_string();
+    assert_eq!(r.done, [Action::UploadNew { path }]);
+    let size = parts * 4_000_001;
+    let id = w.id("film.mkv");
+    assert_eq!(w.drive.d().items[&id].0.size, size as u64);
+}
+
+/// Synced, and nobody has written anything for a while.
+fn rested() -> World {
+    let w = synced();
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    w
+}
+
+/// Neither may a file that is being written lose its folder, or be taken for
+/// one that was deleted.
+#[test]
+fn a_file_that_is_being_written_is_left_alone() {
+    let w = synced();
+    w.write("Work/report.txt", "one");
+    sync(&w);
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    let mut e = w.engine();
+    e.options.calm = std::time::Duration::from_millis(400);
+    let there = w.drive.d().tree();
+    // An edit, while the folder goes into the trash on Drive.
+    let (file, dir) = (w.id("Work/report.txt"), w.id("Work"));
+    // For longer than a deletion has to wait.
+    for i in 0..10 {
+        w.write("Work/report.txt", &format!("two and more {i}"));
+        let r = e.sync().unwrap();
+        assert!(r.writing == 1 && r.done.is_empty(), "{r:?}");
+        assert!(r.fresh == 0 && r.held.is_empty(), "{r:?}");
+        assert_eq!(w.drive.d().tree(), there);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    w.drive.d().trash_it(&file);
+    w.drive.d().trash_it(&dir);
+    w.write("Work/report.txt", "two and even more");
+    e.sync().unwrap();
+    assert_eq!(w.read("Work/report.txt"), "two and even more");
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    sync(&w);
+    same(&w);
+    assert_eq!(w.read("Work/report.txt"), "two and even more");
 }

@@ -523,6 +523,9 @@ pub fn gradient(
     }
 }
 
+/// The time between two pictures of a ring that turns.
+const TURNS: std::time::Duration = std::time::Duration::from_millis(66);
+
 /// A ring that fills up; `part` None makes it spin.
 /// A round progress bar; turns if `part` is not known.
 pub fn ring(
@@ -540,7 +543,9 @@ pub fn ring(
     let (start, len) = match part {
         Some(p) => (-turn / 4.0, p.clamp(0.0, 1.0) * turn),
         None => {
-            ui.ctx().request_repaint();
+            // It may turn for hours. Without a graphics chip, the processor
+            // draws every picture.
+            ui.ctx().request_repaint_after(TURNS);
             ((ui.input(|i| i.time) * 4.0) as f32 % turn, turn / 4.0)
         }
     };
