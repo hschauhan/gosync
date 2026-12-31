@@ -11,7 +11,14 @@ Two things about each release: what's new, and what's fixed.
 
 ### What's fixed
 
-Nothing yet.
+- **The window can be closed on Wayland** (#110), and the icon stays in the tray.
+  If GoSync starts with the desktop, only the icon appears there.
+- **Small files stay on Drive** when the file manager only looks at them (#111).
+  Files with an ending that it does not know were downloaded again right after
+  "Free up space", or when you opened their folder.
+- **Folders show the cloud again** if they contain an empty file, or if there
+  are more than 20,000 files (#109). Only the icon was missing.
+- **The icon in the tray is larger** (#112), with bolder arrows.
 
 ## 1.0.0-alpha.4 (2026-12-31)
 

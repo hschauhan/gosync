@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The GoSync cloud in any size, with a dot for the status. The original is
-//! assets/gosync.svg; the pictures beside it are made from that.
+//! assets/gosync.svg; the pictures beside it are made from that. The tray has a
+//! drawing of its own.
 
 use eframe::egui::{Color32, ColorImage};
 use gosync_service::worker::Phase;
 
 const ICON: &[u8] = include_bytes!("../../../assets/GoSyncIcon.png");
+/// For the few pixels in a panel: a higher cloud that fills its place, with
+/// bolder arrows. From assets/gosync-tray.svg.
+const TRAY: &[u8] = include_bytes!("../../../assets/GoSyncTray.png");
 
 /// The icon, as pixels.
 pub struct Cloud {
@@ -20,7 +24,16 @@ pub struct Cloud {
 impl Cloud {
     /// Unpacks the icon that is built into the program.
     pub fn load() -> Cloud {
-        let i = eframe::icon_data::from_png_bytes(ICON)
+        Cloud::from(ICON)
+    }
+
+    /// The one for the tray.
+    pub fn tray() -> Cloud {
+        Cloud::from(TRAY)
+    }
+
+    fn from(png: &[u8]) -> Cloud {
+        let i = eframe::icon_data::from_png_bytes(png)
             .expect("the icon is part of the program");
         Cloud {
             px: i.rgba,
@@ -116,5 +129,23 @@ impl Cloud {
             }
         }
         px
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_icon_fills_its_place() {
+        // How many of 16 lines have something solid in them.
+        let high = |c: Cloud| {
+            let px = c.rgba(16);
+            let lines = px.chunks_exact(16 * 4);
+            let solid = |l: &&[u8]| l.chunks_exact(4).any(|p| p[3] > 128);
+            lines.filter(solid).count()
+        };
+        assert!(high(Cloud::load()) < 13);
+        assert!(high(Cloud::tray()) >= 14);
     }
 }
