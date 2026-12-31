@@ -727,6 +727,7 @@ impl Worker {
                 paused,
                 halt,
                 waiting,
+                writing: AtomicBool::new(false),
                 wake,
                 send,
             }
@@ -927,6 +928,8 @@ struct Loop {
     paused: Arc<AtomicBool>,
     halt: Arc<AtomicBool>,
     waiting: Arc<AtomicU64>,
+    /// Somebody was writing a file during the last pass.
+    writing: AtomicBool,
     wake: Wake,
     /// To itself, for what the system reports.
     send: Sender<Cmd>,
@@ -1115,8 +1118,14 @@ impl Loop {
                 due = Instant::now() + wait;
                 drop(v);
                 seen = engine.looked;
-                look_at =
-                    Instant::now() + if ears.work() { SURELY } else { LOOK };
+                look_at = Instant::now()
+                    + if self.writing.load(Relaxed) {
+                        CALM + CALM / 4
+                    } else if ears.work() {
+                        SURELY
+                    } else {
+                        LOOK
+                    };
             }
             let first = match recv.recv_timeout(
                 due.min(look_at).saturating_duration_since(Instant::now()),
@@ -1127,10 +1136,13 @@ impl Loop {
                         // Something new in the folder goes up at once, not only
                         // when the next pass is due.
                         let begin = Instant::now();
-                        let now = engine.peek();
+                        let (now, writing) = engine.peek();
                         rested =
                             Instant::now() + LOOK.max(begin.elapsed() * 50);
-                        look_at = if ears.work() {
+                        look_at = if writing {
+                            // Once it rests, it counts as something new.
+                            rested.max(Instant::now() + CALM + CALM / 4)
+                        } else if ears.work() {
                             Instant::now() + SURELY
                         } else {
                             rested
@@ -1687,6 +1699,7 @@ impl Loop {
                     v.held = r.held.clone();
                     v.not_sent = r.not_sent;
                     v.fresh = r.fresh > 0;
+                    self.writing.store(r.writing > 0, Relaxed);
                     v.issues = r.issues.clone();
                     v.issues.extend(r.failed.iter().map(|(a, why)| {
                         format!("{}: {why}", describe(a).map_or("", |d| d.2))

@@ -5,7 +5,7 @@
 
 use crate::store::Base;
 use md5::{Digest, Md5};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -114,6 +114,9 @@ pub struct Local {
     /// Paths that could not be read, or are not plain files. Nothing at or
     /// below them is touched, and they never count as deleted.
     pub unreadable: BTreeMap<String, String>,
+    /// Files that somebody is still writing. Their content is not known, so
+    /// nothing may be done to them in this round.
+    pub writing: BTreeSet<String>,
     /// Folders where another disk is mounted. They are in `unreadable` too.
     pub disks: Vec<String>,
 }
@@ -290,14 +293,23 @@ impl Looking {
     }
 }
 
+/// Whether somebody is probably still writing a file. `calm` is how long it has
+/// to rest, `now` and `mtime` are nanoseconds.
+fn is_fresh(mtime: i64, now: i64, calm: i64) -> bool {
+    calm > 0 && (now - calm..=now).contains(&mtime)
+}
+
 /// Changes whenever a file is added, edited, renamed or deleted. Much cheaper
-/// than a scan.
-pub fn fingerprint(root: &Path) -> u64 {
+/// than a scan. A file that is still being written only counts once it rests;
+/// the second answer is whether there is one.
+pub fn fingerprint(root: &Path, calm: i64) -> (u64, bool) {
     /// One folder, and everything below it.
     fn walk(
         dir: &Path,
         top: bool,
         own: Option<u64>,
+        calm: i64,
+        writing: &mut bool,
         h: &mut impl std::hash::Hasher,
     ) {
         use std::hash::Hash;
@@ -308,12 +320,16 @@ pub fn fingerprint(root: &Path) -> u64 {
                 continue;
             }
             let Ok(m) = e.metadata() else { continue }; // does not follow links
+            if m.is_file() && is_fresh(mtime_ns(&m), now_ns(), calm) {
+                *writing = true;
+                continue;
+            }
             (&name, m.is_dir()).hash(h);
             if m.is_dir() {
                 let same = own == Some(disk(&e.path(), &m));
                 same.hash(h);
                 if same {
-                    walk(&e.path(), false, own, h)
+                    walk(&e.path(), false, own, calm, writing, h)
                 }
             } else {
                 (m.len(), mtime_ns(&m), touched_ns(&m)).hash(h)
@@ -322,25 +338,30 @@ pub fn fingerprint(root: &Path) -> u64 {
         }
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    walk(root, true, own_disk(root).ok(), &mut h);
-    std::hash::Hasher::finish(&h)
+    let mut writing = false;
+    walk(root, true, own_disk(root).ok(), calm, &mut writing, &mut h);
+    (std::hash::Hasher::finish(&h), writing)
 }
 
 /// Reads the whole folder. Only files that look changed are opened; for the
-/// others the known checksum is used.
+/// others the known checksum is used. One that was written less than `calm`
+/// nanoseconds ago is not read: a large one would have changed again before the
+/// end, every time.
 pub fn scan(
     root: &Path,
     base: &Base,
     cache: &mut HashCache,
     looking: &Looking,
+    calm: i64,
 ) -> io::Result<Local> {
     let mut out = Local::default();
     let own = own_disk(root)?;
-    walk(root, "", own, base, cache, looking, &mut out)?;
+    walk(root, "", own, base, cache, looking, calm, &mut out)?;
     cache.retain(|p, _| out.entries.contains_key(p));
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk(
     root: &Path,
     rel: &str,
@@ -348,6 +369,7 @@ fn walk(
     base: &Base,
     cache: &mut HashCache,
     looking: &Looking,
+    calm: i64,
     out: &mut Local,
 ) -> io::Result<()> {
     for item in fs::read_dir(full(root, rel))? {
@@ -389,7 +411,9 @@ fn walk(
                     away: None,
                 },
             );
-            if let Err(e) = walk(root, &path, own, base, cache, looking, out) {
+            if let Err(e) =
+                walk(root, &path, own, base, cache, looking, calm, out)
+            {
                 out.unreadable.insert(path, e.to_string());
             }
         } else if meta.is_file() {
@@ -417,6 +441,10 @@ fn walk(
             };
             let (md5, checked_ns) = match known {
                 Some(k) => k,
+                None if is_fresh(mtime, checked_ns, calm) => {
+                    out.writing.insert(path);
+                    continue;
+                }
                 None => match hash_told(&item.path(), |n| looking.add(0, n)) {
                     Ok(h) => {
                         looking.add(1, 0);
@@ -528,12 +556,12 @@ mod tests {
         looking.ask();
         assert!(looking.get().asking.is_some());
         looking.read();
-        scan(dir.path(), &Base::default(), &mut cache, &looking).unwrap();
+        scan(dir.path(), &Base::default(), &mut cache, &looking, 0).unwrap();
         let l = looking.get();
         assert!(l.asking.is_none());
         assert_eq!((l.files, l.bytes), (2, 600_005));
         looking.read();
-        scan(dir.path(), &Base::default(), &mut cache, &looking).unwrap();
+        scan(dir.path(), &Base::default(), &mut cache, &looking, 0).unwrap();
         assert_eq!(
             (looking.get().files, looking.get().bytes),
             (0, 0),

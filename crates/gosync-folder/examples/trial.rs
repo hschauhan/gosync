@@ -211,7 +211,7 @@ fn main() -> io::Result<()> {
             fs::remove_file(f.path())?;
             seen = 0;
         }
-        let now = fingerprint(&hidden);
+        let now = fingerprint(&hidden, 0).0;
         if now != seen && !work.join("offline").exists() {
             seen = now;
             match e.sync() {
