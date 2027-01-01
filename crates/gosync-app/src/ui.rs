@@ -2782,8 +2782,10 @@ mod tests {
         });
         a.shows("How should GoSync work?");
         // In the middle of the questions, the first drive is not far.
+        assert!(a.h.state().where_to.ends_with("/OneDrive"));
         a.click("Back to Google Drive");
         a.shows("Signed in as");
+        assert_eq!(a.h.state().where_to, "", "that was for the other one");
         a.click("OneDrive");
         a.step("How should GoSync work?", "Both ways");
         a.step(

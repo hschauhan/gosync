@@ -1,5 +1,5 @@
 [Unit]
-Description=GoSync, keeps Google Drive in sync
+Description=GoSync, keeps Google Drive or OneDrive in sync
 Documentation=https://github.com/hschauhan/gosync
 # Nobody should sync as root by accident.
 ConditionUser=!root

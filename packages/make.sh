@@ -26,7 +26,7 @@ out=$top/target/packages
 dolphin=${DOLPHIN:-$top/target/dolphin-files}
 site=https://github.com/hschauhan/gosync
 who="Himanshu Chauhan <himanshu@thechauhan.dev>"
-short="Keeps Google Drive in sync with this computer"
+short="Keeps Google Drive or OneDrive in sync with this computer"
 long="GoSync syncs both ways or only downloads, and you choose the folders. It \
 has a window, a tray icon, and a mode for servers without a screen."
 
@@ -39,7 +39,7 @@ case $#,${2:-} in
 1,) name=gosync other=gosync-server programs="gosync gosyncd gosync-window" ;;
 2,server)
     name=gosync-server other=gosync programs="gosync gosyncd"
-    short="Keeps Google Drive in sync with this server"
+    short="Keeps Google Drive or OneDrive in sync with this server"
     long="GoSync syncs both ways or only downloads, and you choose the \
 folders. This package is for computers without a screen: you use it in the \
 terminal, for example over ssh. The package gosync also has a window."
