@@ -104,7 +104,7 @@ impl Wait {
         let has = |k: &str| args.iter().any(|a| a.0 == k);
         if !has("state") || !(has("code") || has("error")) {
             return Err("This is not the whole address. It starts with \
-                http://127.0.0.1 and contains \"code=\".");
+                http:// and contains \"code=\".");
         }
         if !args.iter().any(|a| a.0 == "state" && a.1 == self.state) {
             return Err("This address belongs to an earlier sign-in. Please \
@@ -159,7 +159,7 @@ impl Door {
                         Err(SignInError::Declined)
                     }
                     (_, e) => Err(SignInError::Other(format!(
-                        "Google reported a problem: {}",
+                        "The browser came back with a problem: {}",
                         e.unwrap_or_default()
                     ))),
                 };

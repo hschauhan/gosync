@@ -43,7 +43,7 @@ impl Brake {
 
     /// How much to move at once: about a tenth of a second's worth, so that
     /// many transfers take turns quickly and none of them looks dead.
-    pub(crate) fn piece(&self) -> usize {
+    pub fn piece(&self) -> usize {
         match self.get() {
             0 => PIECE,
             rate => (rate / 10).clamp(1024, PIECE as u64) as usize,
@@ -71,11 +71,7 @@ impl Brake {
 
     /// Waits until `bytes` more fit into the limit. False if `stopped` said so
     /// in the meantime.
-    pub(crate) fn hold(
-        &self,
-        bytes: usize,
-        stopped: impl Fn() -> bool,
-    ) -> bool {
+    pub fn hold(&self, bytes: usize, stopped: impl Fn() -> bool) -> bool {
         while let Some(wait) = self.take(bytes) {
             if stopped() {
                 return false;

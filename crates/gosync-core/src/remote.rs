@@ -69,6 +69,8 @@ pub enum RemoteError {
     NotFound,
     /// The ID of a new item is in use: an earlier try did get through.
     AlreadyExists,
+    /// The item is not as it was when it was last asked for. Nothing was done.
+    Changed,
     /// The change token is too old: a full listing is needed.
     TokenExpired,
     /// The user has to sign in again.
@@ -88,6 +90,9 @@ impl fmt::Display for RemoteError {
             RemoteError::NotFound => write!(f, "not found on the drive"),
             RemoteError::AlreadyExists => {
                 write!(f, "already exists on the drive")
+            }
+            RemoteError::Changed => {
+                write!(f, "it was changed on the drive meanwhile")
             }
             RemoteError::TokenExpired => {
                 write!(f, "the change token has expired")

@@ -1,0 +1,20 @@
+[package]
+name = "gosync-onedrive"
+version = "1.0.0-alpha.5"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Microsoft sign-in and the OneDrive part of Microsoft Graph for GoSync"
+
+[dependencies]
+base64 = "0.23.1"
+getrandom = "0.4.4"
+gosync-core = { path = "../gosync-core" }
+gosync-google = { path = "../gosync-google" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+ureq = { version = "3.6.0", features = ["json"] }
+
+[dev-dependencies]
+gosync-core = { path = "../gosync-core", features = ["pretend"] }
+tempfile = "3.27.0"

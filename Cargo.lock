@@ -1761,6 +1761,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "gosync-onedrive"
+version = "1.0.0-alpha.5"
+dependencies = [
+ "base64",
+ "getrandom 0.4.4",
+ "gosync-core",
+ "gosync-google",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "gosync-service"
 version = "1.0.0-alpha.5"
 dependencies = [

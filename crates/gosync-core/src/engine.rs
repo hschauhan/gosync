@@ -1894,7 +1894,10 @@ impl<R: Remote> Engine<R> {
                 {
                     return Ok(Changed);
                 }
-                let f = self.remote.trash(id)?;
+                let f = match self.remote.trash(id) {
+                    Err(RemoteError::Changed) => return Ok(Changed),
+                    r => r?,
+                };
                 self.step()?;
                 self.store.put_remote(&f)?;
                 self.store.forget(id)?;
@@ -2243,6 +2246,7 @@ impl<R: Remote> Engine<R> {
                     Err(RemoteError::AlreadyExists) if s.home.is_some() => {
                         return self.made_before(s)
                     }
+                    Err(RemoteError::Changed) => return Ok(Changed),
                     r => r?,
                 };
                 self.step()?;

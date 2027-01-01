@@ -4,11 +4,11 @@
 //! Google sign-in and the parts of the Google Drive API (v3) that GoSync needs.
 
 pub mod auth;
-mod brake;
-mod door;
+pub mod brake;
+pub mod door;
 mod drive;
-mod text;
-mod unfinished;
+pub mod text;
+pub mod unfinished;
 
 pub use auth::{sign_in, sign_in_with, Account, ClientKey, SignInError};
 pub use brake::{Brake, Limits};
@@ -43,7 +43,7 @@ impl Default for Endpoints {
 
 /// The HTTP client. All its waits have a limit, so that a dead connection is
 /// noticed.
-pub(crate) fn agent() -> ureq::Agent {
+pub fn agent() -> ureq::Agent {
     use std::time::Duration;
     ureq::Agent::config_builder()
         .http_status_as_error(false)
