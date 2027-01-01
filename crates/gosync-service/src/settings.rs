@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Places and services outside the app. The tests bring their own.
 #[derive(Clone)]
 pub struct Env {
+    /// The drive that the rest is for. Each has places of its own, so nothing
+    /// of one is ever used for the other. See `of`.
+    pub cloud: Cloud,
     pub google: Endpoints,
     pub microsoft: gosync_onedrive::Endpoints,
     /// For signing in with Microsoft. None: this copy cannot do it.
@@ -42,6 +45,7 @@ impl Env {
     pub fn real() -> Env {
         let home = dirs::home_dir().unwrap_or_default();
         Env {
+            cloud: Cloud::Google,
             google: Endpoints::default(),
             microsoft: Default::default(),
             app: AppId::builtin(),
@@ -62,6 +66,27 @@ impl Env {
         }
     }
 
+    /// The same for one of the two drives. Google Drive was there first, so its
+    /// files are where they always were. Those of OneDrive are in a folder
+    /// beside them.
+    pub fn of(&self, cloud: Cloud) -> Env {
+        let mut e = self.clone();
+        if cloud == self.cloud {
+            return e;
+        }
+        e.cloud = cloud;
+        e.folder = self.folder.with_file_name(cloud.name());
+        for dir in [&mut e.config, &mut e.data] {
+            match cloud {
+                Cloud::OneDrive => dir.push(SECOND),
+                Cloud::Google => {
+                    dir.pop();
+                }
+            }
+        }
+        e
+    }
+
     /// Opens a link in the browser of that name, or else in the default one.
     pub fn browse(&self, name: &str, url: &str) {
         let chosen = self.browsers.iter().find(|b| b.name == name);
@@ -79,14 +104,6 @@ impl Env {
         }
     }
 
-    /// Where the files go, unless the user chooses another place.
-    pub fn folder_for(&self, cloud: Cloud) -> PathBuf {
-        match cloud {
-            Cloud::Google => self.folder.clone(),
-            _ => self.folder.with_file_name(cloud.name()),
-        }
-    }
-
     /// The sync record of a Google account.
     pub fn record(&self, email: &str) -> PathBuf {
         let safe: String = email
@@ -100,6 +117,11 @@ impl Env {
             })
             .collect();
         self.data.join(format!("{safe}.db"))
+    }
+
+    /// Makes the folder for the sync record. Only the user can open it.
+    pub fn make_data(&self) -> io::Result<()> {
+        private_dir(&self.data)
     }
 
     /// Makes a new file beside the sync record. Only the user can read it.
@@ -133,13 +155,14 @@ impl Env {
     }
 }
 
+/// The folder in the other folders for what belongs to OneDrive.
+const SECOND: &str = "onedrive";
+
 /// What the user has chosen. Missing values get their default, so files from
 /// older versions keep working.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// The drive that all of this belongs to.
-    pub cloud: Cloud,
     /// The synced folder.
     pub folder: PathBuf,
     /// Off: only download, never change Drive.
@@ -185,7 +208,6 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            cloud: Cloud::default(),
             folder: PathBuf::new(),
             two_way: false,
             every_min: 5,
@@ -332,6 +354,7 @@ impl Env {
     /// Who is signed in, if anybody.
     pub fn load_account(&self) -> Option<SignedIn> {
         read(&self.config.join("account.json"))
+            .filter(|a: &SignedIn| a.cloud() == self.cloud)
     }
 
     /// Keeps the sign-in for the next run.
@@ -352,7 +375,7 @@ impl Env {
         let Some(mut a) = self.load_account() else {
             return Ok(());
         };
-        if a.email != email || a.cloud() != Cloud::OneDrive {
+        if a.email != email || self.cloud != Cloud::OneDrive {
             return Ok(());
         }
         a.account = new.clone().into();
@@ -428,13 +451,34 @@ mod tests {
             name: String::new(),
         };
         assert_ne!(e.record_of(&who), e.record("a@b"));
-        assert_ne!(e.folder_for(Cloud::OneDrive), e.folder);
+        let o = e.of(Cloud::OneDrive);
+        for (a, b) in [
+            (&e.folder, &o.folder),
+            (&e.config, &o.config),
+            (&e.data, &o.data),
+        ] {
+            assert_ne!(a, b)
+        }
+        // There and back
+        let g = o.of(Cloud::Google);
+        assert_eq!((&g.config, &g.data), (&e.config, &e.data));
+        assert_eq!(g.folder, e.folder);
+        assert_eq!(o.of(Cloud::OneDrive).data, o.data);
+        // A sign-in is only good in its own place.
+        o.save_account(&who).unwrap();
+        assert!(o.load_account().is_some() && e.load_account().is_none());
+        e.save_account(&who).unwrap();
+        assert!(e.load_account().is_none());
+        // Signing out of one leaves the other alone.
+        o.save_settings(&Settings::default()).unwrap();
+        e.forget(&who);
+        assert!(o.load_account().is_some());
     }
 
     #[test]
     fn a_late_token_brings_no_sign_in_back() {
         let dir = tempfile::tempdir().unwrap();
-        let e = env(dir.path());
+        let e = env(dir.path()).of(Cloud::OneDrive);
         let who = SignedIn {
             account: microsoft("1").into(),
             email: "a@b".into(),

@@ -5,6 +5,7 @@
 
 use crate::art::Logo;
 use crate::icons::{self, Icon};
+use crate::sides::{together, Side, BOTH};
 use crate::theme::*;
 use crate::to_send::{self, Answer};
 use crate::transfer::{
@@ -58,6 +59,12 @@ pub struct Gui {
     pub worker: Option<Worker>,
     /// The connection to gosyncd, which does the work. None in the demo.
     pub far: Option<Far>,
+    /// The drive that is not shown now, if this GoSync can have two.
+    pub other: Option<Side>,
+    /// The user is about to sign in to a second drive.
+    pub adding: bool,
+    /// The drive to show from the next picture on. Not in the middle of one.
+    pub next: Option<Cloud>,
     /// Where files and services are.
     pub env: Env,
     /// Draws the window again when a thread has news.
@@ -70,11 +77,11 @@ pub struct Gui {
     pub chooser: Option<crate::chooser::Chooser>,
     /// Whether it was syncing in the last picture, and since when. The buttons
     /// stand at other places then.
-    syncing: (bool, Option<Instant>),
+    pub syncing: (bool, Option<Instant>),
     /// The last question about sending that was answered here.
-    answered: usize,
+    pub answered: usize,
     /// The last of the other questions.
-    said: usize,
+    pub said: usize,
     /// Shown in a card until the user presses OK.
     pub problem: String,
     /// On the page for the user's own Google key.
@@ -95,13 +102,13 @@ pub struct Gui {
     #[cfg(any(test, debug_assertions))]
     pub demo_home: Option<PathBuf>,
     /// Asking whether the user really wants to sign out.
-    confirm_out: bool,
+    pub confirm_out: bool,
     /// The colours as gosyncd knows them. None: not heard yet.
     theme: Option<String>,
     /// What came out of a download or making room, up to this one, was read.
-    read: Option<usize>,
+    pub read: Option<usize>,
     /// The notifications that were shown already.
-    noted: Option<usize>,
+    pub noted: Option<usize>,
     pub page: Page,
     events: Receiver<TrayEvent>,
     tray: Option<Tray>,
@@ -114,11 +121,11 @@ pub struct Gui {
     look: Option<Look>,
     logo: Option<TextureHandle>,
     /// Of all transfers together.
-    speed: Speed,
+    pub speed: Speed,
     /// Of each file that is on its way.
-    speeds: std::collections::HashMap<String, Speed>,
+    pub speeds: std::collections::HashMap<String, Speed>,
     /// The profile picture, as a file and ready to draw.
-    portrait: Option<(Arc<Vec<u8>>, Option<TextureHandle>)>,
+    pub portrait: Option<(Arc<Vec<u8>>, Option<TextureHandle>)>,
     /// Ticks that have been changed but not applied yet.
     pub draft: Option<gosync_core::Picks>,
     /// The questions before the first sync.
@@ -143,6 +150,9 @@ impl Gui {
         Gui {
             worker: None,
             far: None,
+            other: None,
+            adding: false,
+            next: None,
             env,
             wake,
             signing: None,
@@ -185,7 +195,8 @@ impl Gui {
 
     /// Connects to gosyncd, and starts it if it is not running.
     pub fn connect(&mut self) {
-        self.far = Some(Far::new(self.env.clone(), self.wake.clone()))
+        self.far = Some(Far::new(self.env.clone(), self.wake.clone()));
+        self.connect_other()
     }
 
     /// Starts the pretend Drive, in a temporary folder.
@@ -221,6 +232,7 @@ impl Gui {
             leave(); // waits until a transfer has been broken off
             wake();
         }));
+        self.page = Page::Status;
         self.nobody()
     }
 
@@ -231,8 +243,7 @@ impl Gui {
         self.wizard = Default::default();
         self.where_to.clear();
         self.noted = None;
-        self.confirm_out = false;
-        self.page = Page::Status
+        self.confirm_out = false
     }
 
     /// The worker, on pages that are only shown when there is one.
@@ -245,6 +256,15 @@ impl Gui {
     /// Catches up with what gosyncd has told. Also runs while the window is
     /// hidden.
     pub fn follow(&mut self, ctx: &egui::Context) {
+        self.follow_side(ctx, true);
+        self.follow_other(ctx)
+    }
+
+    /// The same for one of the drives. `shown`: it is the one in the window.
+    pub fn follow_side(&mut self, ctx: &egui::Context, shown: bool) {
+        if self.closing.as_ref().is_some_and(|c| c.is_finished()) {
+            self.closing = None
+        }
         self.notify();
         let Some(far) = &self.far else { return };
         let mut o = far.out();
@@ -261,7 +281,8 @@ impl Gui {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        if o.seen {
+        // One window has one set of colours. gosyncd keeps them for both.
+        if o.seen && shown {
             // Changed here, or by another window before this one.
             let now = ctx.options(|o| o.theme_preference);
             let name =
@@ -286,8 +307,14 @@ impl Gui {
         let signed = o.signed && self.closing.is_none();
         drop(o);
         if signed && self.worker.is_none() {
-            self.worker = Some(Worker::far(far.handle()))
+            self.worker = Some(Worker::far(far.handle()));
+            if shown {
+                self.adding = false
+            }
         } else if !signed && self.worker.is_some() {
+            if shown {
+                self.page = Page::Status
+            }
             self.nobody()
         }
     }
@@ -301,6 +328,10 @@ impl Gui {
         if let Some((_, kind, text)) =
             note.filter(|_| self.noted.is_some_and(|m| n > m))
         {
+            let text = match self.both() {
+                true => format!("{}: {text}", self.env.cloud.name()),
+                false => text,
+            };
             if !cfg!(test) {
                 crate::note::tell(kind, &text)
             }
@@ -355,6 +386,10 @@ impl Gui {
         self.pages(ui);
         self.ask_to_send(ui.ctx());
         self.ask(ui.ctx());
+        if let Some(c) = self.next.take() {
+            self.turn_to(c);
+            ui.ctx().request_repaint()
+        }
         // eframe leaves links alone unless it brings its own way to open them.
         ui.ctx().output_mut(|o| {
             o.commands.retain(|c| match c {
@@ -386,7 +421,17 @@ impl Gui {
         if ready == Some(false) && !self.own_key {
             CentralPanel::default()
                 .frame(Frame::new().fill(p.back))
-                .show(ui, |ui| self.wizard(ui));
+                .show(ui, |ui| {
+                    if self.other_used() {
+                        let at = ui.max_rect().min + vec2(14.0, 12.0);
+                        let room = Rect::from_min_size(at, vec2(300.0, 30.0));
+                        let room = UiBuilder::new().max_rect(room);
+                        ui.scope_builder(room, |ui| self.back_button(ui));
+                    }
+                    if self.worker.is_some() {
+                        self.wizard(ui)
+                    }
+                });
             return;
         }
         if ready == Some(true) {
@@ -463,8 +508,12 @@ impl Gui {
             dim(ui, why);
             dim(ui, "Nothing is synced until it runs again.");
             if primary(ui, "Start it").clicked() {
-                if let Some(f) = &self.far {
-                    f.start()
+                // There is one gosyncd for both drives.
+                for _ in BOTH {
+                    if let Some(f) = &self.far {
+                        f.start()
+                    }
+                    self.turn()
                 }
             }
         });
@@ -489,6 +538,7 @@ impl Gui {
             ui.label(RichText::new("GoSync").font(bold(22.0)).color(p.text));
         });
         ui.add_space(14.0);
+        self.drive_tabs(ui);
         ui.spacing_mut().item_spacing.y = 4.0;
         let alerts = {
             let v = self.w().view();
@@ -577,6 +627,8 @@ impl Gui {
             )
             .on_hover_text(&email);
             ui.label(RichText::new("Signed in as").size(12.0).color(p.dim));
+            ui.add_space(8.0);
+            self.add_button(ui);
         });
     }
 
@@ -1093,7 +1145,7 @@ impl Gui {
     pub fn cloud(&self) -> Cloud {
         self.worker
             .as_ref()
-            .map_or(Cloud::default(), |w| w.view().cloud)
+            .map_or(self.env.cloud, |w| w.view().cloud)
     }
 
     /// The page about the account.
@@ -1586,19 +1638,20 @@ pub fn to_front(ctx: &egui::Context) {
 }
 
 impl Gui {
-    /// What has to be done all the time, also while the window is hidden.
-    pub fn step(&mut self, ctx: &egui::Context) {
-        self.follow(ctx);
+    /// What the icon in the tray says about the drive that is shown.
+    fn look(&self) -> Look {
         let lost = self.far.as_ref().is_some_and(|f| f.out().lost.is_some());
         // The tray icon shows the same state as the window.
-        let look = if lost {
+        if lost {
             Look {
+                both: false,
                 phase: Phase::Offline,
                 attention: false,
                 text: "Not running in the background".into(),
             }
         } else if self.worker.is_none() {
             Look {
+                both: false,
                 phase: Phase::Setup,
                 attention: false,
                 text: "Not signed in".into(),
@@ -1612,11 +1665,36 @@ impl Gui {
                 format!("{head}\n{sub}")
             };
             Look {
+                both: false,
                 phase: v.phase,
                 attention: !v.held.is_empty() || !v.issues.is_empty(),
                 text,
             }
-        };
+        }
+    }
+
+    /// The same for all drives in use.
+    fn tray_look(&mut self) -> Look {
+        let look = self.look();
+        // One icon for both drives, in the order of the window.
+        if self.both() {
+            self.turn();
+            let other = self.look();
+            self.turn();
+            if self.env.cloud == BOTH[0] {
+                together(look, other)
+            } else {
+                together(other, look)
+            }
+        } else {
+            look
+        }
+    }
+
+    /// What has to be done all the time, also while the window is hidden.
+    pub fn step(&mut self, ctx: &egui::Context) {
+        self.follow(ctx);
+        let look = self.tray_look();
         if self.look.as_ref() != Some(&look) {
             if let Some(t) = &self.tray {
                 t.set(&look)
@@ -1634,11 +1712,19 @@ impl Gui {
                     self.visible = true;
                     to_front(ctx)
                 }
-                TrayEvent::OpenFolder | TrayEvent::Sync | TrayEvent::Pause
-                    if self.worker.is_none() => {}
-                TrayEvent::OpenFolder => self.open_folder(),
-                TrayEvent::Sync => self.w().sync_now(),
-                TrayEvent::Pause => self.w().pause(!self.w().paused()),
+                TrayEvent::OpenFolder => self.each(|g| g.open_folder()),
+                TrayEvent::OpenOne(c) => self.each(|g| {
+                    if g.env.cloud == c {
+                        g.open_folder()
+                    }
+                }),
+                TrayEvent::Sync => self.each(|g| g.w().sync_now()),
+                TrayEvent::Pause => {
+                    // "Start" is only offered if everything is stopped.
+                    let mut all = true;
+                    self.each(|g| all &= g.w().paused());
+                    self.each(|g| g.w().pause(!all))
+                }
                 TrayEvent::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1749,6 +1835,7 @@ mod tests {
 
     fn env(dir: &std::path::Path, google: gosync_google::Endpoints) -> Env {
         Env {
+            cloud: Cloud::Google,
             google,
             microsoft: Default::default(),
             app: None,
@@ -2630,6 +2717,140 @@ mod tests {
         assert!(!e.load_settings().ready && !e.load_settings().two_way);
     }
 
+    /// Somebody with Google Drive adds OneDrive, uses both, and leaves one.
+    #[test]
+    fn a_second_drive() {
+        let (g, _) = google();
+        g.drive.d().add("root", "g.txt", "google");
+        let (_, open) = google();
+        let s = crate::server_onedrive::Server::start();
+        s.drive.d().add("root", "m.txt", "microsoft");
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = env(dir.path(), g.endpoints());
+        let me = s.clone();
+        e.open = Arc::new(move |url: &str| {
+            let q = server::pairs(url.split_once('?').unwrap().1);
+            me.code("good", &q["code_challenge"], &q["redirect_uri"]);
+            open(&url.replace("localhost", "127.0.0.1"))
+        });
+        e.microsoft = s.endpoints();
+        e.app = Some(gosync_onedrive::AppId("x".into()));
+        let key = gosync_google::ClientKey {
+            id: "x".into(),
+            secret: None,
+        };
+        let who = gosync_service::settings::SignedIn {
+            account: gosync_google::Account {
+                key,
+                refresh_token: "refresh-1".into(),
+            }
+            .into(),
+            email: "test@example.com".into(),
+            name: "John Doe".into(),
+        };
+        e.save_account(&who).unwrap();
+        e.save_settings(&gosync_service::settings::Settings {
+            folder: e.folder.clone(),
+            two_way: true,
+            ready: true,
+            theme: "dark".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        std::fs::create_dir(&e.folder).unwrap();
+        let two = e.of(Cloud::OneDrive);
+        let _service = Service::start(&e);
+        let mut a = connected(&e, dir);
+        a.wait("google", |v| v.ready && v.files == 1);
+        assert!(!a.sees("OneDrive\n") && a.sees("Add OneDrive"));
+
+        // There, and back again
+        a.click("Add OneDrive");
+        a.shows("Your OneDrive, on this computer");
+        assert!(a.sees("Sign in with Microsoft"));
+        assert!(!a.sees("Sign in with Google") && !a.sees("another key"));
+        a.click("Back to Google Drive");
+        a.shows("Signed in as");
+        assert_eq!(a.h.state().env.cloud, Cloud::Google);
+
+        a.click("Add OneDrive");
+        a.click("Sign in with Microsoft");
+        a.until("folders", |g| {
+            g.env.cloud == Cloud::OneDrive
+                && g.worker.is_some()
+                && !g.w().view().folders.is_empty()
+        });
+        a.shows("How should GoSync work?");
+        // In the middle of the questions, the first drive is not far.
+        a.click("Back to Google Drive");
+        a.shows("Signed in as");
+        a.click("OneDrive");
+        a.step("How should GoSync work?", "Both ways");
+        a.step(
+            "Where should your files be?",
+            "Keep everything on this computer",
+        );
+        a.click("Next");
+        a.shows("Where on this computer?");
+        // Never into the folder of the other one
+        let inside = e.folder.join("x").display().to_string();
+        a.h.state_mut().where_to = inside;
+        a.until("it is refused", |g| {
+            g.found().is_some_and(|p| !p.trouble.is_empty())
+        });
+        a.h.run_steps(2);
+        assert!(a.sees("is used for Google Drive"));
+        a.click("Next");
+        assert!(a.sees("Where on this computer?"));
+        a.h.state_mut().where_to = two.folder.display().to_string();
+        a.until("it is free", |g| {
+            g.found().is_some_and(|p| p.trouble.is_empty())
+        });
+        a.click("Next");
+        a.step("edited here and on OneDrive?", "Keep both versions");
+        a.step("delete a file on this", "Delete it on OneDrive too");
+        a.step("is deleted on OneDrive?", "Delete it here too");
+        a.click("Start");
+        a.wait("onedrive", |v| v.ready && v.files == 1);
+        assert!(two.folder.join("m.txt").exists());
+        assert!(!two.folder.join("g.txt").exists());
+        assert!(!e.folder.join("m.txt").exists());
+        // The colours belong to the window, not to a drive.
+        assert_eq!(a.h.state().theme.as_deref(), Some("dark"));
+
+        // From one to the other, each with its own account
+        a.shows("john@example.org");
+        a.click("Google Drive");
+        a.h.run_steps(2);
+        assert!(a.sees("test@example.com") && !a.sees("john@example.org"));
+        let l = a.h.state_mut().tray_look();
+        assert!(l.both && l.text.contains("\nOneDrive: "), "{}", l.text);
+
+        // A question about the other drive is not left waiting.
+        let gone = two.folder.join("m.txt").display().to_string();
+        gosync_service::link::call_with(
+            &two,
+            &["menu", "ask-delete"],
+            serde_json::json!({ "paths": [gone] }),
+        )
+        .unwrap();
+        a.until("the question", |g| g.env.cloud == Cloud::OneDrive);
+        a.h.run_steps(3);
+        a.click("Cancel");
+        assert!(s.drive.d().tree().contains_key("m.txt"));
+
+        // Without the second one, the first is there again.
+        a.click("Account");
+        a.click("Sign out");
+        a.click("Yes, sign out");
+        a.until("the first", |g| g.env.cloud == Cloud::Google && !g.both());
+        a.shows("test@example.com");
+        assert!(two.load_account().is_none() && e.load_account().is_some());
+        assert!(two.folder.join("m.txt").exists());
+        assert!(a.sees("Add OneDrive"));
+        assert_eq!(g.drive.d().trashed() + s.drive.d().trashed(), 0);
+    }
+
     /// From the first page to the sign-out, with Microsoft. Google is not
     /// mentioned on the way.
     #[test]
@@ -2671,7 +2892,11 @@ mod tests {
         });
         fn no_google(a: &App, page: &str) {
             for word in ["Google", " on Drive", "Drive's trash"] {
-                assert!(!a.sees(word), "{page}: {word}")
+                let found = a.h.query_all_by_label_contains(word).count();
+                // Only the way to have both mentions it.
+                let add = a.h.query_by_label("Add Google Drive").is_some();
+                let most = (add && word == "Google") as usize;
+                assert!(found <= most, "{page}: {word}")
             }
         }
         a.shows("john@example.org");

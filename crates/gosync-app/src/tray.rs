@@ -5,6 +5,7 @@
 //! macOS their own.
 
 use crate::art::Logo;
+use gosync_service::cloud::Cloud;
 use gosync_service::worker::Phase;
 use std::sync::Arc;
 
@@ -13,6 +14,8 @@ use std::sync::Arc;
 pub enum TrayEvent {
     Open,
     OpenFolder,
+    /// Of this drive only.
+    OpenOne(Cloud),
     Sync,
     Pause,
     Quit,
@@ -29,6 +32,8 @@ pub struct Look {
     pub attention: bool,
     /// For the tooltip.
     pub text: String,
+    /// Two drives are in use.
+    pub both: bool,
 }
 
 /// The menu, from top to bottom.
@@ -38,6 +43,19 @@ const MENU: &[(TrayEvent, &str)] = &[
     (TrayEvent::Sync, "Sync now"),
     (TrayEvent::Pause, "Stop syncing"),
     (TrayEvent::Quit, "Close GoSync"),
+];
+
+/// Instead of "Open the synced folder", if there are two.
+#[cfg(all(unix, not(target_os = "macos")))]
+const OPEN: &[(TrayEvent, &str)] = &[
+    (
+        TrayEvent::OpenOne(Cloud::Google),
+        "Open the folder of Google Drive",
+    ),
+    (
+        TrayEvent::OpenOne(Cloud::OneDrive),
+        "Open the folder of OneDrive",
+    ),
 ];
 
 /// "Stop syncing" turns into "Start syncing". "Close GoSync" only takes the icon
@@ -105,8 +123,15 @@ mod imp {
         }
 
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-            MENU.iter()
-                .map(|&(e, name)| {
+            // With two drives, each has an entry for its folder.
+            let own = match self.look.both {
+                true => OPEN,
+                false => &MENU[1..2],
+            };
+            [&MENU[..1], own, &MENU[2..]]
+                .concat()
+                .into_iter()
+                .map(|(e, name)| {
                     StandardItem {
                         label: label(e, name, self.look.phase).into(),
                         activate: Box::new(move |t: &mut Self| (t.on)(e)),

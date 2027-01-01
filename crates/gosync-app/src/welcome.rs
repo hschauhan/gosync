@@ -339,8 +339,10 @@ impl Gui {
 
     /// Sign in with whatever key there is, or ask for one.
     pub fn sign_in_button(&mut self, cloud: Cloud) {
+        // Each drive signs in at its own part of gosyncd.
+        self.turn_to(cloud);
         if cloud == Cloud::OneDrive {
-            self.begin_with(cloud, json!({ "cloud": cloud }))
+            self.begin_with(cloud, json!(null))
         } else if self.can_sign_in() {
             self.begin_sign_in(None)
         } else {
@@ -350,9 +352,6 @@ impl Gui {
 
     /// Looks for news from the sign-in. Called on every frame.
     pub fn poll_sign_in(&mut self, ctx: &Context) {
-        if self.closing.as_ref().is_some_and(|c| c.is_finished()) {
-            self.closing = None
-        }
         let Some(s) = &mut self.signing else { return };
         if let Some(turn) = s.done {
             let there = self
@@ -507,8 +506,18 @@ impl Gui {
 
     /// The very first page.
     pub fn welcome(&mut self, ui: &mut Ui) {
-        let onedrive = self.can_onedrive();
+        let second = self.other_used();
+        // Without a drive, this page is for both. Google has a key.
+        if !second && self.signing.is_none() && self.closing.is_none() {
+            self.turn_to(Cloud::Google)
+        }
+        let cloud = self.env.cloud;
+        let (google, onedrive) = match second {
+            true => (cloud == Cloud::Google, cloud == Cloud::OneDrive),
+            false => (true, self.other.is_some() && self.can_onedrive()),
+        };
         ui.spacing_mut().item_spacing.y = 14.0;
+        self.back_button(ui);
         let (r, _) = ui.allocate_exact_size(
             vec2(ui.available_width(), 110.0),
             Sense::hover(),
@@ -548,10 +557,12 @@ impl Gui {
                 r.right_bottom() - vec2(20.0, 12.0),
             )));
         text.label(
-            RichText::new(if onedrive {
-                "Your Google Drive or OneDrive, on this computer"
-            } else {
-                "Your Google Drive, on this computer"
+            RichText::new(match (google, onedrive) {
+                (true, true) => {
+                    "Your Google Drive or OneDrive, on this computer"
+                }
+                (true, false) => "Your Google Drive, on this computer",
+                _ => "Your OneDrive, on this computer",
             })
             .font(bold(19.0))
             .color(Color32::WHITE),
@@ -569,7 +580,7 @@ impl Gui {
         if self.signing_card(ui) {
             return;
         }
-        let key = self.can_sign_in();
+        let key = google && self.can_sign_in();
         let mut other = false;
         card(ui, |ui| {
             ui.vertical_centered(|ui| {
@@ -577,7 +588,7 @@ impl Gui {
                     ui.spinner();
                     dim(ui, "Finishing the last transfer");
                 } else {
-                    if primary(ui, "Sign in with Google").clicked() {
+                    if google && primary(ui, "Sign in with Google").clicked() {
                         self.sign_in_button(Cloud::Google);
                     }
                     if onedrive

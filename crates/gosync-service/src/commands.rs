@@ -7,6 +7,7 @@ use crate::account::{free_space, read_key};
 use crate::autostart;
 use crate::cloud::Cloud;
 use crate::control::{Choices, Status};
+use crate::daemon::NO_APP;
 use crate::files::{Far, Outcome};
 use crate::link::{call, call_with, stop_old, Link};
 use crate::place::{meaning, Place};
@@ -128,26 +129,249 @@ pub fn command(args: &[String]) -> Option<i32> {
         println!("gosync {}", crate::VERSION);
         return Some(0);
     }
+    let drive = words.len() > 1 && which(words[0]).is_some();
     if words.first().is_none_or(|w| w.starts_with('-'))
         && !words.contains(&"--headless")
+        && !drive
     {
         return None;
     }
     Some(run(&words, &Env::real(), &Io::terminal()))
 }
 
-/// Finds the function for a command and turns its result into an exit code.
+/// The drive that an option is for.
+fn which(option: &str) -> Option<Cloud> {
+    match option {
+        "--google" => Some(Cloud::Google),
+        "--onedrive" => Some(Cloud::OneDrive),
+        _ => None,
+    }
+}
+
+/// How to say which drive is meant.
+fn option(cloud: Cloud) -> &'static str {
+    match cloud {
+        Cloud::Google => "--google",
+        Cloud::OneDrive => "--onedrive",
+    }
+}
+
+/// A drive that somebody is signed in to, and how it is.
+struct Used {
+    env: Env,
+    status: Status,
+}
+
+/// The drives in use. gosyncd runs already.
+fn used(env: &Env) -> Vec<Used> {
+    [Cloud::Google, Cloud::OneDrive]
+        .into_iter()
+        .filter_map(|c| {
+            let env = env.of(c);
+            let v = call(&env, &["status"]).ok()?;
+            let status: Status = serde_json::from_value(v).ok()?;
+            (!status.account.is_empty()).then_some(Used { env, status })
+        })
+        .collect()
+}
+
+/// Commands that make sense for both drives at once.
+fn for_both(words: &[&str]) -> bool {
+    matches!(
+        words,
+        ["start" | "stop" | "pause" | "resume"]
+            | ["sync" | "log", ..]
+            | ["folders" | "limit" | "deletions" | "on-demand"]
+            | ["free", "--unused" | "--auto"]
+    )
+}
+
+/// The drive that these paths belong to. None: to neither.
+fn owner<'a>(
+    all: &'a [Used],
+    paths: &[&str],
+) -> Result<Option<&'a Used>, String> {
+    let mut found: Option<&Used> = None;
+    for p in paths.iter().filter(|p| !p.starts_with("--")) {
+        let p = full(p)?;
+        let of = all.iter().find(|u| {
+            let f = &u.status.folder;
+            let real = f.canonicalize();
+            p.starts_with(f) || real.is_ok_and(|f| p.starts_with(f))
+        });
+        let Some(of) = of else { continue };
+        if found.is_some_and(|f| f.env.cloud != of.env.cloud) {
+            return Err("these are in the folders of two drives. Please do \
+                one after the other"
+                .into());
+        }
+        found = Some(of)
+    }
+    Ok(found)
+}
+
+/// Finds out which drive a command is for, and carries it out there.
 fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
-    let known = matches!(
+    let env = &env.of(Cloud::Google);
+    let (said, words) = match words {
+        [o, rest @ ..] if which(o).is_some() && !rest.is_empty() => {
+            (which(o), rest)
+        }
+        ["login", o] if which(o).is_some() => (which(o), &words[..1]),
+        _ => (None, words),
+    };
+    // Those are about gosyncd itself, or only about Google.
+    if matches!(
+        words,
+        ["--headless", ..]
+            | ["--demo", ..]
+            | ["quit" | "autostart", ..]
+            | ["login", "--key", _]
+    ) || !is_known(words)
+    {
+        return carry_out(words, env, io);
+    }
+    if let Err(e) = wake(env) {
+        io.say(&format!("gosync: {e}"));
+        return if words[0] == "status" { NOT_RUNNING } else { 1 };
+    }
+    let fail = |e: &str| {
+        io.say(&format!("gosync: {e}"));
+        1
+    };
+    if let Some(c) = said {
+        let env = env.of(c);
+        if c == Cloud::OneDrive && Link::open(&env).is_err() {
+            return fail(NO_APP);
+        }
+        return carry_out(words, &env, io);
+    }
+    let all = used(env);
+    if words == ["login"] {
+        // Whoever was signed out means that one.
+        let out = all.iter().find(|u| u.status.state == "signed-out");
+        return carry_out(words, out.map_or(env, |u| &u.env), io);
+    }
+    let [first, second] = &all[..] else {
+        let env = all.first().map_or(env, |u| &u.env);
+        return carry_out(words, env, io);
+    };
+    match words {
+        ["status"] => return both(&all, io),
+        ["status", "--watch"] => return watch_both(&all, io),
+        ["status", "--json"] => {
+            // As it always was, with the second drive inside the first.
+            let mut v = json!(first.status);
+            v["also"] = json!([second.status]);
+            io.say(&serde_json::to_string_pretty(&v).unwrap_or_default());
+            return all.iter().any(|u| u.status.needs_you) as i32;
+        }
+        _ if for_both(words) => {
+            let mut code = 0;
+            for (i, u) in all.iter().enumerate() {
+                io.say(&head(u.env.cloud, i));
+                code = code.max(carry_out(words, &u.env, io))
+            }
+            return code;
+        }
+        ["setup"] => {
+            // The one that waits for it.
+            let mut new = all.iter().filter(|u| !u.status.ready);
+            if let (Some(u), None) = (new.next(), new.next()) {
+                return carry_out(words, &u.env, io);
+            }
+        }
+        ["fetch" | "keep" | "free" | "delete", paths @ ..]
+            if !paths.contains(&"--auto") =>
+        {
+            return match owner(&all, paths) {
+                // Neither: then it says so.
+                Ok(u) => carry_out(words, &u.unwrap_or(first).env, io),
+                Err(e) => fail(&e),
+            };
+        }
+        _ => {}
+    }
+    let all: String = all
+        .iter()
+        .map(|u| {
+            format!("\n  gosync {} {}", option(u.env.cloud), words.join(" "))
+        })
+        .collect();
+    fail(&format!(
+        "you use Google Drive and OneDrive. Please say which one:{all}"
+    ))
+}
+
+/// The name of a drive above what is said about it.
+fn head(cloud: Cloud, i: usize) -> String {
+    let name = cloud.name();
+    let space = if i == 0 { "" } else { "\n" };
+    format!("{space}{name}\n{}", "-".repeat(name.len()))
+}
+
+/// Prints the state of both drives.
+fn both(all: &[Used], io: &Io) -> i32 {
+    let mut code = 0;
+    for (i, u) in all.iter().enumerate() {
+        io.say(&head(u.env.cloud, i));
+        code = code.max(show(&u.status, io))
+    }
+    io.say(&format!("\n{}", version(&all[0].status.version)));
+    code
+}
+
+/// `gosync status --watch` with two drives: both again when one has news.
+fn watch_both(all: &[Used], io: &Io) -> i32 {
+    let (send, news) = channel();
+    for (i, u) in all.iter().enumerate() {
+        let (env, send) = (u.env.clone(), send.clone());
+        std::thread::spawn(move || {
+            let e = listen(&env, |s| send.send((i, Ok(s))).is_ok());
+            let _ = send.send((i, Err(e)));
+        });
+    }
+    drop(send);
+    let mut now: Vec<Used> = all
+        .iter()
+        .map(|u| Used {
+            env: u.env.clone(),
+            status: Status::default(),
+        })
+        .collect();
+    let mut heard = vec![false; all.len()];
+    for (i, s) in news {
+        match s {
+            Ok(s) => (now[i].status, heard[i]) = (s, true),
+            Err(e) => {
+                io.say(&ended(&e));
+                break;
+            }
+        }
+        if heard.iter().all(|h| *h) {
+            clear(io);
+            both(&now, io);
+        }
+    }
+    NOT_RUNNING
+}
+
+fn is_known(words: &[&str]) -> bool {
+    matches!(
         words,
         ["login"]
             | ["login", "--key", _]
-            | ["login", "--onedrive"]
             | ["setup" | "logout" | "start" | "stop" | "pause" | "resume"]
             | ["sync" | "log" | "autostart" | "limit" | "deletions", ..]
             | ["folders" | "status" | "on-demand", ..]
             | ["fetch" | "keep" | "free" | "delete", ..]
-    );
+    )
+}
+
+/// Finds the function for a command and turns its result into an exit code.
+/// `env` is the one of the drive that it is for.
+fn carry_out(words: &[&str], env: &Env, io: &Io) -> i32 {
+    let known = is_known(words);
     // gosyncd knows everything, so it has to be there before it is asked.
     if known {
         if let Err(e) = wake(env) {
@@ -162,9 +386,6 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
             stay(env, io, true)
         }
         ["login"] => login(env, io, Value::Null),
-        ["login", "--onedrive"] => {
-            login(env, io, json!({"cloud": Cloud::OneDrive}))
-        }
         // The file is looked for here: gosyncd is in another folder.
         ["login", "--key", key] => {
             read_key(key).and_then(|k| login(env, io, json!(k)))
@@ -376,7 +597,12 @@ fn full(path: &str) -> Result<PathBuf, String> {
 /// `gosync status`
 fn status(env: &Env, io: &Io) -> i32 {
     match call(env, &["status"]).and_then(|v| Ok(serde_json::from_value(v)?)) {
-        Ok(s) => show(&s, io),
+        Ok(s) => {
+            let s: Status = s;
+            let code = show(&s, io);
+            io.say(&version(&s.version));
+            code
+        }
         Err(e) => {
             io.say(&unreachable(&e));
             NOT_RUNNING
@@ -386,29 +612,44 @@ fn status(env: &Env, io: &Io) -> i32 {
 
 /// `gosync status --watch`: gosyncd tells when something changes.
 fn watch(env: &Env, io: &Io) -> i32 {
-    let news = || -> io::Result<()> {
-        let mut l = Link::open(env)?;
-        l.patient()?;
-        l.ask(&["watch"], Value::Null)?;
-        loop {
-            let s = serde_json::from_value(l.next()?["status"].take())?;
-            if io::stdout().is_terminal() {
-                io.say("\x1b[H\x1b[2J")
-            }
-            show(&s, io);
-        }
-    };
-    match news() {
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-            io.say("GoSync has ended.")
-        }
-        Err(e) => io.say(&unreachable(&e)),
-        Ok(()) => {}
-    }
+    let e = listen(env, |s| {
+        clear(io);
+        show(&s, io);
+        io.say(&version(&s.version));
+        true
+    });
+    io.say(&ended(&e));
     NOT_RUNNING
 }
 
-/// Prints the state. The result is the exit code.
+/// Hears each new state, until gosyncd ends or `news` has had enough.
+fn listen(env: &Env, mut news: impl FnMut(Status) -> bool) -> io::Error {
+    let mut go = || -> io::Result<()> {
+        let mut l = Link::open(env)?;
+        l.patient()?;
+        l.ask(&["watch"], Value::Null)?;
+        while news(serde_json::from_value(l.next()?["status"].take())?) {}
+        Ok(())
+    };
+    go().err().unwrap_or(io::ErrorKind::UnexpectedEof.into())
+}
+
+/// Why there is no more news.
+fn ended(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::UnexpectedEof => "GoSync has ended.".into(),
+        _ => unreachable(e),
+    }
+}
+
+/// An empty screen, if it is one.
+fn clear(io: &Io) {
+    if io::stdout().is_terminal() {
+        io.say("\x1b[H\x1b[2J")
+    }
+}
+
+/// Prints the state, without the version. The result is the exit code.
 fn show(s: &Status, io: &Io) -> i32 {
     let speed = s
         .bytes_per_second
@@ -475,7 +716,6 @@ fn show(s: &Status, io: &Io) -> i32 {
         }
         _ => {}
     }
-    io.say(&version(&s.version));
     s.needs_you as i32
 }
 
@@ -554,6 +794,7 @@ fn quit(env: &Env, io: &Io) -> Result<(), String> {
 
 /// Ends gosyncd, and waits until it has, so that another can start at once.
 pub fn end(env: &Env) -> Result<(), String> {
+    let env = &env.of(Cloud::Google); // it holds the lock for both
     match call(env, &["quit"]) {
         Err(e) if e.kind() == io::ErrorKind::Unsupported => stop_old(env),
         r => r.map(|_| ()),
@@ -1034,6 +1275,7 @@ mod tests {
     use crate::control::Transfer;
     use crate::server::{pairs, Server};
     use crate::server_onedrive as microsoft;
+    use crate::settings::SignedIn;
     use crate::worker::Row;
     use gosync_core::Action;
     use std::sync::mpsc::Sender;
@@ -1205,6 +1447,7 @@ mod tests {
                 ..Status::default()
             };
             show(&s, &io);
+            io.say(&super::version(&s.version));
             paper.text()
         };
         let same = shown(crate::VERSION);
@@ -1282,6 +1525,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let env = Env {
+            cloud: Cloud::Google,
             google: s.endpoints(),
             microsoft: Default::default(),
             app: None,
@@ -1368,6 +1612,184 @@ mod tests {
         );
     }
 
+    /// Google Drive and OneDrive at the same time. Each has its own folder, and
+    /// nothing of one ever gets to the other.
+    #[test]
+    fn both_drives_at_once() {
+        let (g, o) = (Server::start(), microsoft::Server::start());
+        g.drive.d().add("root", "from google.txt", "google");
+        o.drive.d().add("root", "from microsoft.txt", "microsoft");
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            google: g.endpoints(),
+            microsoft: o.endpoints(),
+            app: Some(gosync_onedrive::AppId("x".into())),
+            open: Arc::new(|_| panic!("there is no browser here")),
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+            folder: dir.path().join("Google Drive"),
+            ..Env::real()
+        };
+        let second = env.of(Cloud::OneDrive);
+        let key = gosync_google::ClientKey {
+            id: "x".into(),
+            secret: None,
+        };
+        env.save_key(&key).unwrap();
+        // The same address at both.
+        env.save_account(&SignedIn {
+            account: gosync_google::Account {
+                key,
+                refresh_token: "refresh-1".into(),
+            }
+            .into(),
+            email: "john@example.org".into(),
+            name: "John Doe".into(),
+        })
+        .unwrap();
+        env.save_settings(&Settings {
+            folder: env.folder.clone(),
+            two_way: true,
+            ready: true,
+            ..Default::default()
+        })
+        .unwrap();
+        std::fs::create_dir(&env.folder).unwrap();
+        let go = |words: &[&str], typed: &[&str]| go(&env, words, typed);
+        let (e, two) = (&env, &second);
+        let has = |p: &std::path::Path, name: &str| p.join(name).exists();
+        std::thread::scope(|t| {
+            let (_keep, paper, io) = io();
+            let run = t.spawn(move || super::run(&["--headless"], e, &io));
+            let _end = Stop(e);
+            until("google", || has(&e.folder, "from google.txt"));
+            // With one drive, nobody is asked which one.
+            assert_eq!(go(&["limit", "files", "3"], &[]).0, 0);
+            assert!(!go(&["status"], &[]).1.contains("Google Drive\n---"));
+
+            // The second one comes, and the first goes on.
+            let (send, paper2, io2) = super::tests::io();
+            let login =
+                t.spawn(move || super::run(&["login", "--onedrive"], e, &io2));
+            let text = paper2.wait("press Enter.");
+            let link = text.lines().find(|l| l.contains("/consent?"));
+            let q = pairs(link.unwrap().split_once('?').unwrap().1);
+            o.code("good", &q["code_challenge"], &q["redirect_uri"]);
+            let (back, state) = (&q["redirect_uri"], &q["state"]);
+            send.send(format!("{back}/?code=good&state={state}"))
+                .unwrap();
+            assert_eq!(login.join().unwrap(), 0, "{}", paper2.text());
+            assert!(e.load_account().is_some());
+
+            // Not into the folder of the other, in it or above it.
+            let inside = e.folder.join("deep").display().to_string();
+            let above = dir.path().display().to_string();
+            let same = e.folder.display().to_string();
+            let typed = [
+                "1", "2", "all", &inside, &above, &same, "", "1", "1", "1",
+                "save",
+            ];
+            let (code, text) = go(&["setup"], &typed);
+            assert_eq!(code, 0, "{text}");
+            assert_eq!(text.matches("is used for Google Drive").count(), 3);
+            // Also if somebody does not ask first.
+            let bad = Settings {
+                folder: two.folder.join("../Google Drive/x"),
+                ..Default::default()
+            };
+            for (of, folder) in [(e, &two.folder), (two, &bad.folder)] {
+                let p = call_with(of, &["place"], json!({"folder": folder}))
+                    .unwrap();
+                assert!(p["trouble"].as_str().unwrap().contains("is used for"))
+            }
+            until("onedrive", || has(&two.folder, "from microsoft.txt"));
+
+            // Each to its own.
+            std::fs::write(e.folder.join("a.txt"), "a").unwrap();
+            std::fs::write(two.folder.join("b.txt"), "b").unwrap();
+            let there = |s: &gosync_core::pretend::Fake, n: &str| {
+                s.d().tree().contains_key(n)
+            };
+            until("both are sent", || {
+                there(&g.drive, "a.txt") && there(&o.drive, "b.txt")
+            });
+            assert!(!there(&g.drive, "b.txt") && !there(&o.drive, "a.txt"));
+            assert!(!has(&e.folder, "from microsoft.txt"));
+            assert!(!has(&two.folder, "from google.txt"));
+            paper.wait("OneDrive: ");
+            paper.wait("Google Drive: ");
+
+            // Commands for both, and for one.
+            let (code, text) = go(&["status"], &[]);
+            assert!(
+                code == 0
+                    && text.contains("Google Drive\n---")
+                    && text.contains("OneDrive\n---")
+                    && text.matches("GoSync ").count() == 1,
+                "{text}"
+            );
+            let (_, text) = go(&["status", "--json"], &[]);
+            let v: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(v["cloud"], "google");
+            assert_eq!(v["also"][0]["cloud"], "onedrive");
+            let (code, text) = go(&["limit", "down", "2M"], &[]);
+            assert!(
+                code == 1 && text.contains("gosync --onedrive limit down 2M"),
+                "{text}"
+            );
+            for c in [&["logout"][..], &["on-demand", "on"], &["setup"]] {
+                let (code, text) = go(c, &[]);
+                assert!(code == 1 && text.contains("which one"), "{text}");
+            }
+            assert_eq!(go(&["--onedrive", "limit", "down", "2M"], &[]).0, 0);
+            until("only there", || two.load_settings().limit_down > 0);
+            assert_eq!(e.load_settings().limit_down, 0);
+            // A path says by itself which one it is.
+            let at =
+                |f: &std::path::Path, n: &str| f.join(n).display().to_string();
+            let (a, b) = (at(&e.folder, "a.txt"), at(&two.folder, "b.txt"));
+            let (code, text) = go(&["delete", "--remote", "--yes", &b], &[]);
+            assert_eq!(code, 0, "{text}");
+            assert!(!there(&o.drive, "b.txt") && there(&g.drive, "a.txt"));
+            let (code, text) =
+                go(&["delete", "--remote", "--yes", &a, &b], &[]);
+            assert!(code == 1 && text.contains("two drives"), "{text}");
+            assert!(there(&g.drive, "a.txt"));
+
+            // Stop, start and autostart are for both.
+            let state =
+                |e: &Env| call(e, &["status"]).unwrap()["state"].clone();
+            assert_eq!(go(&["stop"], &[]).0, 0);
+            until("both stop", || {
+                state(e) == "stopped" && state(two) == "stopped"
+            });
+            assert_eq!(go(&["start"], &[]).0, 0);
+            assert_eq!(go(&["--google", "stop"], &[]).0, 0);
+            until("only one stops", || {
+                state(e) == "stopped" && state(two) == "idle"
+            });
+            assert_eq!(go(&["start"], &[]).0, 0);
+            go(&["autostart", "off"], &[]);
+            assert!(
+                !e.load_switch().unwrap().autostart
+                    && !two.load_switch().unwrap().autostart
+            );
+
+            // One is signed out. The other does not notice.
+            let (code, text) = go(&["--google", "logout"], &[]);
+            assert_eq!(code, 0, "{text}");
+            assert!(e.load_account().is_none() && two.load_account().is_some());
+            std::fs::write(two.folder.join("c.txt"), "c").unwrap();
+            until("it goes on", || there(&o.drive, "c.txt"));
+            assert!(has(&e.folder, "a.txt") && there(&g.drive, "a.txt"));
+            assert!(!go(&["status"], &[]).1.contains("Google"));
+            assert_eq!(go(&["quit"], &[]).0, 0);
+            assert_eq!(run.join().unwrap(), 0);
+        });
+        assert_eq!(g.drive.d().trashed(), 0);
+        assert_eq!(o.drive.d().trashed(), 1);
+    }
+
     /// The same with OneDrive, from the sign-in to the sign-out. Google is not
     /// mentioned anywhere.
     #[test]
@@ -1383,6 +1805,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let env = Env {
+            cloud: Cloud::Google,
             google: gosync_google::Endpoints {
                 token: "http://127.0.0.1:1/nobody".into(),
                 ..Default::default()
@@ -1462,7 +1885,8 @@ mod tests {
         });
         // Each token was good for one time. So this only works if the newest
         // one was saved.
-        assert_eq!(env.load_account().unwrap().cloud(), Cloud::OneDrive);
+        assert!(env.load_account().is_none(), "nothing in Google's place");
+        assert!(env.of(Cloud::OneDrive).load_account().is_some());
         let on_drive = top.join("Keep/a1.txt").display().to_string();
         run(&|paper| {
             paper.wait("Everything is up to date");

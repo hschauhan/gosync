@@ -10,7 +10,7 @@ use crate::words::{count, size};
 use gosync_core::local::{ignored, OWN_DIR};
 use serde::{Deserialize, Serialize};
 use std::fs::DirEntry;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Counting a very large folder ends after this time.
@@ -98,6 +98,54 @@ fn beside(folder: &Path) -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Where this really is, as far as it is there already.
+fn real(path: &Path) -> PathBuf {
+    for up in path.ancestors() {
+        if let Ok(at) = up.canonicalize() {
+            let rest = path.strip_prefix(up).unwrap_or(Path::new(""));
+            // These are not there yet, so no link can lead anywhere else.
+            return rest.components().fold(at, |mut at, c| {
+                match c {
+                    Component::ParentDir => {
+                        at.pop();
+                    }
+                    c => at.push(c),
+                }
+                at
+            });
+        }
+    }
+    path.into()
+}
+
+/// Two drives never share a folder, and none is inside the other: each would
+/// take the files of the other for new ones. `cloud` syncs `other`.
+pub fn apart(folder: &Path, other: &Path, cloud: Cloud) -> Result<(), String> {
+    // There are disks that take "Letters" and "letters" for the same.
+    let plain = |p: PathBuf| PathBuf::from(p.to_string_lossy().to_lowercase());
+    // With files on demand, the files are in a hidden folder beside it.
+    let all = |p: &Path| {
+        let p = real(p);
+        #[cfg(unix)]
+        return vec![plain(crate::demand::hidden(&p)), plain(p)];
+        #[cfg(not(unix))]
+        vec![plain(p)]
+    };
+    for a in all(folder) {
+        for b in all(other) {
+            if a.starts_with(&b) || b.starts_with(&a) {
+                return Err(format!(
+                    "{} is used for {}. Please choose a folder outside of it, \
+                        and not one above it.",
+                    other.display(),
+                    cloud.name()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether the first sync may begin here. `keep`: the user knows that there is
 /// something in it, and wants to keep that.
 pub fn check(folder: &Path, keep: bool) -> Result<(), String> {
@@ -148,6 +196,39 @@ pub fn meaning(two_way: bool, email: &str, cloud: Cloud) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn two_drives_stay_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let google = dir.path().join("Google Drive");
+        fs::create_dir(&google).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&google, &link).unwrap();
+        let ok = |p: &str| {
+            let p = dir.path().join(p);
+            let there = apart(&p, &google, Cloud::Google);
+            // The same from the other side
+            let back = apart(&google, &p, Cloud::OneDrive);
+            assert_eq!(there.is_ok(), back.is_ok(), "{p:?}");
+            there.is_ok()
+        };
+        assert!(ok("OneDrive") && ok("Google Drive 2") && ok("a/b/c"));
+        for p in [
+            "Google Drive",
+            "Google Drive/",
+            "google drive",
+            "Google Drive/not/there/yet",
+            "OneDrive/../Google Drive",
+            "link",
+            "link/deep",
+            "",
+            ".Google Drive.gosync",
+            ".Google Drive.gosync/x",
+        ] {
+            assert!(!ok(p), "{p}")
+        }
+        assert!(apart(Path::new("/"), &google, Cloud::Google).is_err());
+    }
 
     #[test]
     fn counts_and_finds_a_free_one() {

@@ -11,7 +11,6 @@
 //!
 //! All of this happens on a thread of its own. The file manager never waits.
 
-use crate::ask;
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -144,12 +143,10 @@ fn listen(at: &Path, to: &dyn Emblems) -> io::Result<()> {
     }
 }
 
-/// Never ends.
-pub fn follow(to: &dyn Emblems) {
+/// Never ends. `at`: the socket for one of the drives.
+pub fn follow(at: &Path, to: &dyn Emblems) {
     loop {
-        if let Some(at) = ask::socket() {
-            let _ = listen(&at, to);
-        }
+        let _ = listen(at, to);
         std::thread::sleep(PAUSE)
     }
 }

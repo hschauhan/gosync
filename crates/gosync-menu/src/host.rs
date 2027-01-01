@@ -8,7 +8,7 @@ use crate::emblem::{self, Emblems};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
@@ -321,11 +321,14 @@ impl Host {
             };
             paths.push(p)
         }
-        let Some(at) = ask::socket().filter(|_| !paths.is_empty()) else {
+        if paths.is_empty() {
+            return null_mut();
+        }
+        let Some((at, all)) = ask::offer(&ask::sockets(), &paths) else {
             return null_mut();
         };
         let mut list = null_mut();
-        for e in ask::entries(&at, &paths) {
+        for e in all {
             let name = CString::new(format!("GoSync::{}", e.how));
             let (Ok(name), Ok(text)) = (name, CString::new(e.text)) else {
                 continue;
@@ -341,6 +344,7 @@ impl Host {
                 (self.change)(item, name, no, null::<c_char>());
             }
             let what = Box::new(Chosen {
+                at: at.clone(),
                 how: e.how,
                 paths: paths.clone(),
             });
@@ -377,6 +381,8 @@ impl Host {
 
 /// What an entry of the menu does.
 struct Chosen {
+    /// The socket for the drive that offered it.
+    at: PathBuf,
     how: String,
     paths: Vec<String>,
 }
@@ -395,12 +401,10 @@ fn show_window() {
 unsafe extern "C" fn activate(_: Ptr, what: Ptr) {
     let what = &*(what as *const Chosen);
     let _ = catch_unwind(|| {
-        if let Some(at) = ask::socket() {
-            let heard = ask::chosen(&at, &what.how, &what.paths);
-            // The question is in the window of GoSync.
-            if heard && what.how.starts_with("ask-") {
-                show_window()
-            }
+        let heard = ask::chosen(&what.at, &what.how, &what.paths);
+        // The question is in the window of GoSync.
+        if heard && what.how.starts_with("ask-") {
+            show_window()
         }
     });
 }
@@ -451,11 +455,13 @@ unsafe fn begin(who: &str) {
             return;
         };
         h.register();
-        std::thread::spawn(|| {
-            if let Some(n) = Notes::new() {
-                emblem::follow(&n)
-            }
-        });
+        for at in ask::sockets() {
+            std::thread::spawn(move || {
+                if let Some(n) = Notes::new() {
+                    emblem::follow(&at, &n)
+                }
+            });
+        }
     });
 }
 

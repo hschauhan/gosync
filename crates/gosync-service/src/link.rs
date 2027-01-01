@@ -21,7 +21,8 @@ use std::time::Duration;
 /// Goes up when an older front end could misunderstand the answers.
 pub const PROTOCOL: u64 = 1;
 
-/// Where the socket is. The folder can only be opened by the user.
+/// Where the socket is. The folder can only be opened by the user. Each drive
+/// has its own socket, and behind both is the same gosyncd.
 pub fn socket(env: &Env) -> PathBuf {
     env.data.join("control")
 }

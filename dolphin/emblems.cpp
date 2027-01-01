@@ -10,6 +10,7 @@
 #include <KOverlayIconPlugin>
 
 #include <QHash>
+#include <QList>
 #include <QLocalSocket>
 #include <QTimer>
 #include <QUrl>
@@ -19,19 +20,20 @@
 // Until the next try, if gosyncd is not there.
 constexpr int Pause = 20 * 1000;
 
-class GoSyncEmblems : public KOverlayIconPlugin
+// The news about one of the two drives.
+class Line : public QObject
 {
     Q_OBJECT
-    // An older Dolphin of KDE 5 leaves out plugins that do not say who they are.
-    Q_PLUGIN_METADATA(IID "org.kde.overlayicon.gosync" FILE "emblems.json")
 
 public:
-    GoSyncEmblems()
+    explicit Line(const QString &at, QObject *parent)
+        : QObject(parent)
+        , m_at(at)
     {
         m_again.setSingleShot(true);
         m_again.setInterval(Pause);
-        connect(&m_again, &QTimer::timeout, this, &GoSyncEmblems::begin);
-        connect(&m_to, &QLocalSocket::readyRead, this, &GoSyncEmblems::hear);
+        connect(&m_again, &QTimer::timeout, this, &Line::begin);
+        connect(&m_to, &QLocalSocket::readyRead, this, &Line::hear);
         connect(&m_to, &QLocalSocket::stateChanged, this,
                 [this](QLocalSocket::LocalSocketState s) {
                     if (s == QLocalSocket::UnconnectedState) {
@@ -41,22 +43,21 @@ public:
                     }
                 });
         // Not in here: whoever loads this is not listening yet.
-        QTimer::singleShot(0, this, &GoSyncEmblems::begin);
+        QTimer::singleShot(0, this, &Line::begin);
     }
 
-    ~GoSyncEmblems() override
+    ~Line() override
     {
         m_to.disconnect(this);
     }
 
-    QStringList getOverlays(const QUrl &item) override
+    QStringList of(const QString &path) const
     {
-        if (!item.isLocalFile()) {
-            return {};
-        }
-        const QUrl at = item.adjusted(QUrl::StripTrailingSlash);
-        return icons(m_all.value(at.toLocalFile()));
+        return icons(m_all.value(path));
     }
+
+Q_SIGNALS:
+    void changed(const QUrl &item, const QStringList &icons);
 
 private:
     static QStringList icons(const QString &emblem)
@@ -71,7 +72,7 @@ private:
     {
         if (m_to.state() == QLocalSocket::UnconnectedState) {
             m_greeted = false;
-            m_to.connectToServer(Gosyncd::socket());
+            m_to.connectToServer(m_at);
             // Refused at once: then the state may not have changed.
             if (m_to.state() == QLocalSocket::UnconnectedState) {
                 m_again.start();
@@ -83,7 +84,7 @@ private:
     {
         const auto old = std::exchange(m_all, {});
         for (auto i = old.cbegin(); i != old.cend(); ++i) {
-            Q_EMIT overlaysChanged(QUrl::fromLocalFile(i.key()), {});
+            Q_EMIT changed(QUrl::fromLocalFile(i.key()), {});
         }
     }
 
@@ -131,14 +132,52 @@ private:
             } else {
                 m_all.insert(path, emblem);
             }
-            Q_EMIT overlaysChanged(QUrl::fromLocalFile(path), icons(emblem));
+            Q_EMIT changed(QUrl::fromLocalFile(path), icons(emblem));
         }
     }
 
+    QString m_at;
     QLocalSocket m_to;
     QTimer m_again;
     QHash<QString, QString> m_all;
     bool m_greeted = false;
+};
+
+class GoSyncEmblems : public KOverlayIconPlugin
+{
+    Q_OBJECT
+    // An older Dolphin of KDE 5 leaves out plugins that do not say who they are.
+    Q_PLUGIN_METADATA(IID "org.kde.overlayicon.gosync" FILE "emblems.json")
+
+public:
+    GoSyncEmblems()
+    {
+        const QStringList sockets = Gosyncd::sockets();
+        for (const QString &at : sockets) {
+            auto *l = new Line(at, this);
+            connect(l, &Line::changed, this, &KOverlayIconPlugin::overlaysChanged);
+            m_lines << l;
+        }
+    }
+
+    QStringList getOverlays(const QUrl &item) override
+    {
+        if (!item.isLocalFile()) {
+            return {};
+        }
+        const QString at =
+            item.adjusted(QUrl::StripTrailingSlash).toLocalFile();
+        for (const Line *l : std::as_const(m_lines)) {
+            const QStringList icons = l->of(at);
+            if (!icons.isEmpty()) {
+                return icons;
+            }
+        }
+        return {};
+    }
+
+private:
+    QList<Line *> m_lines;
 };
 
 #include "emblems.moc"

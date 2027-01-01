@@ -24,6 +24,7 @@ mod server;
 #[cfg(test)]
 #[path = "../../gosync-onedrive/tests/server/mod.rs"]
 mod server_onedrive;
+mod sides;
 mod theme;
 mod to_send;
 mod transfer;
@@ -232,6 +233,7 @@ fn new_gui(
         phase: worker::Phase::Idle,
         attention: false,
         text: String::new(),
+        both: false,
     };
     let on: tray::OnEvent = Arc::new(move |e| {
         let _ = send.send(e);

@@ -11,20 +11,22 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 
 namespace Gosyncd
 {
 // No line of gosyncd is longer.
 constexpr qint64 Longest = 1024 * 1024;
 
-// The socket of this user's gosyncd.
-inline QString socket()
+// The sockets of this user's gosyncd: one for Google Drive, one for OneDrive.
+inline QStringList sockets()
 {
     QString data = qEnvironmentVariable("XDG_DATA_HOME");
     if (!QDir::isAbsolutePath(data)) {
         data = QDir::homePath() + QStringLiteral("/.local/share");
     }
-    return data + QStringLiteral("/gosync/control");
+    return {data + QStringLiteral("/gosync/control"),
+            data + QStringLiteral("/gosync/onedrive/control")};
 }
 
 inline QJsonObject read(const QByteArray &line)

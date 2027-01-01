@@ -7,6 +7,7 @@
 //! ten thousand folders goes over once. `Teller` is its side, `Far` the other
 //! one. There a `Handle` looks and works like one of a worker nearby.
 
+use crate::cloud::Cloud;
 use crate::commands::{end, wake};
 use crate::link::{call, Link};
 use crate::settings::Env;
@@ -535,7 +536,11 @@ impl Reader {
     fn run(self) {
         // Once at the beginning, and when the user asks for it. Not each time:
         // somebody may have ended it on purpose, for example for an update.
-        let mut start = true;
+        // Only the connection for Google Drive starts and ends gosyncd: there
+        // is one for both drives, and two would get in each other's way.
+        let first = self.env.cloud == Cloud::Google;
+        let patience = if first { 3 } else { 15 };
+        let mut start = first;
         let mut since = Instant::now();
         while !self.over() {
             let link = if start {
@@ -557,7 +562,7 @@ impl Reader {
                     since = Instant::now()
                 }
                 // A restart of gosyncd takes a moment.
-                Err(e) if start || since.elapsed().as_secs() >= 3 => {
+                Err(e) if start || since.elapsed().as_secs() >= patience => {
                     let mut o = self.out();
                     let new = o.lost.is_none() && !o.start;
                     if new {
@@ -578,7 +583,10 @@ impl Reader {
             });
             while begin.elapsed() < most && !self.over() && !start {
                 std::thread::sleep(Duration::from_millis(50));
-                start = std::mem::take(&mut self.out().start)
+                start = std::mem::take(&mut self.out().start);
+                if start && !first {
+                    (start, since) = (false, Instant::now())
+                }
             }
         }
     }

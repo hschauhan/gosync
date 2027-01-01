@@ -4,6 +4,7 @@
 //! Whether gosyncd syncs or waits. gosyncd itself always runs; `gosync stop`,
 //! `start` and `autostart` turn this switch.
 
+use crate::cloud::Cloud;
 use crate::settings::Env;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -36,7 +37,12 @@ impl Switch {
     /// As it was left. If the computer was restarted since, `autostart`
     /// decides.
     pub fn load(env: &Env) -> Switch {
-        env.load_switch().unwrap_or_default().at(boot())
+        let mut s = env.load_switch().unwrap_or_default();
+        // That is one choice for the computer, whatever it syncs with.
+        if let Some(first) = env.of(Cloud::Google).load_switch() {
+            s.autostart = first.autostart
+        }
+        s.at(boot())
     }
 
     fn at(mut self, boot: String) -> Switch {

@@ -10,7 +10,7 @@ use crate::emblems::Emblems;
 use crate::files;
 use crate::link::{read, socket, PROTOCOL};
 use crate::mirror::Teller;
-use crate::place;
+use crate::place::{self, Place};
 use crate::settings::{Env, Settings, MONTHS, MOST_LANES};
 use crate::to_send::ToSend;
 use crate::transfer::{
@@ -26,7 +26,7 @@ use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -63,6 +63,8 @@ pub struct Status {
     pub problems: Vec<String>,
     pub cloud: Cloud,
     pub account: String,
+    /// The questions before the first sync are answered.
+    pub ready: bool,
     pub folder: PathBuf,
     pub two_way: bool,
     /// Files are downloaded when they are opened.
@@ -104,8 +106,13 @@ fn ends(leaving: bool, trouble: &str) -> String {
     }
 }
 
+/// Held from the look at the folder of the other drive until this one has its
+/// own. Else both could take the same one at the same moment.
+static PLACES: Mutex<()> = Mutex::new(());
+
 /// Starts to sync with these choices, or goes on with them.
 fn begin(
+    d: &Daemon,
     w: &Handle,
     mut s: Settings,
     keep: bool,
@@ -117,6 +124,7 @@ fn begin(
     if !s.folder.is_absolute() {
         return Err("Please give a full path.".into());
     }
+    let _one = PLACES.lock().unwrap_or_else(|e| e.into_inner());
     let known = {
         let v = w.view();
         if v.ready && v.folder != s.folder {
@@ -125,6 +133,7 @@ fn begin(
         v.ready
     };
     if !known {
+        d.apart(&s.folder)?;
         place::check(&s.folder, keep)?;
         std::fs::create_dir_all(&s.folder)
             .map_err(|e| format!("{}: {e}", s.folder.display()))?;
@@ -173,7 +182,14 @@ fn begin(
 /// How often to look for an answer. A large folder takes a while.
 const PATIENCE: usize = 3000;
 
-const LOGIN: &str = "Run: gosync login";
+/// How to sign in, in a terminal.
+fn login(cloud: Cloud) -> &'static str {
+    match cloud {
+        Cloud::Google => "Run: gosync login",
+        Cloud::OneDrive => "Run: gosync login --onedrive",
+    }
+}
+
 const SETUP: &str = "Run: gosync setup";
 const START: &str = "Run: gosync start";
 /// The list of folders comes from Drive, and nobody asks there now.
@@ -311,6 +327,16 @@ impl Control {
         Ok(())
     }
 
+    /// What is in a folder, and whether it can be the one to sync with.
+    fn look(&self, at: &Path) -> Place {
+        let mut p = place::look(at);
+        if let (true, Err(why)) = (p.trouble.is_empty(), self.daemon.apart(at))
+        {
+            p.trouble = why
+        }
+        p
+    }
+
     /// Tells a file manager what is on this computer, until it closes.
     fn emblems(
         &self,
@@ -407,10 +433,13 @@ impl Control {
             }
             // The worker may be busy with the list of files.
             Cmd::Place(at) => {
-                let found = place::look(&at);
+                let found = self.look(&at);
                 w.view().place = Some(found)
             }
             Cmd::Start { ref folder, .. } => {
+                let _one = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+                // Before the view is locked: it asks the other drive.
+                let apart = self.daemon.apart(folder);
                 {
                     let mut v = w.view();
                     if v.ready && v.folder != *folder {
@@ -422,6 +451,10 @@ impl Control {
                     if !folder.is_absolute() {
                         // The window shows it beside the answers.
                         v.error = "Please give a full path.".into();
+                        return Ok(());
+                    }
+                    if let (false, Err(why)) = (v.ready, apart) {
+                        v.error = why;
                         return Ok(());
                     }
                 }
@@ -475,10 +508,10 @@ impl Control {
                 match how {
                     [] => {}
                     ["on"] => {
-                        d.turn(|s| s.autostart = true)?;
+                        d.autostart(true)?;
                         autostart::arrange()
                     }
-                    ["off"] => d.turn(|s| s.autostart = false)?,
+                    ["off"] => d.autostart(false)?,
                     _ => return Err("Please say on or off.".into()),
                 }
                 return Ok(json!(autostart::now(d.switch().autostart)));
@@ -499,7 +532,8 @@ impl Control {
                 return Ok(json!(Status {
                     state: "signed-out".into(),
                     headline: "Not signed in".into(),
-                    detail: LOGIN.into(),
+                    detail: login(self.daemon.cloud()).into(),
+                    cloud: self.daemon.cloud(),
                     needs_you: true,
                     window: self.windows.load(Relaxed) > 0,
                     version: crate::VERSION.into(),
@@ -542,13 +576,14 @@ impl Control {
                 if !at.is_absolute() {
                     return Err("Please give a full path.".into());
                 }
-                json!(place::look(&at))
+                json!(self.look(&at))
             }
             // The answers to them. Only now something is synced.
             ["begin"] => {
                 let s: Settings = serde_json::from_value(with.clone())
                     .map_err(|e| e.to_string())?;
-                let question = begin(&w, s, with["keep"] == true)?;
+                let question =
+                    begin(&self.daemon, &w, s, with["keep"] == true)?;
                 self.hold(&w, false)?;
                 if let Some(q) = question {
                     return Ok(json!({ "to_send": q }));
@@ -824,7 +859,9 @@ impl Control {
                 headline = "Not configured".into();
                 detail = SETUP.into()
             }
-            Phase::SignedOut => detail = format!("{detail}. {LOGIN}"),
+            Phase::SignedOut => {
+                detail = format!("{detail}. {}", login(v.cloud))
+            }
             _ => {}
         }
         if let Some(s) = &v.progress {
@@ -871,6 +908,7 @@ impl Control {
             problems: v.issues.clone(),
             cloud: v.cloud,
             account: v.about.email.clone(),
+            ready: v.ready,
             folder: v.folder.clone(),
             two_way: v.two_way,
             on_demand: v.on_demand,

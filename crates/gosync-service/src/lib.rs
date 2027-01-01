@@ -66,7 +66,8 @@ pub const USAGE: &str = "usage: gosync [--hidden]              the window
 
 without a window:
   gosync login [--key FILE]             sign in, with a browser on any computer
-  gosync login --onedrive               the same for OneDrive
+  gosync login --onedrive               the same for OneDrive, also if you use
+                                        Google Drive already
   gosync setup                          choose what to sync, and how
   gosync start | stop                   sync in the background, or not
   gosync --headless                     sync in this terminal
@@ -88,4 +89,7 @@ without a window:
   gosync autostart [on | off]           start with this computer
   gosync logout                         sign out; synced files stay
   gosync quit                           end the program in the background
-  gosync --version                      which GoSync is installed";
+  gosync --version                      which GoSync is installed
+
+With Google Drive and OneDrive, most of this is for both. To say which one:
+  gosync --google | --onedrive limit down 2M";

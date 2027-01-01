@@ -298,7 +298,10 @@ impl Gui {
         match step {
             Step::Files => files(),
             Step::Folders => folders(),
-            Step::Place => place(),
+            // At the end, Start says what is wrong, for it may have changed.
+            Step::Place => {
+                place() && self.found().is_some_and(|p| p.trouble.is_empty())
+            }
             Step::Summary => {
                 files()
                     && folders()
@@ -414,6 +417,12 @@ impl Gui {
         if !to.is_absolute() {
             dim(ui, "Please type a full path, starting with /.");
             return;
+        }
+        if let Some(why) = self.found().map(|p| p.trouble) {
+            if !why.is_empty() {
+                ui.label(RichText::new(why).color(p.red));
+                return;
+            }
         }
         self.how_much(ui, rows);
         // Both choices stay, so that a wrong click can be taken back.

@@ -12,6 +12,7 @@
 //! GOSYNC_FILES sets the number of files. The processor is given a rest when
 //! it gets hot, where the system tells its temperature.
 
+use crate::cloud::Cloud;
 use crate::link::call;
 use crate::server::{self, all_stuff};
 use crate::server_onedrive as microsoft;
@@ -98,7 +99,8 @@ impl Server {
 }
 
 fn env(dir: &Path, at: &str) -> Env {
-    Env {
+    let e = Env {
+        cloud: Cloud::Google,
         google: Endpoints {
             consent: format!("{at}/consent"),
             token: format!("{at}/token"),
@@ -119,7 +121,12 @@ fn env(dir: &Path, at: &str) -> Env {
         data: dir.join("data"),
         folder: dir.join("Google Drive"),
         downloads: None,
-    }
+    };
+    e.of(if onedrive() {
+        Cloud::OneDrive
+    } else {
+        Cloud::Google
+    })
 }
 
 /// Signed in and ready, both ways.

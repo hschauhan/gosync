@@ -10,6 +10,7 @@ use crate::cloud::Cloud;
 use crate::control::Control;
 use crate::link::read;
 use crate::mirror::{Bell, Beside};
+use crate::place;
 use crate::settings::{Access, Env, Settings, SignedIn};
 use crate::switch::Switch;
 use crate::worker::{describe, Handle, Phase, Worker};
@@ -17,17 +18,22 @@ use gosync_google::{sign_in_with, ClientKey};
 use serde_json::{json, Value};
 use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::channel;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 /// Sends a line to the front end.
 type Tell<'a> = &'a dyn Fn(Value) -> io::Result<()>;
 
-/// Who is signed in, and the worker that syncs for them.
+/// Who is signed in, and the worker that syncs for them. There is one of these
+/// for Google Drive and one for OneDrive.
 pub struct Daemon {
     env: Env,
+    /// The one for the other drive. Never called while anything here is
+    /// locked: it may be calling this one.
+    other: OnceLock<Weak<Daemon>>,
     state: Mutex<State>,
     /// Somebody is signing in. The next one has to wait.
     signing: Mutex<()>,
@@ -95,8 +101,44 @@ impl Daemon {
         (b, st.worker.as_ref().map(|w| w.handle()))
     }
 
-    /// Keeps how the window looks.
+    /// The one for the other drive.
+    fn other(&self) -> Option<Arc<Daemon>> {
+        self.other.get()?.upgrade()
+    }
+
+    /// The drive that this is for.
+    pub fn cloud(&self) -> Cloud {
+        self.env.cloud
+    }
+
+    /// Whether this folder has nothing to do with the one of the other drive.
+    pub fn apart(&self, folder: &Path) -> Result<(), String> {
+        let Some(other) = self.other() else {
+            return Ok(());
+        };
+        let theirs: Option<PathBuf> = {
+            let st = other.state();
+            st.worker.as_ref().and_then(|w| {
+                let v = w.view();
+                v.ready.then(|| v.folder.clone())
+            })
+        };
+        match theirs {
+            Some(f) => place::apart(folder, &f, other.cloud()),
+            None => Ok(()),
+        }
+    }
+
+    /// Keeps how the window looks. There is one window for both drives.
     pub fn looks(&self, theme: String, browser: String) -> Result<(), String> {
+        if let Some(o) = self.other() {
+            o.keep_looks(theme.clone(), browser.clone())?;
+            o.bell.ring()
+        }
+        self.keep_looks(theme, browser)
+    }
+
+    fn keep_looks(&self, theme: String, browser: String) -> Result<(), String> {
         let mut st = self.state();
         (st.saved.theme, st.saved.browser) = (theme, browser);
         self.env
@@ -110,6 +152,14 @@ impl Daemon {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Whether it starts with the computer. For both drives.
+    pub fn autostart(&self, on: bool) -> Result<(), String> {
+        if let Some(o) = self.other() {
+            o.turn(|s| s.autostart = on)?
+        }
+        self.turn(|s| s.autostart = on)
     }
 
     /// Turns the switch, for good. The worker follows it.
@@ -148,7 +198,7 @@ impl Daemon {
 
     /// Signs in with a browser, which may be on another computer. The front end
     /// shows the link and may send the address that the browser ended on. `how`
-    /// is a key from Google, {"cloud": "onedrive"}, or nothing: as before.
+    /// is a key from Google, or nothing: as before.
     pub fn login(
         &self,
         mut from: BufReader<UnixStream>,
@@ -169,15 +219,7 @@ impl Daemon {
             }
         };
         let env = &self.env;
-        // Somebody who was signed out just says "gosync login".
-        let before = env.load_account().filter(|_| how.is_null());
-        let cloud: Cloud = match before {
-            Some(b) => b.cloud(),
-            None => {
-                serde_json::from_value(how["cloud"].clone()).unwrap_or_default()
-            }
-        };
-        let (key, app) = match cloud {
+        let (key, app) = match env.cloud {
             Cloud::Google => (Some(self.key(how)?), None),
             Cloud::OneDrive => (None, Some(env.app.as_ref().ok_or(NO_APP)?)),
         };
@@ -219,32 +261,13 @@ impl Daemon {
             look_onedrive(account, env.microsoft.clone())?
         };
         if let Some(before) = env.load_account() {
-            let same = before.cloud() == who.cloud();
-            if !same || before.email != who.email {
-                let of = |w: &SignedIn| {
-                    if same {
-                        w.email.clone()
-                    } else {
-                        format!("{} ({})", w.email, w.cloud().name())
-                    }
-                };
+            if before.email != who.email {
                 return Err(format!(
                     "you signed in as {}, but the synced folder belongs to \
                         {}. To change accounts, sign out first",
-                    of(&who),
-                    of(&before)
+                    who.email, before.email
                 ));
             }
-        }
-        // What was chosen for one drive never counts for another, above all not
-        // the folder.
-        let mut s = env.load_settings();
-        if s.cloud != who.cloud() {
-            s = s.without_account();
-            s.cloud = who.cloud();
-            s.folder = env.folder_for(s.cloud);
-            env.save_settings(&s)
-                .map_err(|e| format!("the settings could not be saved: {e}"))?
         }
         env.save_account(&who)
             .map_err(|e| format!("the sign-in could not be saved: {e}"))?;
@@ -324,7 +347,8 @@ impl Daemon {
     }
 }
 
-const NO_APP: &str = "this copy of GoSync was built without OneDrive";
+/// Said when there is no way to sign in with Microsoft.
+pub const NO_APP: &str = "this copy of GoSync was built without OneDrive";
 
 const NO_KEY: &str =
     "GoSync needs a key from Google first. Make one of the type \"Desktop \
@@ -341,8 +365,10 @@ pub const CALM: Duration =
     });
 
 /// What has been said in the log about a worker.
+#[derive(Default)]
 struct Heard {
-    turn: usize,
+    /// None: nothing yet.
+    turn: Option<usize>,
     logged: usize,
     state: String,
 }
@@ -355,25 +381,44 @@ pub fn run(
     stop: &AtomicBool,
     say: impl Fn(&str),
 ) -> Result<(), String> {
+    let env = &env.of(Cloud::Google);
     let _lock = match env.lock() {
         Ok(Some(f)) => f,
         Ok(None) => return Err("GoSync is running already.".into()),
         Err(e) => return Err(format!("{}: {e}", env.data.display())),
     };
-    let daemon = Arc::new(Daemon {
-        env: env.clone(),
-        state: Default::default(),
-        signing: Default::default(),
-        switch: Mutex::new(if demo {
-            Switch::default()
-        } else {
-            Switch::load(env)
-        }),
-        demo,
-        bell: Default::default(),
-    });
-    let control = Control::open(env, daemon.clone())
-        .map_err(|e| format!("{}: {e}", env.data.display()))?;
+    // It waits for both drives at once.
+    let bell: Arc<Bell> = Default::default();
+    let open = |env: &Env| {
+        let daemon = Arc::new(Daemon {
+            env: env.clone(),
+            other: Default::default(),
+            state: Default::default(),
+            signing: Default::default(),
+            switch: Mutex::new(if demo {
+                Switch::default()
+            } else {
+                Switch::load(env)
+            }),
+            demo,
+            bell: bell.clone(),
+        });
+        env.make_data()
+            .and_then(|_| Control::open(env, daemon.clone()))
+            .map(|control| (daemon, control))
+            .map_err(|e| format!("{}: {e}", env.data.display()))
+    };
+    let (daemon, control) = open(env)?;
+    let second = env.of(Cloud::OneDrive);
+    let second =
+        match !demo && (env.app.is_some() || second.load_account().is_some()) {
+            true => Some(open(&second)?),
+            false => None,
+        };
+    if let Some((other, _)) = &second {
+        let _ = daemon.other.set(Arc::downgrade(other));
+        let _ = other.other.set(Arc::downgrade(&daemon));
+    }
     #[cfg(any(test, feature = "pretend", debug_assertions))]
     let home = std::env::temp_dir()
         .join(format!("gosync-demo-{}", std::process::id()));
@@ -389,21 +434,44 @@ pub fn run(
     } else {
         daemon.renew(&|h| control.set(h))
     }
+    if let Some((d, c)) = &second {
+        d.renew(&|h| c.set(h));
+        // The window looks the same with both. This one may be new.
+        let now = daemon.state().saved.clone();
+        let old = d.state().saved.clone();
+        if (&old.theme, &old.browser) != (&now.theme, &now.browser) {
+            d.keep_looks(now.theme, now.browser)?
+        }
+    }
     say("GoSync is running.");
-    let mut heard = Heard {
-        turn: usize::MAX,
-        logged: 0,
-        state: String::new(),
+    let mut all = vec![(daemon, control, Heard::default())];
+    all.extend(second.map(|(d, c)| (d, c, Heard::default())));
+    let mut waits = false;
+    // Says what is new, and which drive it is about if there are two.
+    let mut news = |all: &mut Vec<(Arc<Daemon>, _, Heard)>| {
+        let used = all.iter().filter(|a| a.0.is_used()).count();
+        for (d, _, heard) in all {
+            for l in d.news(heard, demo) {
+                match used {
+                    2 => say(&format!("{}: {l}", d.cloud().name())),
+                    _ => say(&l),
+                }
+            }
+        }
+        if used == 0 && !std::mem::replace(&mut waits, true) {
+            say("Waiting for a sign-in: gosync login")
+        }
+        waits = used == 0
     };
     let mut rung = 0;
     let mut look = Instant::now() + Duration::from_secs(5);
-    while !control.stop.load(Relaxed) && !stop.load(Relaxed) {
-        for l in daemon.news(&mut heard, demo) {
-            say(&l)
-        }
+    while !all.iter().any(|(_, c, _)| c.stop.load(Relaxed))
+        && !stop.load(Relaxed)
+    {
+        news(&mut all);
         // Many changes at once are one. And a signal does not ring.
         std::thread::sleep(CALM);
-        daemon.bell.wait(&mut rung, Duration::from_secs(1));
+        bell.wait(&mut rung, Duration::from_secs(1));
         // The service may have been switched on in the meantime.
         if !demo && Instant::now() >= look {
             crate::master::register();
@@ -411,11 +479,16 @@ pub fn run(
         }
     }
     // What was changed in the last moment.
-    for l in daemon.news(&mut heard, demo) {
-        say(&l)
+    news(&mut all);
+    for (_, control, _) in &all {
+        control.close()
     }
-    control.close();
-    daemon.state().worker = None;
+    // Each breaks off its transfers first.
+    std::thread::scope(|t| {
+        for (daemon, ..) in &all {
+            t.spawn(|| daemon.state().worker = None);
+        }
+    });
     // only the demo's own made-up files
     #[cfg(any(test, feature = "pretend", debug_assertions))]
     if demo {
@@ -426,18 +499,20 @@ pub fn run(
 }
 
 impl Daemon {
+    /// Whether somebody is signed in.
+    fn is_used(&self) -> bool {
+        self.state().worker.is_some()
+    }
+
     /// What happened since the last time, in lines for the log. Also saves
     /// changed settings.
     fn news(&self, h: &mut Heard, demo: bool) -> Vec<String> {
         // Held all the time: nobody may sign out between looking and saving.
         let mut st = self.state();
         let mut lines = vec![];
-        if h.turn != st.turn {
-            (h.turn, h.logged) = (st.turn, 0);
-            h.state.clear();
-            if st.worker.is_none() {
-                lines.push("Waiting for a sign-in: gosync login".into())
-            }
+        if h.turn != Some(st.turn) {
+            (h.turn, h.logged) = (Some(st.turn), 0);
+            h.state.clear()
         }
         let Some(w) = &st.worker else { return lines };
         let mut now = st.saved.clone();

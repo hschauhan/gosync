@@ -32,15 +32,32 @@ pub struct Entry {
     pub off: bool,
 }
 
-/// The socket of this user's gosyncd.
-pub fn socket() -> Option<PathBuf> {
+/// The sockets of this user's gosyncd: one for Google Drive, one for OneDrive.
+/// See `Env::of` in gosync-service.
+pub fn sockets() -> Vec<PathBuf> {
     let absolute = |name| {
         let at = PathBuf::from(std::env::var_os(name)?);
         at.is_absolute().then_some(at)
     };
     let data = absolute("XDG_DATA_HOME")
-        .or_else(|| Some(absolute("HOME")?.join(".local/share")))?;
-    Some(data.join("gosync/control"))
+        .or_else(|| Some(absolute("HOME")?.join(".local/share")));
+    data.into_iter()
+        .flat_map(|d| {
+            ["gosync/control", "gosync/onedrive/control"].map(|s| d.join(s))
+        })
+        .collect()
+}
+
+/// The drive that has something to offer for these files, and what. They are
+/// never in the folders of both.
+pub fn offer(
+    at: &[PathBuf],
+    paths: &[String],
+) -> Option<(PathBuf, Vec<Entry>)> {
+    at.iter().find_map(|at| {
+        let all = entries(at, paths);
+        (!all.is_empty()).then(|| (at.clone(), all))
+    })
 }
 
 /// Asks one thing.
@@ -162,6 +179,23 @@ mod tests {
         });
         with(&[HELLO, r#"{"error": "busy"}"#], |at| {
             assert!(!chosen(at, "keep", &paths))
+        });
+    }
+
+    /// Files of the second drive, while the first does not know them.
+    #[test]
+    fn the_right_drive_is_asked() {
+        let paths = ["/home/john/OneDrive/a".to_string()];
+        let nowhere = PathBuf::from("/nowhere/control");
+        let answer = r#"{"done": [{"how": "free", "text": "Free"}]}"#;
+        let lines: &'static [&str] = vec![HELLO, answer].leak();
+        with(lines, |at| {
+            let all = [nowhere.clone(), at.to_path_buf()];
+            let (from, e) = offer(&all, &paths).unwrap();
+            assert_eq!((from.as_path(), e.len()), (at, 1));
+        });
+        with(&[HELLO, r#"{"done": []}"#], |at| {
+            assert!(offer(&[at.to_path_buf(), nowhere], &paths).is_none())
         });
     }
 
