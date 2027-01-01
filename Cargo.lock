@@ -1701,6 +1701,7 @@ dependencies = [
  "fs4",
  "gosync-core",
  "gosync-google",
+ "gosync-onedrive",
  "gosync-service",
  "image",
  "ksni",

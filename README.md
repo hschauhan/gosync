@@ -2,7 +2,7 @@
 
 # GoSync
 
-**Google Drive on your computer, for FreeBSD and Linux.** Free software, with a
+**Google Drive or OneDrive on your computer, for FreeBSD and Linux.** Free software, with a
 window, a tray icon, and a mode for servers without a screen.
 
 ![GoSync downloading four files at once](docs/pictures/downloading.png)
@@ -112,6 +112,14 @@ and you do it once.
 
 Something wrong? **Use another key** is on every page of the sign-in, and
 **Sign out** lets you start over with another account.
+
+### Or with OneDrive
+
+Press **Sign in with Microsoft**, or run `gosync login --onedrive`. You need no key.
+It works with personal Microsoft accounts, not with those of a company or a school.
+
+GoSync syncs with one of the two at a time. To change, sign out first. Each has a
+folder of its own.
 
 Closing the window leaves GoSync in the tray. **Close GoSync** there takes the icon
 away too, and the sync goes on. To stop that, choose **Stop syncing**.
@@ -256,16 +264,21 @@ Good to know:
   So nothing is deleted on Drive when that drive is unplugged.
 - Before the first sync it asks whether to only download, which never changes anything on Drive.
 
-One gap cannot be closed fully: Drive has no "replace only if unchanged". If a file
+One gap cannot be closed fully: Google Drive has no "replace only if unchanged". If a file
 is edited on Drive in the instant between the last check and an upload, the upload
-wins. The other version should still be in Drive's version history.
+wins. The other version should still be in Drive's version history. OneDrive does
+have it, so there this cannot happen.
+
+OneDrive does not allow every name, and takes "Letter" and "letter" for the same.
+Such files stay on this computer, and GoSync says which. It never renames a file by
+itself.
 
 ## Run the tests
 
     cargo test --release
 
-They need no Google account, no network and no screen. They use a pretend Drive
-and a stand-in for Google's servers on your own computer.
+They need no account, no network and no screen. They use a pretend Drive and
+stand-ins for the servers of Google and Microsoft on your own computer.
 
 `random.rs` makes random edits on both sides with crashes, lost connections and
 edits in the middle of a sync, then checks that both sides match and that no text
@@ -298,6 +311,7 @@ anything from `~/.config/gosync`.
 |---|---|
 | `crates/gosync-core` | the sync engine; knows nothing about Google |
 | `crates/gosync-google` | sign-in and Drive API v3 |
+| `crates/gosync-onedrive` | sign-in with Microsoft, and the OneDrive part of Microsoft Graph |
 | `crates/gosync-folder` | Files on demand: shows files that are only on Drive |
 | `crates/gosync-menu` | the right-click menu of Thunar and Nautilus |
 | `crates/gosync-service` | `gosyncd` and the commands of `gosync`; knows nothing about windows |
@@ -310,6 +324,11 @@ above.
 To build GoSync with a key inside, so that users only have to sign in:
 
     GOSYNC_CLIENT_ID=... GOSYNC_CLIENT_SECRET=... cargo build --release
+
+Signing in with Microsoft needs the ID of a registration. Without it, there is no
+button for OneDrive:
+
+    GOSYNC_ONEDRIVE_ID=... cargo build --release
 
 ## Thanks
 

@@ -31,6 +31,7 @@ tray-icon = "0.29.0"
 
 [dev-dependencies]
 gosync-core = { path = "../gosync-core", features = ["pretend"] }
+gosync-onedrive = { path = "../gosync-onedrive" }
 gosync-service = { path = "../gosync-service", features = ["pretend"] }
 base64 = "0.23.1"
 egui_kittest = "0.38.1"

@@ -21,6 +21,9 @@ mod question;
 #[cfg(test)]
 #[path = "../../gosync-google/tests/server/mod.rs"]
 mod server;
+#[cfg(test)]
+#[path = "../../gosync-onedrive/tests/server/mod.rs"]
+mod server_onedrive;
 mod theme;
 mod to_send;
 mod transfer;
@@ -286,6 +289,15 @@ fn show_for_picture(mut gui: ui::Gui, ctx: &egui::Context) -> ui::Gui {
             "enable" => gui.show_step_three(false),
             "enabling" => gui.show_step_three(true),
             "signin" => gui.sign_in_button(Default::default()),
+            // The same picture with the words for OneDrive.
+            "onedrive" => {
+                let mut v = gui.w().view();
+                v.cloud = gosync_service::cloud::Cloud::OneDrive;
+                v.folder = "/home/john/OneDrive".into();
+            }
+            "signin-onedrive" => {
+                gui.sign_in_button(gosync_service::cloud::Cloud::OneDrive)
+            }
             // with --demo: looks like the real thing
             "real" => gui.demo_home = None,
             "dark" => ctx.set_theme(egui::Theme::Dark),

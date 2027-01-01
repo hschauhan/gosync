@@ -6,6 +6,12 @@ Two things about each release: what's new, and what's fixed.
 
 ### What's new
 
+- **OneDrive** (#121), for personal Microsoft accounts. Press **Sign in with
+  Microsoft** in the window, or run `gosync login --onedrive`. You need no key of
+  your own. Everything works as with Google Drive, files on demand too. GoSync
+  syncs with one of the two at a time.
+  - Files with names that OneDrive does not allow, for example with a colon, stay on
+    this computer, and GoSync says which. It never renames a file by itself.
 - The window always shows the version, below the account. A click copies it, for a
   report (#107).
 

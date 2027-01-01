@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=GoSync
-GenericName=Google Drive Sync
-Comment=Keep Google Drive in sync with this computer
+GenericName=Google Drive and OneDrive Sync
+Comment=Keep Google Drive or OneDrive in sync with this computer
 Exec=gosync
 Icon=gosync
 Terminal=false

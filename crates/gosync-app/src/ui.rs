@@ -2630,6 +2630,85 @@ mod tests {
         assert!(!e.load_settings().ready && !e.load_settings().two_way);
     }
 
+    /// From the first page to the sign-out, with Microsoft. Google is not
+    /// mentioned on the way.
+    #[test]
+    fn from_welcome_to_synced_with_onedrive() {
+        let (_, open) = google();
+        let s = crate::server_onedrive::Server::start();
+        {
+            let mut d = s.drive.d();
+            let a = d.mkdir("root", "Keep");
+            d.add(&a, "a.txt", "aaa");
+            d.add("root", "c.txt", "ccc");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = env(dir.path(), Default::default());
+        let me = s.clone();
+        e.open = Arc::new(move |url: &str| {
+            let q = server::pairs(url.split_once('?').unwrap().1);
+            me.code("good", &q["code_challenge"], &q["redirect_uri"]);
+            // The browser finds 127.0.0.1 behind that name.
+            open(&url.replace("localhost", "127.0.0.1"))
+        });
+        {
+            let _service = Service::start(&e);
+            let mut a = connected(&e, dir);
+            a.shows("Sign in with Google");
+            assert!(!a.sees("Microsoft"), "this copy cannot do it");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        (e.config, e.data) = (dir.path().join("c"), dir.path().join("d"));
+        e.folder = dir.path().join("Google Drive");
+        e.microsoft = s.endpoints();
+        e.app = Some(gosync_onedrive::AppId("x".into()));
+        let _service = Service::start(&e);
+        let mut a = connected(&e, dir);
+        a.shows("Your Google Drive or OneDrive, on this computer");
+        a.click("Sign in with Microsoft");
+        a.until("folders", |g| {
+            g.worker.is_some() && !g.w().view().folders.is_empty()
+        });
+        fn no_google(a: &App, page: &str) {
+            for word in ["Google", " on Drive", "Drive's trash"] {
+                assert!(!a.sees(word), "{page}: {word}")
+            }
+        }
+        a.shows("john@example.org");
+        a.step("How should GoSync work?", "Both ways");
+        a.step(
+            "Where should your files be?",
+            "Keep everything on this computer",
+        );
+        a.shows("Notebooks of OneNote stay online");
+        no_google(&a, "folders");
+        a.click("Next");
+        a.shows("Where on this computer?");
+        assert!(a.h.state().where_to.ends_with("/OneDrive"));
+        a.click("Next");
+        no_google(&a, "edited");
+        a.step("edited here and on OneDrive?", "Keep both versions");
+        no_google(&a, "deleted here");
+        a.step("delete a file on this", "Delete it on OneDrive too");
+        no_google(&a, "deleted there");
+        a.step("is deleted on OneDrive?", "Delete it here too");
+        no_google(&a, "summary");
+        a.click("Start");
+        a.wait("synced", |v| v.ready && v.files == 2);
+        let top = e.folder.with_file_name("OneDrive");
+        assert_eq!(std::fs::read(top.join("Keep/a.txt")).unwrap(), b"aaa");
+        for page in ["Status", "What to sync?", "Settings", "Account"] {
+            a.click(page);
+            no_google(&a, page)
+        }
+        a.shows("Microsoft account");
+        a.click("Sign out");
+        a.click("Yes, sign out");
+        a.until("signed out", |g| g.closing.is_none());
+        a.shows("Sign in with Microsoft");
+        assert!(e.load_account().is_none() && top.join("c.txt").exists());
+    }
+
     /// Signed in, but nothing chosen yet.
     fn signed_in(e: &Env) {
         e.save_account(&gosync_service::settings::SignedIn {
