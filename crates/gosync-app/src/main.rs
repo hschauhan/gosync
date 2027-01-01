@@ -300,6 +300,15 @@ fn show_for_picture(mut gui: ui::Gui, ctx: &egui::Context) -> ui::Gui {
             "signin-onedrive" => {
                 gui.sign_in_button(gosync_service::cloud::Cloud::OneDrive)
             }
+            // Google Drive and OneDrive, and only the way there.
+            "both" => gui.show_both(true),
+            "one" => gui.show_both(false),
+            "other" => gui.turn(),
+            "adding" => {
+                gui.show_both(false);
+                gui.adding = true;
+                gui.turn()
+            }
             // with --demo: looks like the real thing
             "real" => gui.demo_home = None,
             "dark" => ctx.set_theme(egui::Theme::Dark),

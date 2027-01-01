@@ -118,8 +118,14 @@ Something wrong? **Use another key** is on every page of the sign-in, and
 Press **Sign in with Microsoft**, or run `gosync login --onedrive`. You need no key.
 It works with personal Microsoft accounts, not with those of a company or a school.
 
-GoSync syncs with one of the two at a time. To change, sign out first. Each has a
-folder of its own.
+### Or with both
+
+Press **Add OneDrive** (or **Add Google Drive**) in the sidebar. Each drive has its own
+folder, account and settings, and you switch between them at the top of the sidebar.
+Neither folder can be inside the other. In a terminal, most commands are for both;
+where GoSync has to know which one, it says so:
+
+    gosync --onedrive limit down 2M
 
 Closing the window leaves GoSync in the tray. **Close GoSync** there takes the icon
 away too, and the sync goes on. To stop that, choose **Stop syncing**.

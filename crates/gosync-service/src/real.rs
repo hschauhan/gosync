@@ -9,9 +9,11 @@
 //!   GOSYNC_FUSE=1 cargo test -p gosync-service real:: -- --ignored --nocapture
 
 use crate::big::{self, World};
+use crate::cloud::Cloud;
 use crate::demand::{hidden, is_moved};
 use crate::files::Outcome;
 use crate::link::{call, Link};
+use crate::settings::Env;
 use gosync_core::pretend::Drive;
 use gosync_core::Kind;
 use serde_json::{json, Value};
@@ -719,6 +721,120 @@ fn killed_at_random_moments() {
     until(&w, "it is off", || !is_moved(&w.e.folder));
     same("in the end", &read(&w.e.folder), &all);
     assert!(on_drive(&w) == all);
+}
+
+/// Google Drive and OneDrive, both with files on demand, in one gosyncd that is
+/// killed again and again. Each folder shows its own files, whole.
+#[test]
+#[ignore]
+fn two_folders_at_once() {
+    if big::onedrive() {
+        return; // it has both already
+    }
+    let mut w = world();
+    let second = crate::server_onedrive::Server::start();
+    second.state.lock().unwrap().old_tokens = true;
+    {
+        let mut d = second.drive.d();
+        let up = d.mkdir("root", "docs");
+        // The same names as there, and something else in them.
+        for i in 0..40 {
+            let data = bytes(i + 100, 900 * i + 5);
+            add(&mut d, &up, &format!("{i}.bin"), &data);
+        }
+        add(&mut d, "root", "big.bin", &bytes(3, 20 * MB));
+    }
+    w.two = Some(second.at.clone());
+    let two = w.e.of(Cloud::OneDrive);
+    big::set_up(&two);
+    fs::create_dir(&two.folder).unwrap();
+    let (first_all, second_all) = (on_drive(&w), {
+        let d = second.drive.d();
+        let files = d.items.values().map(|(f, _)| f.clone());
+        files
+            .filter(|f| f.md5.is_some())
+            .map(|f| (d.path(&f.id), d.items[&f.id].1.clone()))
+            .collect::<Files>()
+    });
+    let places = [w.e.clone(), two];
+    let state = |e: &Env| call(e, &["status"]).unwrap_or_default();
+    w.start();
+    until(&w, "both are synced", || {
+        places.iter().all(|e| {
+            state(e)["state"] == "idle" && e.folder.join("big.bin").exists()
+        })
+    });
+    for e in &places {
+        let v = call(e, &["on-demand", "on"]).unwrap();
+        assert!(v["error"].is_null(), "{v}")
+    }
+    let there = |w: &World| {
+        until(w, "both are shown", || {
+            places.iter().all(|e| {
+                state(e)["state"] == "idle"
+                    && fs::read_dir(&e.folder)
+                        .is_ok_and(|mut d| d.next().is_some())
+            })
+        })
+    };
+    there(&w);
+    let writes = || (w.s.drive.d().writes, second.drive.d().writes);
+    let before = writes();
+    let mut r = Rng(7);
+    let begin = Instant::now();
+    let mut rounds = 0;
+    while begin.elapsed().as_secs() < 30 {
+        rounds += 1;
+        for (e, all) in places.iter().zip([&first_all, &second_all]) {
+            let mut l = Link::open(e).unwrap();
+            l.patient().unwrap();
+            let all_of_it = json!({ "paths": [e.folder] });
+            l.ask(&["files", "free"], all_of_it).unwrap();
+            while l.next().unwrap().get("far").is_some() {}
+            if rounds % 2 == 0 {
+                same(&format!("round {rounds}"), &read(&e.folder), all)
+            }
+        }
+        // File managers are told about that. If it is killed while it tells and
+        // a program reads the same file, FreeBSD holds both for a minute.
+        std::thread::sleep(Duration::from_millis(700));
+        // Both are busy with something large when it ends.
+        std::thread::scope(|t| {
+            for (e, all) in places.iter().zip([&first_all, &second_all]) {
+                t.spawn(move || {
+                    let got = fs::read(e.folder.join("big.bin"));
+                    assert!(got.is_err() || got.unwrap() == all["big.bin"])
+                });
+            }
+            std::thread::sleep(Duration::from_millis(r.below(300)));
+            let pid = w.run.as_ref().unwrap().id() as i32;
+            // SAFETY: a signal to our own child, which was not waited for.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        });
+        w.kill();
+        w.start();
+        there(&w);
+        assert_eq!((w.s.drive.d().writes, second.drive.d().writes), before);
+    }
+    println!("killed {rounds} times");
+    // A new file in each goes to its own drive.
+    for e in &places {
+        fs::write(e.folder.join("mine.txt"), e.cloud.name()).unwrap()
+    }
+    let sent = |d: &Drive| {
+        let id = d.items.values().find(|(f, _)| f.name == "mine.txt");
+        id.map(|i| String::from_utf8(i.1.clone()).unwrap())
+    };
+    until(&w, "both are sent", || {
+        sent(&w.s.drive.d()).as_deref() == Some("Google Drive")
+            && sent(&second.drive.d()).as_deref() == Some("OneDrive")
+    });
+    assert_eq!(w.s.drive.d().trashed() + second.drive.d().trashed(), 0);
+    call(&w.e, &["quit"]).unwrap();
+    w.run.take().unwrap().wait().unwrap();
+    for e in &places {
+        assert!(!e.folder.join("big.bin").exists(), "it is still shown")
+    }
 }
 
 fn all_big(w: &World) -> Vec<u8> {

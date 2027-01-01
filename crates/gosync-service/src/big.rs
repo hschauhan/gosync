@@ -130,8 +130,8 @@ fn env(dir: &Path, at: &str) -> Env {
 }
 
 /// Signed in and ready, both ways.
-fn set_up(e: &Env) {
-    let account = if onedrive() {
+pub(crate) fn set_up(e: &Env) {
+    let account = if e.cloud == Cloud::OneDrive {
         Access::OneDrive(gosync_onedrive::Account {
             app: gosync_onedrive::AppId("x".into()),
             refresh_token: "refresh-0".into(),
@@ -169,7 +169,10 @@ fn child() {
     };
     let at = at.into_string().unwrap();
     let dir = PathBuf::from(std::env::var_os("GOSYNC_BIG_DIR").unwrap());
-    let e = env(&dir, &at);
+    let mut e = env(&dir, &at);
+    if let Ok(two) = std::env::var("GOSYNC_BIG_TWO") {
+        e.microsoft = env(&dir, &two).microsoft
+    }
     crate::daemon::run(&e, false, &AtomicBool::new(false), |_| {}).unwrap()
 }
 
@@ -178,6 +181,8 @@ pub(crate) struct World {
     pub e: Env,
     dir: tempfile::TempDir,
     pub run: Option<Child>,
+    /// Where a pretend Microsoft is, beside the Google.
+    pub two: Option<String>,
     /// Seconds until a sync counts as stuck.
     patience: u64,
 }
@@ -206,7 +211,9 @@ impl World {
 
     /// The test program of another version.
     pub fn start_with(&mut self, program: &std::ffi::OsStr) {
+        let two = self.two.iter().map(|at| ("GOSYNC_BIG_TWO", at));
         let c = Command::new(program)
+            .envs(two)
             .args(["big::child", "--exact", "--ignored", "--nocapture"])
             .env("GOSYNC_BIG_AT", &self.s.at)
             .env("GOSYNC_BIG_DIR", self.dir.path())
@@ -682,6 +689,7 @@ fn many() {
         e,
         dir,
         run: None,
+        two: None,
         patience: 45 + n as u64 / 40,
     };
 
@@ -859,6 +867,7 @@ pub(crate) fn world(dir: tempfile::TempDir) -> World {
         e,
         dir,
         run: None,
+        two: None,
         patience: 60,
     }
 }

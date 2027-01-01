@@ -51,11 +51,11 @@ pub struct Side {
 }
 
 impl Side {
-    fn new(env: Env, far: Far) -> Side {
+    fn new(env: Env, far: Option<Far>) -> Side {
         Side {
             env,
             worker: None,
-            far: Some(far),
+            far,
             signing: None,
             drive_off: None,
             chooser: None,
@@ -134,8 +134,26 @@ impl Gui {
         let env = self.env.of(Cloud::OneDrive);
         if env.app.is_some() || env.load_account().is_some() {
             let far = Far::new(env.clone(), self.wake.clone());
-            self.other = Some(Side::new(env, far))
+            self.other = Some(Side::new(env, Some(far)))
         }
+    }
+
+    /// For pictures: as if this were Google Drive, and OneDrive in use too, or
+    /// about to be.
+    #[cfg(debug_assertions)]
+    pub fn show_both(&mut self, used: bool) {
+        use gosync_service::scene::Scene;
+        let mut o = Side::new(self.env.of(Cloud::OneDrive), None);
+        if used {
+            let w = Worker::scene(Scene::Done);
+            {
+                let mut v = w.view();
+                v.cloud = Cloud::OneDrive;
+                v.folder = "/home/john/OneDrive".into();
+            }
+            o.worker = Some(w)
+        }
+        self.other = Some(o)
     }
 
     /// Shows the other drive. The page stays.
