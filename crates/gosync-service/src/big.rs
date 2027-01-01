@@ -7,13 +7,16 @@
 //! It takes minutes, so it only runs when it is asked for:
 //!   cargo test --release -p gosync-service big::many -- --ignored --nocapture
 //!
+//! With GOSYNC_CLOUD=onedrive it is a pretend Microsoft instead.
+//!
 //! GOSYNC_FILES sets the number of files. The processor is given a rest when
 //! it gets hot, where the system tells its temperature.
 
 use crate::link::call;
-use crate::server::{all_stuff, Server};
-use crate::settings::{Env, Settings, SignedIn};
-use gosync_core::pretend::Sum;
+use crate::server::{self, all_stuff};
+use crate::server_onedrive as microsoft;
+use crate::settings::{Access, Env, Settings, SignedIn};
+use gosync_core::pretend::{Fake, Sum};
 use gosync_google::{Account, ClientKey, Endpoints};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -30,9 +33,85 @@ type Tree = BTreeMap<String, Option<String>>;
 /// Files for each of the cases.
 const EACH: usize = 10;
 
-fn env(dir: &Path, google: Endpoints) -> Env {
+/// The pretend cloud that this run is with.
+pub(crate) struct Server {
+    pub drive: Fake,
+    pub at: String,
+    side: Side,
+}
+
+enum Side {
+    Google(server::Server),
+    Microsoft(microsoft::Server),
+}
+
+/// Whether this run is with OneDrive.
+pub(crate) fn onedrive() -> bool {
+    std::env::var("GOSYNC_CLOUD").is_ok_and(|c| c == "onedrive")
+}
+
+impl Server {
+    fn start() -> Server {
+        if onedrive() {
+            let s = microsoft::Server::start();
+            // It can be killed before it has saved the newest one.
+            s.state.lock().unwrap().old_tokens = true;
+            Server {
+                drive: s.drive.clone(),
+                at: s.at.clone(),
+                side: Side::Microsoft(s),
+            }
+        } else {
+            let s = server::Server::start();
+            Server {
+                drive: s.drive.clone(),
+                at: s.at.clone(),
+                side: Side::Google(s),
+            }
+        }
+    }
+
+    /// So many items on one page of a list.
+    fn page(&self, n: usize) {
+        match &self.side {
+            Side::Google(s) => s.state.lock().unwrap().page = n,
+            Side::Microsoft(s) => s.state.lock().unwrap().page = n,
+        }
+    }
+
+    /// One in `n` requests goes wrong. 0: none.
+    fn trouble(&self, n: u64) {
+        match &self.side {
+            Side::Google(s) => s.state.lock().unwrap().trouble = n,
+            Side::Microsoft(s) => s.state.lock().unwrap().trouble = n,
+        }
+    }
+
+    /// The requests since the last call.
+    fn hits(&self) -> Vec<String> {
+        use std::mem::take;
+        match &self.side {
+            Side::Google(s) => take(&mut s.state.lock().unwrap().hits),
+            Side::Microsoft(s) => take(&mut s.state.lock().unwrap().hits),
+        }
+    }
+}
+
+fn env(dir: &Path, at: &str) -> Env {
     Env {
-        google,
+        google: Endpoints {
+            consent: format!("{at}/consent"),
+            token: format!("{at}/token"),
+            revoke: format!("{at}/revoke"),
+            api: format!("{at}/drive/v3"),
+            upload: format!("{at}/upload/drive/v3"),
+        },
+        microsoft: gosync_onedrive::Endpoints {
+            consent: format!("{at}/consent"),
+            token: format!("{at}/token"),
+            api: format!("{at}/v1.0"),
+        },
+        app: None,
         open: Arc::new(|_| {}),
         open_in: Arc::new(|_, _| false),
         browsers: vec![],
@@ -45,14 +124,22 @@ fn env(dir: &Path, google: Endpoints) -> Env {
 
 /// Signed in and ready, both ways.
 fn set_up(e: &Env) {
-    e.save_account(&SignedIn {
-        account: Account {
+    let account = if onedrive() {
+        Access::OneDrive(gosync_onedrive::Account {
+            app: gosync_onedrive::AppId("x".into()),
+            refresh_token: "refresh-0".into(),
+        })
+    } else {
+        Access::Google(Account {
             key: ClientKey {
                 id: "x".into(),
                 secret: None,
             },
             refresh_token: "refresh-1".into(),
-        },
+        })
+    };
+    e.save_account(&SignedIn {
+        account,
         email: "test@example.com".into(),
         name: "John Doe".into(),
     })
@@ -75,14 +162,7 @@ fn child() {
     };
     let at = at.into_string().unwrap();
     let dir = PathBuf::from(std::env::var_os("GOSYNC_BIG_DIR").unwrap());
-    let google = Endpoints {
-        consent: format!("{at}/consent"),
-        token: format!("{at}/token"),
-        revoke: format!("{at}/revoke"),
-        api: format!("{at}/drive/v3"),
-        upload: format!("{at}/upload/drive/v3"),
-    };
-    let e = env(&dir, google);
+    let e = env(&dir, &at);
     crate::daemon::run(&e, false, &AtomicBool::new(false), |_| {}).unwrap()
 }
 
@@ -539,6 +619,12 @@ const ODD: &[&str] = &[
     "#1?.txt",
 ];
 
+/// Those that the cloud takes.
+fn odd() -> impl Iterator<Item = &'static &'static str> {
+    let bad = if onedrive() { "\"*:<>?/\\|" } else { "" };
+    ODD.iter().filter(move |n| !n.contains(|c| bad.contains(c)))
+}
+
 #[test]
 #[ignore]
 fn many() {
@@ -547,9 +633,9 @@ fn many() {
         .and_then(|n| n.parse().ok())
         .unwrap_or(10_000);
     let s = Server::start();
-    s.state.lock().unwrap().page = 1000;
+    s.page(1000);
     let dir = tempfile::tempdir().unwrap();
-    let e = env(dir.path(), s.endpoints());
+    let e = env(dir.path(), &s.at);
     // Twenty in a folder, a hundred folders in another one.
     let texts: Vec<String> = (0..n)
         .map(|i| format!("file {i} {}", "x".repeat(i * 37 % 3000)))
@@ -574,13 +660,13 @@ fn many() {
                 d.add(&from, &format!("{i}.txt"), &first(c, i));
             }
         }
-        let odd = d.mkdir("root", "odd");
-        for name in ODD {
-            d.add(&odd, name, name);
+        let up = d.mkdir("root", "odd");
+        for name in odd() {
+            d.add(&up, name, name);
         }
-        d.add(&odd, "empty", "");
-        d.add(&odd, &"long".repeat(60), "a long name");
-        d.mkdir(&odd, "empty folder");
+        d.add(&up, "empty", "");
+        d.add(&up, &"long".repeat(60), "a long name");
+        d.mkdir(&up, "empty folder");
     }
     set_up(&e);
     fs::create_dir(&e.folder).unwrap();
@@ -599,7 +685,7 @@ fn many() {
     // Whether it is counted at all: a check that cannot fail is none.
     let all: usize = t.values().flatten().map(String::len).sum();
     assert!(w.s.drive.d().sent >= all, "downloads are not counted");
-    assert!(ODD.iter().all(|o| t.contains_key(&format!("odd/{o}"))));
+    assert!(odd().all(|o| t.contains_key(&format!("odd/{o}"))));
 
     let (_, a) = w.used();
     std::thread::sleep(Duration::from_secs(10));
@@ -611,13 +697,18 @@ fn many() {
 
     // All files are there, but the record is not.
     w.kill();
-    fs::remove_file(w.e.record("test@example.com")).unwrap();
+    let who = w.e.load_account().unwrap();
+    fs::remove_file(w.e.record_of(&who)).unwrap();
     let sent = w.s.drive.d().sent;
-    w.s.state.lock().unwrap().hits.clear();
+    w.s.hits();
     w.start();
     w.settle("the same files are there already");
-    let again = |h: &String| h.contains("/upload/") || h.contains("/session/");
-    assert!(!w.s.state.lock().unwrap().hits.iter().any(again));
+    // The uploads of Google and of Microsoft.
+    let again = |h: &String| {
+        let all = ["/upload/", "/session/", "UploadSession", "PUT "];
+        all.iter().any(|u| h.contains(u))
+    };
+    assert!(!w.s.hits().iter().any(again));
     let now = {
         let d = w.s.drive.d();
         (d.writes, d.sent)
@@ -695,7 +786,7 @@ fn many() {
     assert_eq!(files.count(), n, "a file is there twice");
 
     // Google has had enough, and comes back.
-    w.s.state.lock().unwrap().trouble = 7;
+    w.s.trouble(7);
     for i in (5..n).step_by(step * 3) {
         let p = path(i);
         if w.at(&p).exists() {
@@ -703,7 +794,7 @@ fn many() {
         }
     }
     w.settle("one of seven requests goes wrong");
-    w.s.state.lock().unwrap().trouble = 0;
+    w.s.trouble(0);
 
     // Below a fifth it goes on by itself, above it has to wait for the user.
     let folders = |t: &Tree| -> Vec<(String, usize)> {
@@ -753,7 +844,7 @@ fn many() {
 
 pub(crate) fn world(dir: tempfile::TempDir) -> World {
     let s = Server::start();
-    let e = env(dir.path(), s.endpoints());
+    let e = env(dir.path(), &s.at);
     set_up(&e);
     fs::create_dir(&e.folder).unwrap();
     World {
@@ -778,7 +869,10 @@ impl World {
         let f = &mut d.items.get_mut(&id).unwrap().0;
         (f.size, f.md5) = (size, Some(sum.text()));
         drop(d);
-        self.s.state.lock().unwrap().huge.insert(id.clone(), size);
+        let Side::Google(s) = &self.s.side else {
+            panic!("the pretend Microsoft has no huge files")
+        };
+        s.state.lock().unwrap().huge.insert(id.clone(), size);
         id
     }
 

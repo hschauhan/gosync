@@ -7,6 +7,7 @@ use crate::icons::Icon;
 use crate::theme::*;
 use eframe::egui::*;
 use gosync_core::Sends;
+use gosync_service::cloud::Cloud;
 use gosync_service::to_send::ToSend;
 
 /// What the user has decided.
@@ -21,7 +22,7 @@ pub enum Answer {
 }
 
 /// Draws the dialog box. Called on every frame while the question is open.
-pub fn show(ctx: &Context, q: &ToSend) -> Answer {
+pub fn show(ctx: &Context, q: &ToSend, cloud: Cloud) -> Answer {
     let mut answer = Answer::Open;
     let win = Modal::new(Id::unique("change to both ways"))
         .frame(
@@ -40,8 +41,13 @@ pub fn show(ctx: &Context, q: &ToSend) -> Answer {
                     .color(p.text),
             );
             if q.trouble.is_empty() {
-                dim(ui, "From now on, changes here also go to Google Drive.");
-                about(ui, q)
+                dim(
+                    ui,
+                    cloud.say(
+                        "From now on, changes here also go to Google Drive.",
+                    ),
+                );
+                about(ui, q, cloud)
             } else {
                 dim(ui, "Changes here cannot be listed, so nothing is sent.");
                 ui.label(&q.trouble);
@@ -73,7 +79,7 @@ pub fn show(ctx: &Context, q: &ToSend) -> Answer {
 }
 
 /// The summary, and the paths below it.
-fn about(ui: &mut Ui, q: &ToSend) {
+fn about(ui: &mut Ui, q: &ToSend, cloud: Cloud) {
     let p = pal(ui);
     ui.label(if q.lines.is_empty() {
         "There is nothing to send any more."
@@ -89,7 +95,7 @@ fn about(ui: &mut Ui, q: &ToSend) {
         ui.horizontal(|ui| {
             let Some(what) = l.what else {
                 ui.add_space(34.0);
-                dim(ui, &l.text);
+                dim(ui, cloud.say(&l.text));
                 return;
             };
             let (icon, colour) = match what {
@@ -99,9 +105,9 @@ fn about(ui: &mut Ui, q: &ToSend) {
                 Sends::New | Sends::Changed => (Icon::Up, p.accent),
             };
             badge(ui, icon, colour, 26.0);
-            ui.label(&l.text);
+            ui.label(cloud.say(&l.text));
             if !l.note.is_empty() {
-                dim(ui, &l.note)
+                dim(ui, cloud.say(&l.note))
             }
         });
     }

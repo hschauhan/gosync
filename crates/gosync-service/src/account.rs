@@ -7,7 +7,9 @@ use crate::settings::SignedIn;
 use gosync_core::remote::RemoteError;
 use gosync_core::{BothChanged, OneSide};
 use gosync_google::{Account, ClientKey, Google, DRIVE_OFF};
+use gosync_onedrive::OneDrive;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// What came of a sign-in.
 pub enum Answer {
@@ -45,6 +47,20 @@ pub fn look(account: Account, ep: gosync_google::Endpoints) -> Answer {
         }
         Err(e) => Answer::No(e.to_string()),
     }
+}
+
+/// Asks Microsoft whose drive it is. The token is another one after that.
+pub fn look_onedrive(
+    account: gosync_onedrive::Account,
+    ep: gosync_onedrive::Endpoints,
+) -> Result<SignedIn, String> {
+    let newest = Arc::new(Mutex::new(account.clone()));
+    let mut d = OneDrive::new(account, ep);
+    let to = newest.clone();
+    d.renewed = Some(Arc::new(move |a| *to.lock().unwrap() = a.clone()));
+    let about = d.about().map_err(|e| e.to_string())?;
+    let account = newest.lock().unwrap().clone();
+    Ok(SignedIn::new(account, &about))
 }
 
 /// Text or the path of a file, as typed, pasted or dropped.

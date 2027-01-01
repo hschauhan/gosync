@@ -8,6 +8,7 @@ use crate::theme::*;
 use crate::ui::{count, size, DELETE, FREE, OFFLINE};
 use eframe::egui::{vec2, Color32, Response, Role, Ui, WidgetInfo};
 use gosync_core::Picks;
+use gosync_service::cloud::Cloud;
 pub use gosync_service::tree::*;
 use gosync_service::worker::FolderRow;
 use std::collections::HashSet;
@@ -20,6 +21,7 @@ pub struct Offline<'a> {
     pub busy: bool,
     /// Deleting on Drive is offered.
     pub two_way: bool,
+    pub cloud: Cloud,
     /// What was chosen: `keep`, `unkeep` or `free`, and for which path.
     pub chosen: Option<(&'static str, String)>,
 }
@@ -43,7 +45,7 @@ impl Offline<'_> {
                 self.keep_or_free(ui, path, own)
             }
             let delete = self.two_way && !path.is_empty();
-            if delete && ui.button(DELETE).clicked() {
+            if delete && ui.button(self.cloud.say(DELETE)).clicked() {
                 self.chosen = Some(("ask-delete", path.into()));
                 ui.close()
             }

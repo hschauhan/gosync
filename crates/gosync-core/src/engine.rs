@@ -1460,7 +1460,7 @@ impl<R: Remote> Engine<R> {
         let all = self.known(path)?;
         let top = all.iter().find(|k| !path.is_empty() && k.path == path);
         let Some(top) = top else {
-            return no("is not on Drive, or was not synced yet");
+            return no("is not on the drive, or was not synced yet");
         };
         // First there: if that does not work, nothing has happened here.
         let f = self.remote.trash(&top.id)?;

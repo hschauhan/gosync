@@ -5,6 +5,7 @@
 //! Files that are there already may go up to Drive, so the user has to agree.
 //! Nothing is ever changed here.
 
+use crate::cloud::Cloud;
 use crate::words::{count, size};
 use gosync_core::local::{ignored, OWN_DIR};
 use serde::{Deserialize, Serialize};
@@ -130,16 +131,17 @@ impl Place {
 }
 
 /// What happens to files that are there already.
-pub fn meaning(two_way: bool, email: &str) -> String {
+pub fn meaning(two_way: bool, email: &str, cloud: Cloud) -> String {
     let only_here = if two_way {
         format!("will be uploaded to {email}")
     } else {
         "stay here".into()
     };
-    format!(
+    let same = cloud.say(
         "Files that are the same on Drive are kept as they are, and not \
-            copied again. Files that are only here {only_here}."
-    )
+            copied again.",
+    );
+    format!("{same} Files that are only here {only_here}.")
 }
 
 #[cfg(test)]

@@ -48,9 +48,9 @@ fn below(folder: &Path, path: &Path) -> Result<String, String> {
     let rest = rest.ok_or_else(|| {
         format!("{} is not in {}", path.display(), folder.display())
     })?;
-    let text = rest.to_str().ok_or("This name cannot be on Drive.")?;
+    let text = rest.to_str().ok_or("This name cannot be online.")?;
     if text.split('/').any(|p| p == OWN_DIR || p == "..") {
-        return Err(format!("{} is not on Drive.", path.display()));
+        return Err(format!("{} is not synced.", path.display()));
     }
     Ok(text.into())
 }
@@ -194,7 +194,7 @@ fn fetch(w: &Handle, found: &Found, tell: Tell) -> Result<Outcome, String> {
     let skipped = each(&all, lanes, tell, |path, _, count| {
         let news = |have, _| count(have);
         let done = found.tree.fetch(Path::new(path), &news);
-        done.map_err(|e| reason(&e))
+        done.map_err(|e| w.view().cloud.say(&reason(&e)))
     })?;
     let missing: u64 = all
         .iter()
@@ -318,7 +318,7 @@ fn remove(
         if !go_on(0) {
             return Ok(());
         }
-        let no = |why: &str| Err(why.to_string());
+        let no = |why: &str| Err(w.view().cloud.say(why));
         let Some(mark) = mark else {
             return no("it is not on Drive yet");
         };
@@ -344,7 +344,7 @@ fn remove(
                 no("it is a program, and Drive does not remember that")
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(reason(&e)),
+            Err(e) => no(&reason(&e)),
         }
     })?;
     let n = files.into_inner();
@@ -353,9 +353,10 @@ fn remove(
         text: match n {
             0 => "No space was freed.".into(),
             n => format!(
-                "Freed: {} ({}). They are on Drive only now.",
+                "Freed: {} ({}). {}",
                 count(n, "file", "files"),
-                size(bytes.into_inner().unwrap())
+                size(bytes.into_inner().unwrap()),
+                w.view().cloud.say("They are on Drive only now.")
             ),
         },
         skipped,
@@ -399,6 +400,7 @@ fn question(
         (names, sum)
     };
     Ok(Question {
+        cloud: w.view().cloud,
         asked: UNIX_EPOCH.elapsed().map_or(0, |t| t.as_millis() as usize),
         how: how.into(),
         paths: full,
@@ -436,10 +438,12 @@ pub fn run(
         let (files, bytes) = delete(w, &paths, true)?;
         return Ok(json!(Outcome {
             text: format!(
-                "Deleted: {} ({}). Google keeps what it had in Drive's trash \
-                    for 30 days.",
+                "Deleted: {} ({}). {}",
                 count(files, "file", "files"),
-                size(bytes)
+                size(bytes),
+                w.view().cloud.say(
+                    "Google keeps what it had in Drive's trash for 30 days."
+                )
             ),
             ..Default::default()
         }));
@@ -501,13 +505,19 @@ const LOOK: usize = 50;
 pub fn menu(w: &Handle, with: &Value) -> Vec<Entry> {
     let paths: Vec<PathBuf> =
         serde_json::from_value(with["paths"].clone()).unwrap_or_default();
-    let (folder, kept, two_way, tree) = {
+    let (folder, kept, two_way, tree, cloud) = {
         let v = w.view();
         if !v.on_demand || !v.shown {
             return vec![];
         }
         let tree = v.tree.get();
-        (v.folder.clone(), v.kept_paths.clone(), v.two_way, tree)
+        (
+            v.folder.clone(),
+            v.kept_paths.clone(),
+            v.two_way,
+            tree,
+            v.cloud,
+        )
     };
     let paths: Result<Vec<_>, _> =
         paths.iter().map(|p| below(&folder, p)).collect();
@@ -547,7 +557,7 @@ pub fn menu(w: &Handle, with: &Value) -> Vec<Entry> {
         all
     };
     if two_way && !paths.iter().any(String::is_empty) {
-        all.push(entry("ask-delete", DELETE, false))
+        all.push(entry("ask-delete", &cloud.say(DELETE), false))
     }
     all
 }
@@ -671,14 +681,13 @@ pub fn switch(w: &Handle, on: bool) -> Result<String, String> {
             return Err(v.demand_trouble.clone());
         }
         if on && v.on_demand && v.shown {
-            return Ok(
+            return Ok(v.cloud.say(
                 "Files on demand are on. New files are downloaded when \
                 you open them.\nFiles that are here stay here. To make room: \
                 gosync free PATH, or just delete them.\nFrom now on, \
                 deleting here deletes nothing on Drive. For that: \
-                gosync delete --remote PATH"
-                    .into(),
-            );
+                gosync delete --remote PATH",
+            ));
         }
         if !on && !v.on_demand {
             return Ok("Files on demand end as soon as everything is \

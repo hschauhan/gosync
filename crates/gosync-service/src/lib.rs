@@ -10,6 +10,7 @@ pub mod autostart;
 #[cfg(all(test, unix))]
 mod big;
 pub mod browser;
+pub mod cloud;
 #[cfg(unix)]
 pub mod commands;
 #[cfg(unix)]
@@ -40,6 +41,9 @@ pub mod scene;
 #[cfg(test)]
 #[path = "../../gosync-google/tests/server/mod.rs"]
 mod server;
+#[cfg(test)]
+#[path = "../../gosync-onedrive/tests/server/mod.rs"]
+mod server_onedrive;
 pub mod settings;
 #[cfg(unix)]
 pub mod switch;
@@ -62,6 +66,7 @@ pub const USAGE: &str = "usage: gosync [--hidden]              the window
 
 without a window:
   gosync login [--key FILE]             sign in, with a browser on any computer
+  gosync login --onedrive               the same for OneDrive
   gosync setup                          choose what to sync, and how
   gosync start | stop                   sync in the background, or not
   gosync --headless                     sync in this terminal

@@ -13,6 +13,7 @@ use eframe::egui::*;
 use gosync_core::Picks;
 #[cfg(debug_assertions)]
 use gosync_core::{BothChanged, OneSide};
+use gosync_service::cloud::Cloud;
 use gosync_service::place::{meaning, Place};
 pub use gosync_service::questions::*;
 use gosync_service::worker::{can_show, Cmd, FolderRow, Phase};
@@ -49,10 +50,13 @@ fn ask<T: Copy + PartialEq>(
     ui: &mut Ui,
     now: &mut Option<T>,
     all: &[Choice<T>],
+    cloud: Cloud,
 ) {
     ui.spacing_mut().item_spacing.y = 8.0;
     for (v, name, about) in all {
-        if option(ui, *now == Some(*v), name, about).clicked() {
+        if option(ui, *now == Some(*v), &cloud.say(name), &cloud.say(about))
+            .clicked()
+        {
             *now = Some(*v)
         }
     }
@@ -76,6 +80,7 @@ impl Gui {
             self.where_to = folder.display().to_string()
         }
         self.look_inside(ui);
+        let cloud = self.cloud();
         let steps = self.wizard.answers.steps();
         let step = self.wizard.step;
         let at = steps.iter().position(|s| *s == step).unwrap_or(0);
@@ -105,7 +110,7 @@ impl Gui {
                         |ui| dim(ui, &email),
                     );
                 });
-                title(ui, step.question(), "");
+                title(ui, &cloud.say(step.question()), "");
 
                 // The buttons stay where they are, whatever is above them.
                 let high = 46.0;
@@ -245,7 +250,7 @@ impl Gui {
         if error.is_empty() && !bad {
             return;
         }
-        let p = pal(ui);
+        let (p, cloud) = (pal(ui), self.cloud());
         ui.horizontal(|ui| {
             badge(ui, Icon::Warn, p.amber, 34.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -253,15 +258,15 @@ impl Gui {
                     self.w().send(Cmd::Sync)
                 }
                 let text = match phase {
-                    Phase::Offline if error.is_empty() => {
-                        "Google cannot be reached. GoSync tries again every 30 \
-                            seconds."
-                    }
-                    Phase::SignedOut => {
+                    Phase::Offline if error.is_empty() => cloud.say(
+                        "Google cannot be reached. GoSync tries again every \
+                            30 seconds.",
+                    ),
+                    Phase::SignedOut => cloud.say(
                         "Google signed you out. Please sign out here and sign \
-                            in again."
-                    }
-                    _ => error,
+                            in again.",
+                    ),
+                    _ => error.into(),
                 };
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(Label::new(text).wrap())
@@ -306,12 +311,13 @@ impl Gui {
 
     /// The page between the title and the buttons.
     fn question(&mut self, ui: &mut Ui, step: Step, rows: &[FolderRow]) {
+        let cloud = self.cloud();
         let a = &mut self.wizard.answers;
         let two_way = a.two_way == Some(true);
         match step {
-            Step::Way => ask(ui, &mut a.two_way, WAYS),
+            Step::Way => ask(ui, &mut a.two_way, WAYS, cloud),
             Step::Files => {
-                ask(ui, &mut a.on_demand, FILES);
+                ask(ui, &mut a.on_demand, FILES, cloud);
                 if !a.demand() {
                     return;
                 }
@@ -324,14 +330,15 @@ impl Gui {
             }
             Step::Folders => self.which_folders(ui, rows),
             Step::Place => self.which_place(ui, rows),
-            Step::Edited => ask(ui, &mut a.edited, &edited()),
+            Step::Edited => ask(ui, &mut a.edited, &edited(), cloud),
             Step::DeletedHere => {
-                dim(ui, "The file is still on Drive.");
-                ask(ui, &mut a.deleted_here, &deleted_here())
+                dim(ui, cloud.say("The file is still on Drive."));
+                ask(ui, &mut a.deleted_here, &deleted_here(), cloud)
             }
             Step::DeletedOnDrive => {
                 dim(ui, "The file is still on this computer.");
-                ask(ui, &mut a.deleted_on_drive, &deleted_on_drive(two_way))
+                let all = deleted_on_drive(two_way);
+                ask(ui, &mut a.deleted_on_drive, &all, cloud)
             }
             Step::Summary => self.summary(ui, rows),
         }
@@ -360,8 +367,16 @@ impl Gui {
         }
         dim(
             ui,
-            "Google Docs, Sheets and Slides stay online; they are not files \
-                that can be copied.",
+            match self.cloud() {
+                Cloud::Google => {
+                    "Google Docs, Sheets and Slides stay online; they are not \
+                        files that can be copied."
+                }
+                Cloud::OneDrive => {
+                    "Notebooks of OneNote stay online; they are not files \
+                        that can be copied."
+                }
+            },
         );
     }
 
@@ -376,7 +391,7 @@ impl Gui {
         let p = pal(ui);
         let free = free_space(Path::new(self.where_to.trim()));
         let need = self.ticked(rows).total();
-        let text = room(need, free, self.wizard.answers.demand());
+        let text = room(need, free, self.wizard.answers.demand(), self.cloud());
         let (text, ink) = if self.has_room(rows) {
             (text, p.dim)
         } else {
@@ -410,7 +425,10 @@ impl Gui {
 
     /// There are files in the folder: keep them, or go somewhere else?
     fn already(&mut self, ui: &mut Ui, full: &Place, elsewhere: bool) {
-        let email = self.w().view().about.email.clone();
+        let (email, cloud) = {
+            let v = self.w().view();
+            (v.about.email.clone(), v.cloud)
+        };
         let a = &mut self.wizard.answers;
         let two_way = a.two_way == Some(true);
         let mut to = None;
@@ -421,7 +439,7 @@ impl Gui {
                 let holds = full.holds();
                 heading(ui, &format!("This folder already has {holds}"))
             });
-            dim(ui, meaning(two_way, &email));
+            dim(ui, meaning(two_way, &email, cloud));
             let here = full.folder.display().to_string();
             let name = "Use this folder and keep its files";
             if option(ui, a.keeps(), name, &here).clicked() {
@@ -442,7 +460,7 @@ impl Gui {
 
     fn summary(&mut self, ui: &mut Ui, rows: &[FolderRow]) {
         let p = pal(ui);
-        let answers = self.wizard.answers;
+        let (answers, cloud) = (self.wizard.answers, self.cloud());
         ui.spacing_mut().item_spacing.y = 4.0;
         for s in answers.steps() {
             let text = match s {
@@ -455,7 +473,7 @@ impl Gui {
                     }
                     None => self.where_to.trim().into(),
                 },
-                s => answers.told(s),
+                s => cloud.say(&answers.told(s)),
             };
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
@@ -463,13 +481,13 @@ impl Gui {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.set_min_width(150.0);
-                        dim(ui, s.short())
+                        dim(ui, cloud.say(s.short()))
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let b = ui.button("Change");
                     b.widget_info(|| {
-                        let name = format!("Change {}", s.short());
+                        let name = format!("Change {}", cloud.say(s.short()));
                         WidgetInfo::labeled(Role::Button, true, name)
                     });
                     if b.clicked() {

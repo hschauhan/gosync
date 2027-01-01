@@ -1,26 +1,29 @@
 // Copyright (C) 2026 Himanshu Chauhan
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The drive in use: Google, or the pretend one of the demo and the tests.
+//! The drive in use: Google, OneDrive, or the pretend one of the demo and the tests.
 
 #[cfg(any(test, feature = "pretend", debug_assertions))]
 use gosync_core::pretend::Fake;
 use gosync_core::remote::{Changes, Remote, RemoteFile, Result, Transfer};
+use gosync_core::SumKind;
 use gosync_google::{About, Google};
+use gosync_onedrive::OneDrive;
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-/// The engine works with one type. This one can be either of the two.
+/// The engine works with one type. This one can be any of them.
 pub enum Drive {
     #[cfg(any(test, feature = "pretend", debug_assertions))]
     Demo(Fake),
     Google(Box<Google>),
+    OneDrive(Box<OneDrive>),
 }
 
 impl Drive {
-    /// Whose Drive it is and how full. None if Google cannot be asked now.
+    /// Whose Drive it is and how full. None if it cannot be asked now.
     pub fn about(&mut self) -> Option<About> {
         match self {
             #[cfg(any(test, feature = "pretend", debug_assertions))]
@@ -32,6 +35,7 @@ impl Drive {
                 limit: Some(1_000_000),
             }),
             Drive::Google(g) => g.about().ok(),
+            Drive::OneDrive(o) => o.about().ok(),
         }
     }
 
@@ -44,6 +48,11 @@ impl Drive {
                 let mut g = g.another(&Transfer::default());
                 g.stop = stop;
                 Drive::Google(Box::new(g))
+            }
+            Drive::OneDrive(o) => {
+                let mut o = o.another(&Transfer::default());
+                o.stop = stop;
+                Drive::OneDrive(Box::new(o))
             }
         }
     }
@@ -64,6 +73,7 @@ impl Drive {
                 Ok(all[from.min(end) as usize..end as usize].to_vec())
             }
             Drive::Google(g) => g.piece(id, md5, from, len),
+            Drive::OneDrive(o) => o.piece(id, md5, from, len),
         }
     }
 
@@ -90,6 +100,7 @@ impl Drive {
                 Ok(())
             }
             Drive::Google(g) => g.version(id, md5, to, tell),
+            Drive::OneDrive(o) => o.version(id, md5, to, tell),
         }
     }
 
@@ -99,6 +110,7 @@ impl Drive {
             #[cfg(any(test, feature = "pretend", debug_assertions))]
             Drive::Demo(d) => d,
             Drive::Google(g) => &mut **g,
+            Drive::OneDrive(o) => &mut **o,
         }
     }
 }
@@ -110,7 +122,26 @@ impl Remote for Drive {
             #[cfg(any(test, feature = "pretend", debug_assertions))]
             Drive::Demo(d) => d.helper(t),
             Drive::Google(g) => g.helper(t),
+            Drive::OneDrive(o) => o.helper(t),
         }
+    }
+
+    fn sums(&self) -> SumKind {
+        match self {
+            #[cfg(any(test, feature = "pretend", debug_assertions))]
+            Drive::Demo(d) => d.sums(),
+            Drive::Google(g) => g.sums(),
+            Drive::OneDrive(o) => o.sums(),
+        }
+    }
+
+    fn made(
+        &mut self,
+        id: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<RemoteFile> {
+        self.on().made(id, parent, name)
     }
 
     fn root_id(&mut self) -> Result<String> {

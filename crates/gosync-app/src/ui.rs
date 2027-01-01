@@ -3,7 +3,7 @@
 
 //! The window: a sidebar and four pages.
 
-use crate::art::Cloud;
+use crate::art::Logo;
 use crate::icons::{self, Icon};
 use crate::theme::*;
 use crate::to_send::{self, Answer};
@@ -16,6 +16,7 @@ use crate::tree::{folder_tree, Offline};
 use crate::welcome::{DriveOff, Signing};
 use eframe::egui::{self, *};
 use gosync_core::{Action, Deletes, Mode};
+use gosync_service::cloud::Cloud;
 #[cfg(any(test, debug_assertions))]
 use gosync_service::demo::{DemoOp, OPS};
 use gosync_service::mirror::Far;
@@ -477,7 +478,7 @@ impl Gui {
             .get_or_insert_with(|| {
                 ui.ctx().load_texture(
                     "logo",
-                    Cloud::load().image(96),
+                    Logo::load().image(96),
                     TextureOptions::LINEAR,
                 )
             })
@@ -619,7 +620,7 @@ impl Gui {
             )
         };
         if let Some(s) = &step {
-            sub = summary(s, &self.speed)
+            sub = self.cloud().say(&summary(s, &self.speed))
         }
         let (from, to) = match phase {
             Phase::Paused | Phase::Offline => {
@@ -705,9 +706,11 @@ impl Gui {
             ui.horizontal(|ui| {
                 if phase == Phase::SignedOut {
                     if on_colour(ui, "Sign in", true).clicked() {
-                        self.sign_in_button()
+                        self.sign_in_button(self.cloud())
                     }
-                    if on_colour(ui, "Use another key", false).clicked() {
+                    let key = self.cloud() == Cloud::Google;
+                    if key && on_colour(ui, "Use another key", false).clicked()
+                    {
                         self.own_key = true
                     }
                 } else if self.w().paused() {
@@ -866,7 +869,7 @@ impl Gui {
             let v = self.w().view();
             (v.about.clone(), v.usage_now())
         };
-        crate::usage::storage_card(ui, &about, &usage);
+        crate::usage::storage_card(ui, &about, &usage, self.cloud());
         card(ui, |ui| {
             heading(ui, "Recent activity");
             let v = self.w().view();
@@ -886,7 +889,7 @@ impl Gui {
             ui.allocate_ui(vec2(ui.available_width(), high), |ui| {
                 ui.set_min_height(high);
                 for r in &rows {
-                    current_row(ui, r, self.speeds.get(&r.path))
+                    current_row(ui, r, self.speeds.get(&r.path), v.cloud)
                 }
                 ScrollArea::vertical()
                     .id_salt("activity")
@@ -904,7 +907,7 @@ impl Gui {
                                     badge(ui, sign, sign_colour(&p, sign), 34.0)
                                 },
                                 path,
-                                what,
+                                &v.cloud.say(what),
                                 false,
                                 |ui| {
                                     ui.add_space(9.0);
@@ -946,13 +949,21 @@ impl Gui {
             if folders.len() < 2 {
                 dim(
                     ui,
-                    "Your Drive folders show up here after the first sync.",
+                    self.cloud().say(
+                        "Your Drive folders show up here after the first \
+                            sync.",
+                    ),
                 );
             }
+            let (two_way, cloud) = {
+                let v = self.w().view();
+                (v.two_way, v.cloud)
+            };
             let offline = on_demand.then_some(Offline {
                 kept: &kept,
                 busy,
-                two_way: self.w().view().two_way,
+                two_way,
+                cloud,
                 chosen: None,
             });
             let open = &mut self.open;
@@ -1078,7 +1089,14 @@ impl Gui {
         self.portrait.as_ref()?.1.as_ref().map(TextureHandle::id)
     }
 
-    /// The page about the Google account.
+    /// Whose drive it is.
+    pub fn cloud(&self) -> Cloud {
+        self.worker
+            .as_ref()
+            .map_or(Cloud::default(), |w| w.view().cloud)
+    }
+
+    /// The page about the account.
     fn account(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         title(ui, "Account", "");
@@ -1138,8 +1156,9 @@ impl Gui {
                 });
             });
         });
-        crate::usage::storage_card(ui, &about, &usage);
+        crate::usage::storage_card(ui, &about, &usage, self.cloud());
         let mut leave = false;
+        let cloud = self.cloud();
         card(ui, |ui| {
             if demo {
                 heading(ui, "Use your own Drive");
@@ -1153,8 +1172,10 @@ impl Gui {
                 heading(ui, "Sign out?");
                 dim(
                     ui,
-                    "Syncing stops. Your files stay on this computer and on \
-                        Drive.",
+                    cloud.say(
+                        "Syncing stops. Your files stay on this computer and \
+                            on Drive.",
+                    ),
                 );
                 ui.horizontal(|ui| {
                     if primary(ui, "Yes, sign out").clicked() {
@@ -1165,7 +1186,7 @@ impl Gui {
                     }
                 });
             } else {
-                heading(ui, "Google account");
+                heading(ui, &cloud.say("Google account"));
                 dim(
                     ui,
                     "The sign-in is stored on this computer, readable only by \
@@ -1189,6 +1210,7 @@ impl Gui {
     fn settings(&mut self, ui: &mut Ui) {
         let p = pal(ui);
         title(ui, "Settings", "");
+        let cloud = self.cloud();
 
         /// A setting: its name, an explanation, and something to click.
         fn row(
@@ -1224,7 +1246,7 @@ impl Gui {
             row(
                 ui,
                 "Direction",
-                "Download only never changes anything on Drive.",
+                &cloud.say("Download only never changes anything on Drive."),
                 |ui| {
                     if segments(
                         ui,
@@ -1244,7 +1266,7 @@ impl Gui {
             row(
                 ui,
                 "Check for changes",
-                "Drive and this computer are compared this often.",
+                &cloud.say("Drive and this computer are compared this often."),
                 |ui| {
                     let name = |m: u64| {
                         if m == 60 {
@@ -1308,8 +1330,10 @@ impl Gui {
             row(
                 ui,
                 "Free up space by itself",
-                "Files that nobody opened for a while stay on Drive only. It \
-                    counts since files on demand are on.",
+                &cloud.say(
+                    "Files that nobody opened for a while stay on Drive only. \
+                        It counts since files on demand are on.",
+                ),
                 |ui| {
                     let list = ComboBox::from_id_salt("free after")
                         .width(200.0)
@@ -1407,51 +1431,58 @@ impl Gui {
                 name: &str,
                 now: &mut T,
                 all: &[(T, &str)],
+                cloud: Cloud,
             ) {
                 let text = all.iter().find(|a| a.0 == *now).map_or("", |a| a.1);
                 ComboBox::from_id_salt(name)
                     .width(220.0)
-                    .selected_text(text)
+                    .selected_text(cloud.say(text))
                     .show_ui(ui, |ui| {
                         for (v, text) in all {
-                            ui.selectable_value(now, *v, *text);
+                            ui.selectable_value(now, *v, cloud.say(text));
                         }
                     });
             }
             let was = self.w().view().rules;
             let mut r = was;
-            heading(ui, "When this computer and Drive differ");
+            heading(ui, &cloud.say("When this computer and Drive differ"));
             dim(
                 ui,
-                "Replaced and deleted files go to GoSync's trash, Drive's \
-                    trash or Drive's version history. A file edited on one \
-                    side is never deleted because of the other. A large \
-                    deletion always asks first.",
+                cloud.say(
+                    "Replaced and deleted files go to GoSync's trash, Drive's \
+                        trash or Drive's version history. A file edited on \
+                        one side is never deleted because of the other. A \
+                        large deletion always asks first.",
+                ),
             );
             line(ui);
             row(
                 ui,
                 "Edited on both",
-                "The same file was edited here and on Drive.",
-                |ui| choice(ui, "both", &mut r.both_changed, EDITED_ON_BOTH),
+                &cloud.say("The same file was edited here and on Drive."),
+                |ui| {
+                    let all = EDITED_ON_BOTH;
+                    choice(ui, "both", &mut r.both_changed, all, cloud)
+                },
             );
             line(ui);
             row(
                 ui,
                 "Deleted on this computer",
-                "The file is still on Drive.",
+                &cloud.say("The file is still on Drive."),
                 |ui| {
                     if self.w().view().on_demand {
-                        ui.label("It stays on Drive");
+                        ui.label(cloud.say("It stays on Drive"));
                     } else {
-                        choice(ui, "here", &mut r.deleted_here, DELETED_HERE)
+                        let all = DELETED_HERE;
+                        choice(ui, "here", &mut r.deleted_here, all, cloud)
                     }
                 },
             );
             line(ui);
             row(
                 ui,
-                "Deleted on Drive",
+                &cloud.say("Deleted on Drive"),
                 "The file is still on this computer.",
                 |ui| {
                     choice(
@@ -1459,6 +1490,7 @@ impl Gui {
                         "there",
                         &mut r.deleted_on_drive,
                         DELETED_ON_DRIVE,
+                        cloud,
                     )
                 },
             );
@@ -1655,7 +1687,7 @@ impl Gui {
         if q.asked == self.answered {
             return;
         }
-        match to_send::show(ctx, &q) {
+        match to_send::show(ctx, &q, self.cloud()) {
             Answer::Open => return,
             Answer::Stay => w.send(Cmd::Mode(Mode::DownloadOnly)),
             Answer::Send => w.send(Cmd::Send(q.seen)),
@@ -1718,6 +1750,8 @@ mod tests {
     fn env(dir: &std::path::Path, google: gosync_google::Endpoints) -> Env {
         Env {
             google,
+            microsoft: Default::default(),
+            app: None,
             open: Arc::new(|_| {}),
             open_in: Arc::new(|_, _| true),
             browsers: vec![],
@@ -2605,7 +2639,8 @@ mod tests {
                     secret: None,
                 },
                 refresh_token: "refresh-1".into(),
-            },
+            }
+            .into(),
             name: "John Doe".into(),
             email: "john.doe@example.com".into(),
         })
@@ -2765,7 +2800,8 @@ mod tests {
                     secret: None,
                 },
                 refresh_token: "refresh-1".into(),
-            },
+            }
+            .into(),
             email: email.into(),
             name: "Test".into(),
         };
@@ -3094,25 +3130,25 @@ mod tests {
             files,
             bytes,
         };
-        assert_eq!(looking(ago(0)).0, "Looking for changes");
+        assert_eq!(looking(ago(0), Cloud::Google).0, "Looking for changes");
         assert_eq!(
-            looking(ago(10)),
+            looking(ago(10), Cloud::Google),
             (
                 "Waiting for Google".into(),
                 "Asked for the list of your files 10 seconds ago".into()
             )
         );
         assert_eq!(
-            looking(ago(45)).1,
+            looking(ago(45), Cloud::Google).1,
             "No complete answer for 45 seconds. GoSync keeps trying"
         );
         assert_eq!(
-            looking(ago(180)).1,
+            looking(ago(180), Cloud::Google).1,
             "No complete answer for 3 minutes. GoSync keeps trying"
         );
-        assert_eq!(looking(read(0, 0)).0, "Looking for changes");
+        assert_eq!(looking(read(0, 0), Cloud::Google).0, "Looking for changes");
         assert_eq!(
-            looking(read(1200, 3_400_000_000)),
+            looking(read(1200, 3_400_000_000), Cloud::Google),
             (
                 "Checking files on this computer".into(),
                 "1200 files read, 3.4 GB".into()

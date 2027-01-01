@@ -200,7 +200,7 @@ fn options(visible: bool) -> eframe::NativeOptions {
             .with_inner_size([860.0, 640.0])
             .with_min_inner_size([700.0, 460.0])
             .with_icon(egui::IconData {
-                rgba: art::Cloud::load().rgba(128),
+                rgba: art::Logo::load().rgba(128),
                 width: 128,
                 height: 128,
             }),
@@ -285,7 +285,7 @@ fn show_for_picture(mut gui: ui::Gui, ctx: &egui::Context) -> ui::Gui {
             "choose" => gui.choose_file(),
             "enable" => gui.show_step_three(false),
             "enabling" => gui.show_step_three(true),
-            "signin" => gui.sign_in_button(),
+            "signin" => gui.sign_in_button(Default::default()),
             // with --demo: looks like the real thing
             "real" => gui.demo_home = None,
             "dark" => ctx.set_theme(egui::Theme::Dark),

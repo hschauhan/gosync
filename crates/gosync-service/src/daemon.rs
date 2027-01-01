@@ -5,11 +5,12 @@
 //! through the socket. Until somebody has signed in and chosen what to sync, it
 //! waits.
 
-use crate::account::{look, Answer};
+use crate::account::{look, look_onedrive, Answer};
+use crate::cloud::Cloud;
 use crate::control::Control;
 use crate::link::read;
 use crate::mirror::{Bell, Beside};
-use crate::settings::{Env, Settings, SignedIn};
+use crate::settings::{Access, Env, Settings, SignedIn};
 use crate::switch::Switch;
 use crate::worker::{describe, Handle, Phase, Worker};
 use gosync_google::{sign_in_with, ClientKey};
@@ -71,7 +72,7 @@ impl Daemon {
             let stopped = s.ready && self.switch().stopped;
             let bell = self.bell.clone();
             let ring = Arc::new(move || bell.ring());
-            let w = Worker::google(&self.env, &who, &s, stopped, ring);
+            let w = Worker::real(&self.env, &who, &s, stopped, ring);
             set(Some(w.handle()));
             st.worker = Some(w);
         }
@@ -85,6 +86,7 @@ impl Daemon {
         let b = Beside {
             turn: st.turn,
             can_sign_in: st.key.is_some() || ClientKey::builtin().is_some(),
+            can_onedrive: self.env.app.is_some(),
             key: st.key.clone(),
             theme: st.saved.theme.clone(),
             browser: st.saved.browser.clone(),
@@ -129,12 +131,28 @@ impl Daemon {
         Ok(())
     }
 
+    /// The user's own key, a new one if there is one in `how`, or the one that
+    /// came with GoSync.
+    fn key(&self, how: &Value) -> Result<ClientKey, String> {
+        let env = &self.env;
+        if !how.is_null() {
+            let key: ClientKey = serde_json::from_value(how.clone())
+                .map_err(|_| "This is not a key from Google")?;
+            env.save_key(&key).map_err(|e| e.to_string())?;
+            self.state().key = Some(key.id);
+            self.bell.ring()
+        }
+        let key = env.load_key().or_else(ClientKey::builtin);
+        Ok(key.ok_or(NO_KEY)?)
+    }
+
     /// Signs in with a browser, which may be on another computer. The front end
-    /// shows the link and may send the address that the browser ended on.
+    /// shows the link and may send the address that the browser ended on. `how`
+    /// is a key from Google, {"cloud": "onedrive"}, or nothing: as before.
     pub fn login(
         &self,
         mut from: BufReader<UnixStream>,
-        key: &Value,
+        how: &Value,
         tell: Tell,
         set: impl Fn(Option<Handle>),
     ) -> Result<Value, String> {
@@ -151,14 +169,18 @@ impl Daemon {
             }
         };
         let env = &self.env;
-        if !key.is_null() {
-            let key: ClientKey = serde_json::from_value(key.clone())
-                .map_err(|_| "This is not a key from Google")?;
-            env.save_key(&key).map_err(|e| e.to_string())?;
-            self.state().key = Some(key.id);
-            self.bell.ring()
-        }
-        let key = env.load_key().or_else(ClientKey::builtin).ok_or(NO_KEY)?;
+        // Somebody who was signed out just says "gosync login".
+        let before = env.load_account().filter(|_| how.is_null());
+        let cloud: Cloud = match before {
+            Some(b) => b.cloud(),
+            None => {
+                serde_json::from_value(how["cloud"].clone()).unwrap_or_default()
+            }
+        };
+        let (key, app) = match cloud {
+            Cloud::Google => (Some(self.key(how)?), None),
+            Cloud::OneDrive => (None, Some(env.app.as_ref().ok_or(NO_APP)?)),
+        };
 
         // Whoever leaves gives up.
         let gone = Arc::new(AtomicBool::new(false));
@@ -177,24 +199,52 @@ impl Daemon {
                 gone.store(true, Relaxed)
             }
         };
-        let account = sign_in_with(
-            &key,
-            &env.google,
-            |url| news(json!({"link": url})),
-            &gone,
-            &typed,
-            |why| news(json!({"refused": why})),
-        )
-        .map_err(|e| e.to_string())?;
-        let who = self.may_use_drive(account, &gone, &news)?;
-        if let Some(before) =
-            env.load_account().filter(|b| b.email != who.email)
-        {
-            return Err(format!(
-                "you signed in as {}, but the synced folder belongs to {}. To \
-                    change accounts, sign out first",
-                who.email, before.email
-            ));
+        let link = |url: &str| news(json!({"link": url}));
+        let refused = |why: &str| news(json!({"refused": why}));
+        let who = if let Some(key) = key {
+            let account =
+                sign_in_with(&key, &env.google, link, &gone, &typed, refused)
+                    .map_err(|e| e.to_string())?;
+            self.may_use_drive(account, &gone, &news)?
+        } else {
+            let account = gosync_onedrive::sign_in_with(
+                app.ok_or(NO_APP)?,
+                &env.microsoft,
+                link,
+                &gone,
+                &typed,
+                refused,
+            )
+            .map_err(|e| e.to_string())?;
+            look_onedrive(account, env.microsoft.clone())?
+        };
+        if let Some(before) = env.load_account() {
+            let same = before.cloud() == who.cloud();
+            if !same || before.email != who.email {
+                let of = |w: &SignedIn| {
+                    if same {
+                        w.email.clone()
+                    } else {
+                        format!("{} ({})", w.email, w.cloud().name())
+                    }
+                };
+                return Err(format!(
+                    "you signed in as {}, but the synced folder belongs to \
+                        {}. To change accounts, sign out first",
+                    of(&who),
+                    of(&before)
+                ));
+            }
+        }
+        // What was chosen for one drive never counts for another, above all not
+        // the folder.
+        let mut s = env.load_settings();
+        if s.cloud != who.cloud() {
+            s = s.without_account();
+            s.cloud = who.cloud();
+            s.folder = env.folder_for(s.cloud);
+            env.save_settings(&s)
+                .map_err(|e| format!("the settings could not be saved: {e}"))?
         }
         env.save_account(&who)
             .map_err(|e| format!("the sign-in could not be saved: {e}"))?;
@@ -252,22 +302,29 @@ impl Daemon {
             let mut st = self.state();
             // Nobody could get the files then that are only on Drive.
             if crate::demand::is_moved(&st.saved.folder) {
-                return Err("some files may be on Drive only. Please switch \
-                    files on demand off first: gosync on-demand off"
-                    .into());
+                return Err(who.cloud().say(
+                    "some files may be on Drive only. Please switch files on \
+                        demand off first: gosync on-demand off",
+                ));
             }
             set(None);
             st.worker = None;
             st.turn += 1;
             st.saved = st.saved.clone().without_account();
             env.save_settings(&st.saved).map_err(|e| e.to_string())?;
-            env.forget(&who.email);
+            env.forget(&who);
         }
         self.bell.ring();
-        gosync_google::auth::sign_out(&who.account, &env.google);
+        // Microsoft has no such request for apps. The token is deleted here, and
+        // ends by itself when nobody uses it.
+        if let Access::Google(a) = &who.account {
+            gosync_google::auth::sign_out(a, &env.google);
+        }
         Ok(json!("Signed out. The synced files stay on this computer."))
     }
 }
+
+const NO_APP: &str = "this copy of GoSync was built without OneDrive";
 
 const NO_KEY: &str =
     "GoSync needs a key from Google first. Make one of the type \"Desktop \
@@ -393,7 +450,9 @@ impl Daemon {
                     .take(new)
                     .rev()
                     .filter_map(|e| describe(&e.what))
-                    .map(|(_, what, path)| format!("{what}: {path}")),
+                    .map(|(_, what, path)| {
+                        format!("{}: {path}", v.cloud.say(what))
+                    }),
             );
             h.logged = v.logged;
             let state = match v.phase {

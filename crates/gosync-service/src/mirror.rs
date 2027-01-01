@@ -85,6 +85,8 @@ pub struct Beside {
     pub key: Option<String>,
     /// There is a key, own or built in.
     pub can_sign_in: bool,
+    /// This copy of GoSync can also sign in with Microsoft.
+    pub can_onedrive: bool,
     pub theme: String,
     pub browser: String,
     /// How often the window was called to the front.
@@ -121,6 +123,7 @@ impl Teller {
             "signed": w.is_some(),
             "key": b.key,
             "can_sign_in": b.can_sign_in,
+            "can_onedrive": b.can_onedrive,
             "theme": b.theme,
             "browser": b.browser,
             "shows": b.shows,
@@ -131,6 +134,7 @@ impl Teller {
             let v = w.view();
             let look = v.looking.get();
             let more = json!({
+                "cloud": v.cloud,
                 "phase": v.phase,
                 "paused": paused,
                 "error": v.error,
@@ -297,6 +301,9 @@ fn apply(h: &Handle, m: &mut Map<String, Value>) {
     }
     if let Some(u) = get::<Usage>(m, "usage") {
         v.usage = u
+    }
+    if let Some(c) = get(m, "cloud") {
+        v.cloud = c
     }
     if let Some(p) = get(m, "paused") {
         h.mark_paused(p)
@@ -635,6 +642,9 @@ impl Reader {
         }
         if let Some(k) = get(m, "can_sign_in") {
             b.can_sign_in = k
+        }
+        if let Some(k) = get(m, "can_onedrive") {
+            b.can_onedrive = k
         }
         if let Some(t) = get(m, "theme") {
             b.theme = t

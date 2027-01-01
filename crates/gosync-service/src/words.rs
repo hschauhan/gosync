@@ -3,6 +3,7 @@
 
 //! Numbers, times and the state of GoSync in words, the same in every front end.
 
+use crate::cloud::Cloud;
 use crate::transfer;
 use crate::worker::{Phase, View};
 
@@ -45,8 +46,11 @@ pub fn months(n: u32) -> String {
 
 /// What to say before the first step of a pass. A quick answer from Google is
 /// not worth a new headline.
-pub fn looking(l: gosync_core::Look) -> (String, String) {
-    match l.asking.map(|t| t.elapsed().as_secs()) {
+pub fn looking(l: gosync_core::Look, cloud: Cloud) -> (String, String) {
+    let (head, more): (String, String) = match l
+        .asking
+        .map(|t| t.elapsed().as_secs())
+    {
         Some(0..=2) => (
             "Looking for changes".into(),
             "Asking Google what is new".into(),
@@ -78,7 +82,8 @@ pub fn looking(l: gosync_core::Look) -> (String, String) {
                 size(l.bytes)
             ),
         ),
-    }
+    };
+    (cloud.say(&head), cloud.say(&more))
 }
 
 /// Headline and explanation for the state we are in.
@@ -89,7 +94,7 @@ pub fn headline(v: &View) -> (String, String) {
     match v.phase {
         Phase::Syncing => match &v.progress {
             Some(s) => (transfer::title(s), s.rows[0].path.clone()),
-            None => looking(v.looking.get()),
+            None => looking(v.looking.get(), v.cloud),
         },
         Phase::Paused => (
             "Stopped".into(),
@@ -105,7 +110,7 @@ pub fn headline(v: &View) -> (String, String) {
         Phase::Stuck => ("Sync has stopped".into(), v.error.clone()),
         Phase::SignedOut => (
             "Please sign in again".into(),
-            "Google no longer accepts the old sign-in".into(),
+            v.cloud.say("Google no longer accepts the old sign-in"),
         ),
         Phase::Setup => ("Almost ready".into(), "Choose what to sync".into()),
         Phase::Idle if !v.held.is_empty() => {
@@ -120,7 +125,7 @@ pub fn headline(v: &View) -> (String, String) {
             last,
         ),
         Phase::Idle if v.not_sent > 0 => (
-            "Up to date with Drive".into(),
+            v.cloud.say("Up to date with Drive"),
             format!(
                 "{} here not sent (download only)",
                 count(v.not_sent, "change", "changes")

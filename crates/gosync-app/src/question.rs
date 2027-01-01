@@ -19,19 +19,22 @@ pub fn show(ctx: &Context, q: &Question) -> Option<bool> {
     let sum = format!("{}, {}", count(q.files, "file", "files"), size(q.bytes));
     let (title, about, yes) = if deletes {
         (
-            "Delete from Google Drive?",
-            "This deletes here and on Drive. It goes to Drive's trash, where \
-                Google keeps it for 30 days."
-                .to_string(),
+            q.cloud.say("Delete from Google Drive?"),
+            q.cloud.say(
+                "This deletes here and on Drive. It goes to Drive's trash, \
+                    where Google keeps it for 30 days.",
+            ),
             "Delete",
         )
     } else {
         (
-            "Free up space now?",
+            "Free up space now?".to_string(),
             format!(
-                "Not opened for {}. They stay on Drive, and come back when \
-                    you open them.",
-                months(q.months)
+                "Not opened for {}. {}",
+                months(q.months),
+                q.cloud.say(
+                    "They stay on Drive, and come back when you open them."
+                )
             ),
             "Free up",
         )

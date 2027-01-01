@@ -4,18 +4,23 @@
 //! What GoSync remembers between runs, and where.
 
 use crate::browser::Browser;
-use gosync_google::{About, Account, ClientKey, Endpoints};
+use crate::cloud::Cloud;
+use gosync_google::{About, ClientKey, Endpoints};
+use gosync_onedrive::AppId;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Places and services outside the app. The tests bring their own.
 #[derive(Clone)]
 pub struct Env {
     pub google: Endpoints,
+    pub microsoft: gosync_onedrive::Endpoints,
+    /// For signing in with Microsoft. None: this copy cannot do it.
+    pub app: Option<AppId>,
     /// Opens a link in the default browser.
     pub open: Arc<dyn Fn(&str) + Send + Sync>,
     /// Opens a link in one of `browsers`. False if that did not work.
@@ -38,6 +43,8 @@ impl Env {
         let home = dirs::home_dir().unwrap_or_default();
         Env {
             google: Endpoints::default(),
+            microsoft: Default::default(),
+            app: AppId::builtin(),
             open: Arc::new(|url| {
                 let _ = open::that_detached(url);
             }),
@@ -63,7 +70,24 @@ impl Env {
         }
     }
 
-    /// The sync record of one account.
+    /// The sync record of whoever is signed in. The same address can have an
+    /// account at Google and one at Microsoft.
+    pub fn record_of(&self, who: &SignedIn) -> PathBuf {
+        match who.cloud() {
+            Cloud::Google => self.record(&who.email),
+            Cloud::OneDrive => self.record(&format!("onedrive-{}", who.email)),
+        }
+    }
+
+    /// Where the files go, unless the user chooses another place.
+    pub fn folder_for(&self, cloud: Cloud) -> PathBuf {
+        match cloud {
+            Cloud::Google => self.folder.clone(),
+            _ => self.folder.with_file_name(cloud.name()),
+        }
+    }
+
+    /// The sync record of a Google account.
     pub fn record(&self, email: &str) -> PathBuf {
         let safe: String = email
             .chars()
@@ -114,6 +138,8 @@ impl Env {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// The drive that all of this belongs to.
+    pub cloud: Cloud,
     /// The synced folder.
     pub folder: PathBuf,
     /// Off: only download, never change Drive.
@@ -159,6 +185,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            cloud: Cloud::default(),
             folder: PathBuf::new(),
             two_way: false,
             every_min: 5,
@@ -185,22 +212,50 @@ pub const MONTHS: [u32; 5] = [0, 1, 3, 6, 12];
 /// More downloads than this at the same time only annoy Google.
 pub const MOST_LANES: usize = 10;
 
+/// What the files can be reached with. Older versions only knew Google, and
+/// their files look the same.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Access {
+    Google(gosync_google::Account),
+    OneDrive(gosync_onedrive::Account),
+}
+
+impl From<gosync_google::Account> for Access {
+    fn from(a: gosync_google::Account) -> Access {
+        Access::Google(a)
+    }
+}
+
+impl From<gosync_onedrive::Account> for Access {
+    fn from(a: gosync_onedrive::Account) -> Access {
+        Access::OneDrive(a)
+    }
+}
+
 /// Who is signed in. Kept apart from the settings because it gives access to
 /// the Drive.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedIn {
-    pub account: Account,
+    pub account: Access,
     pub email: String,
     pub name: String,
 }
 
 impl SignedIn {
     /// From a fresh sign-in.
-    pub fn new(account: Account, a: &About) -> SignedIn {
+    pub fn new(account: impl Into<Access>, a: &About) -> SignedIn {
         SignedIn {
-            account,
+            account: account.into(),
             email: a.email.clone(),
             name: a.name.clone(),
+        }
+    }
+
+    pub fn cloud(&self) -> Cloud {
+        match self.account {
+            Access::Google(_) => Cloud::Google,
+            Access::OneDrive(_) => Cloud::OneDrive,
         }
     }
 }
@@ -229,6 +284,12 @@ fn write(path: &Path, value: &impl Serialize) -> io::Result<()> {
     f.write_all(&serde_json::to_vec_pretty(value)?)?;
     f.sync_all()?;
     fs::rename(tmp, path)
+}
+
+/// Held while the file with the sign-in changes.
+fn one_account() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// None if the file is missing or damaged.
@@ -275,7 +336,27 @@ impl Env {
 
     /// Keeps the sign-in for the next run.
     pub fn save_account(&self, a: &SignedIn) -> io::Result<()> {
+        let _one = one_account();
         write(&self.config.join("account.json"), a)
+    }
+
+    /// Microsoft gave a new token for this account. Somebody may have signed
+    /// out in the meantime, or signed in as somebody else: then it is not
+    /// needed any more.
+    pub fn renew_account(
+        &self,
+        email: &str,
+        new: &gosync_onedrive::Account,
+    ) -> io::Result<()> {
+        let _one = one_account();
+        let Some(mut a) = self.load_account() else {
+            return Ok(());
+        };
+        if a.email != email || a.cloud() != Cloud::OneDrive {
+            return Ok(());
+        }
+        a.account = new.clone().into();
+        write(&self.config.join("account.json"), &a)
     }
 
     /// The user's own app key, if they brought one.
@@ -289,11 +370,87 @@ impl Env {
     }
 
     /// Forgets the account and its record. The synced files stay.
-    pub fn forget(&self, email: &str) {
+    pub fn forget(&self, who: &SignedIn) {
+        let _one = one_account();
         let _ = fs::remove_file(self.config.join("account.json"));
-        let db = self.record(email);
+        let db = self.record_of(who);
         for end in ["", "-wal", "-shm"] {
             let _ = fs::remove_file(format!("{}{end}", db.display()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(dir: &Path) -> Env {
+        Env {
+            config: dir.join("config"),
+            data: dir.join("data"),
+            folder: dir.join("Google Drive"),
+            ..Env::real()
+        }
+    }
+
+    fn microsoft(token: &str) -> gosync_onedrive::Account {
+        gosync_onedrive::Account {
+            app: AppId("x".into()),
+            refresh_token: token.into(),
+        }
+    }
+
+    /// As alpha.4 wrote it.
+    #[test]
+    fn a_sign_in_from_an_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(dir.path());
+        fs::create_dir_all(&e.config).unwrap();
+        fs::write(
+            e.config.join("account.json"),
+            r#"{"account": {"key": {"id": "x", "secret": "y"},
+                "refresh_token": "z"}, "email": "a@b", "name": "John Doe"}"#,
+        )
+        .unwrap();
+        let who = e.load_account().unwrap();
+        assert_eq!(who.cloud(), Cloud::Google);
+        assert_eq!(e.record_of(&who), e.data.join("a@b.db"));
+    }
+
+    /// One address, two accounts: nothing of one is used for the other.
+    #[test]
+    fn google_and_microsoft_have_their_own_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(dir.path());
+        let who = SignedIn {
+            account: microsoft("1").into(),
+            email: "a@b".into(),
+            name: String::new(),
+        };
+        assert_ne!(e.record_of(&who), e.record("a@b"));
+        assert_ne!(e.folder_for(Cloud::OneDrive), e.folder);
+    }
+
+    #[test]
+    fn a_late_token_brings_no_sign_in_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = env(dir.path());
+        let who = SignedIn {
+            account: microsoft("1").into(),
+            email: "a@b".into(),
+            name: String::new(),
+        };
+        let token = || match e.load_account()?.account {
+            Access::OneDrive(a) => Some(a.refresh_token),
+            _ => None,
+        };
+        e.save_account(&who).unwrap();
+        e.renew_account("a@b", &microsoft("2")).unwrap();
+        assert_eq!(token().as_deref(), Some("2"));
+        e.renew_account("c@d", &microsoft("3")).unwrap();
+        assert_eq!(token().as_deref(), Some("2"));
+        e.forget(&who);
+        e.renew_account("a@b", &microsoft("4")).unwrap();
+        assert!(token().is_none());
     }
 }

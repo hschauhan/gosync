@@ -4,7 +4,7 @@
 //! The tray icon. Linux and FreeBSD use the desktop's D-Bus tray; Windows and
 //! macOS their own.
 
-use crate::art::Cloud;
+use crate::art::Logo;
 use gosync_service::worker::Phase;
 use std::sync::Arc;
 
@@ -58,7 +58,7 @@ mod imp {
 
     /// The icon as the desktop asks for it.
     struct Item {
-        cloud: Cloud,
+        cloud: Logo,
         look: Look,
         on: OnEvent,
     }
@@ -126,7 +126,7 @@ mod imp {
         /// the panel is ready.
         pub fn new(look: Look, on: OnEvent, early: bool) -> Option<Tray> {
             Item {
-                cloud: Cloud::tray(),
+                cloud: Logo::tray(),
                 look,
                 on,
             }
@@ -154,7 +154,7 @@ mod imp {
     pub struct Tray {
         icon: TrayIcon,
         pause: Option<MenuItem>,
-        cloud: Cloud,
+        cloud: Logo,
     }
 
     impl Tray {
@@ -182,7 +182,7 @@ mod imp {
             let t = Tray {
                 icon,
                 pause,
-                cloud: Cloud::tray(),
+                cloud: Logo::tray(),
             };
             t.set(&look);
             Some(t)

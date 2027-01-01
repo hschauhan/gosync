@@ -1785,6 +1785,7 @@ dependencies = [
  "gosync-core",
  "gosync-folder",
  "gosync-google",
+ "gosync-onedrive",
  "libc",
  "open",
  "serde",

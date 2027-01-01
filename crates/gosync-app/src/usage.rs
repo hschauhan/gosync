@@ -8,6 +8,7 @@ use crate::theme::*;
 use crate::ui::size;
 use eframe::egui::*;
 use gosync_google::About;
+use gosync_service::cloud::Cloud;
 pub use gosync_service::usage::*;
 
 /// The groups, in the order of the bar.
@@ -23,7 +24,7 @@ const OUTSIDE: &str = "Outside Drive";
 const ELSEWHERE: Color32 = Color32::from_rgb(0x8A, 0x93, 0x9E);
 
 /// The bar with its legend.
-pub fn storage_card(ui: &mut Ui, about: &About, usage: &Usage) {
+pub fn storage_card(ui: &mut Ui, about: &About, usage: &Usage, cloud: Cloud) {
     let p = pal(ui);
     let files = usage.files();
     let used = about.used.max(files);
@@ -38,7 +39,7 @@ pub fn storage_card(ui: &mut Ui, about: &About, usage: &Usage) {
     parts.retain(|x| x.2 > 0);
     card(ui, |ui| {
         ui.horizontal(|ui| {
-            heading(ui, "Drive storage");
+            heading(ui, &cloud.say("Drive storage"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 match about.limit {
                     Some(limit) => dim(
@@ -90,7 +91,11 @@ pub fn storage_card(ui: &mut Ui, about: &About, usage: &Usage) {
             let share = *n as f64 * 100.0 / total as f64;
             ui.interact(seg, ui.scope_id().with(*name), Sense::hover())
                 .on_hover_ui(|ui| {
-                    ui.label(format!("{name}: {}, {share:.1}%", size(*n)));
+                    let name_there = cloud.say(name);
+                    ui.label(format!(
+                        "{name_there}: {}, {share:.1}%",
+                        size(*n)
+                    ));
                     if *name != OUTSIDE {
                         ui.label(format!(
                             "{} of it on this computer",
@@ -122,13 +127,21 @@ pub fn storage_card(ui: &mut Ui, about: &About, usage: &Usage) {
                             StrokeKind::Inside,
                         );
                         let l = ui.label(
-                            RichText::new(*name).size(13.5).color(p.text),
+                            RichText::new(cloud.say(name))
+                                .size(13.5)
+                                .color(p.text),
                         );
                         if *name == OUTSIDE {
-                            l.on_hover_text(
-                                "Mostly Google Photos and Gmail. They share \
-                                    this storage with Drive.",
-                            );
+                            l.on_hover_text(match cloud {
+                                Cloud::Google => {
+                                    "Mostly Google Photos and Gmail. They \
+                                        share this storage with Drive."
+                                }
+                                Cloud::OneDrive => {
+                                    "Notebooks of OneNote, and whatever else \
+                                        shares this storage."
+                                }
+                            });
                         }
                         ui.add(
                             Label::new(
@@ -145,9 +158,9 @@ pub fn storage_card(ui: &mut Ui, about: &About, usage: &Usage) {
             dim(
                 ui,
                 format!(
-                    "Solid: also on this computer ({}). Pale: only on Drive \
-                        ({}).",
+                    "Solid: also on this computer ({}). Pale: {} ({}).",
                     size(here),
+                    cloud.say("only on Drive"),
                     size(files - here)
                 ),
             );

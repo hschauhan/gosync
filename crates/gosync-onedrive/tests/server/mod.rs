@@ -51,6 +51,10 @@ pub struct State {
     pub resync: bool,
     /// The newest one: only this is good.
     pub refresh: String,
+    /// The older ones are good too, as with the real Microsoft.
+    pub old_tokens: bool,
+    /// Items on one page of a list. 0: very few, so that there are many pages.
+    pub page: usize,
     /// What is uploaded into the first session, before it ends: another file
     /// with that name.
     pub rival: Option<(String, String)>,
@@ -65,6 +69,7 @@ pub struct State {
 
 impl State {
     /// As if some days had passed.
+    #[allow(dead_code)] // not every test needs it
     pub fn end_uploads(&mut self) {
         self.uploads.clear()
     }
@@ -310,7 +315,10 @@ impl Server {
                         && back == f["redirect_uri"]
                 })
             }
-            _ => f["refresh_token"] == st.refresh && !st.revoked,
+            _ => {
+                (f["refresh_token"] == st.refresh || st.old_tokens)
+                    && !st.revoked
+            }
         };
         if !ok {
             return Reply::Json(400, json!({"error": "invalid_grant"}));
@@ -351,8 +359,9 @@ impl Server {
     /// Some items of a list, and where the next ones are.
     fn page(&self, st: &mut State, all: Vec<Value>, end: String) -> Reply {
         let mut all = all;
-        let rest = if all.len() > 4 {
-            all.split_off(4)
+        let most = if st.page > 0 { st.page } else { 4 };
+        let rest = if all.len() > most {
+            all.split_off(most)
         } else {
             vec![]
         };

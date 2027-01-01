@@ -3,13 +3,14 @@
 
 //! Runs the sync engine on its own thread and tells the window about it.
 
+use crate::cloud::Cloud;
 #[cfg(unix)]
 use crate::demand::{Demand, Seen, Trouble};
 #[cfg(any(test, feature = "pretend", debug_assertions))]
 use crate::demo::{self, DemoOp};
 use crate::drives::Drive;
 use crate::place::{self, Place};
-use crate::settings::{Env, Settings, SignedIn};
+use crate::settings::{Access, Env, Settings, SignedIn};
 use crate::to_send::ToSend;
 use crate::watch::Watch;
 #[cfg(any(test, feature = "pretend", debug_assertions))]
@@ -20,6 +21,7 @@ use gosync_core::{
     SyncError,
 };
 use gosync_google::{About, Google, Limits};
+use gosync_onedrive::OneDrive;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -78,6 +80,7 @@ pub struct Outcome {
 )]
 #[serde(default)]
 pub struct Question {
+    pub cloud: Cloud,
     /// Another number for each question.
     pub asked: usize,
     /// What a yes does, for `Handle::files`.
@@ -364,6 +367,8 @@ impl Default for Pace {
 /// Everything the window shows.
 #[derive(Default)]
 pub struct View {
+    /// Whose drive it is.
+    pub cloud: Cloud,
     pub phase: Phase,
     /// A pass is running, also while it is about to stop for a pause.
     running: bool,
@@ -634,22 +639,40 @@ impl Worker {
         )
     }
 
-    /// Syncs with the user's Google Drive. `paused`: only after `pause(false)`.
-    pub fn google(
+    /// Syncs with the user's own drive. `paused`: only after `pause(false)`.
+    pub fn real(
         env: &Env,
         who: &SignedIn,
         s: &Settings,
         paused: bool,
         wake: Wake,
     ) -> Worker {
-        let mut g = Google::new(who.account.clone(), env.google.clone());
-        let record = env.record(&who.email);
-        g.remember(&record.with_extension("uploads"));
+        let record = env.record_of(who);
+        let uploads = record.with_extension("uploads");
         let pace = Pace::new(s);
-        g.limits = pace.limits.clone();
-        let (halt, moved, traffic) =
-            (g.stop.clone(), g.moved.clone(), g.traffic.clone());
+        let (drive, (halt, moved, traffic)) = match &who.account {
+            Access::Google(a) => {
+                let mut g = Google::new(a.clone(), env.google.clone());
+                g.remember(&uploads);
+                g.limits = pace.limits.clone();
+                let all = (g.stop.clone(), g.moved.clone(), g.traffic.clone());
+                (Drive::Google(Box::new(g)), all)
+            }
+            Access::OneDrive(a) => {
+                let mut o = OneDrive::new(a.clone(), env.microsoft.clone());
+                o.remember(&uploads);
+                o.limits = pace.limits.clone();
+                let (env, email) = (env.clone(), who.email.clone());
+                // If it cannot be saved, the old one is good for some weeks.
+                o.renewed = Some(Arc::new(move |a| {
+                    let _ = env.renew_account(&email, a);
+                }));
+                let all = (o.stop.clone(), o.moved.clone(), o.traffic.clone());
+                (Drive::OneDrive(Box::new(o)), all)
+            }
+        };
         let view = View {
+            cloud: who.cloud(),
             moved,
             traffic,
             two_way: s.two_way,
@@ -674,7 +697,7 @@ impl Worker {
             ..Default::default()
         };
         Worker::start(
-            Drive::Google(Box::new(g)),
+            drive,
             record,
             View {
                 phase: if paused { Phase::Paused } else { view.phase },
@@ -1540,9 +1563,10 @@ impl Loop {
             }
             SyncError::Remote(RemoteError::Offline) => Phase::Offline,
             SyncError::Remote(RemoteError::Busy) => {
-                v.error = "GoSync made as many requests as Google allows for \
-                    now, and goes on in 5 minutes"
-                    .into();
+                v.error = v.cloud.say(
+                    "GoSync made as many requests as Google allows for now, \
+                        and goes on in 5 minutes",
+                );
                 Phase::Offline
             }
             SyncError::Remote(RemoteError::SignedOut) => Phase::SignedOut,
@@ -1738,7 +1762,7 @@ fn delete(
     tell: &dyn Fn(Action),
 ) -> Result<(usize, u64), String> {
     if engine.options.mode == Mode::DownloadOnly {
-        return Err("GoSync only downloads, and never changes Drive. To \
+        return Err("GoSync only downloads, and deletes nothing online. To \
             delete something there, change to both ways first."
             .into());
     }
@@ -1750,7 +1774,7 @@ fn delete(
         let all = engine.known(p).map_err(|e| e.to_string())?;
         if all.is_empty() {
             return Err(format!(
-                "\"{p}\" is not on Drive, or was not synced yet."
+                "\"{p}\" is not on the drive, or was not synced yet."
             ));
         }
         for m in all.iter().filter_map(|k| k.mark.as_ref()) {

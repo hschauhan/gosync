@@ -3,7 +3,7 @@
 
 //! Before the first sync: signing in, and the user's own key.
 
-use crate::art::Cloud;
+use crate::art::Logo;
 use crate::chooser::{Choice, Chooser};
 use crate::icons::Icon;
 use crate::theme::*;
@@ -11,6 +11,7 @@ use crate::ui::{ago, Gui};
 use eframe::egui::*;
 use gosync_google::ClientKey;
 pub use gosync_service::account::*;
+use gosync_service::cloud::Cloud;
 use gosync_service::link::Link;
 use gosync_service::worker::Cmd;
 use serde_json::json;
@@ -37,6 +38,7 @@ enum News {
 
 /// A sign-in going on in the browser. gosyncd waits for its answer.
 pub struct Signing {
+    cloud: Cloud,
     line: Arc<Line>,
     /// The link, in case no browser opened.
     url: Arc<Mutex<String>>,
@@ -220,6 +222,11 @@ impl Gui {
     /// Asks gosyncd to sign in, and opens the browser. The answer is picked up
     /// by `poll_sign_in`. Without a key, gosyncd takes the one it has.
     pub fn begin_sign_in(&mut self, key: Option<ClientKey>) {
+        self.begin_with(Cloud::Google, json!(key))
+    }
+
+    /// `how`: see `gosync_service::daemon::Daemon::login`.
+    fn begin_with(&mut self, cloud: Cloud, how: serde_json::Value) {
         self.signing = None; // an old one is given up first
         let (send, news) = channel();
         let (line, url) = (
@@ -240,7 +247,7 @@ impl Gui {
                 if l.over.load(Relaxed) {
                     return Ok(News::No(String::new()));
                 }
-                to.ask(&["login"], json!(key))?;
+                to.ask(&["login"], how)?;
                 loop {
                     let v = to.next()?;
                     if let Some(link) = v["link"].as_str() {
@@ -265,6 +272,7 @@ impl Gui {
         self.problem.clear();
         self.drive_off = None;
         self.signing = Some(Signing {
+            cloud,
             line,
             url,
             news,
@@ -313,6 +321,13 @@ impl Gui {
         true
     }
 
+    /// Whether there is a button for OneDrive.
+    fn can_onedrive(&self) -> bool {
+        self.far
+            .as_ref()
+            .is_some_and(|f| f.out().beside.can_onedrive)
+    }
+
     /// Ends a sign-in that is going on, and asks for a key.
     fn another_key(&mut self) {
         self.signing = None;
@@ -323,8 +338,10 @@ impl Gui {
     }
 
     /// Sign in with whatever key there is, or ask for one.
-    pub fn sign_in_button(&mut self) {
-        if self.can_sign_in() {
+    pub fn sign_in_button(&mut self, cloud: Cloud) {
+        if cloud == Cloud::OneDrive {
+            self.begin_with(cloud, json!({ "cloud": cloud }))
+        } else if self.can_sign_in() {
             self.begin_sign_in(None)
         } else {
             self.own_key = true
@@ -429,13 +446,21 @@ impl Gui {
         let Some(s) = &self.signing else { return false };
         let url = s.url.lock().unwrap().clone();
         let (mut stop, mut other) = (false, false);
+        // Keys are for Google only. So nobody gets to OneDrive in three steps.
+        let (cloud, own) = (s.cloud, s.cloud == Cloud::Google);
         card(ui, |ui| {
-            next_step(ui, 2, "Sign in on Google's page");
-            waiting(ui, "Waiting for you to sign in and allow Google Drive.");
+            let text = cloud.say("Sign in on Google's page");
+            if own {
+                next_step(ui, 2, &text)
+            } else {
+                heading(ui, &text)
+            }
+            let text = "Waiting for you to sign in and allow Google Drive.";
+            waiting(ui, &cloud.say(text));
             self.browser_buttons(ui, &url);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                other = ui.button("Use another key").clicked();
+                other = own && ui.button("Use another key").clicked();
                 if self.env.browsers.is_empty()
                     && ui
                         .button("Copy the link")
@@ -482,6 +507,7 @@ impl Gui {
 
     /// The very first page.
     pub fn welcome(&mut self, ui: &mut Ui) {
+        let onedrive = self.can_onedrive();
         ui.spacing_mut().item_spacing.y = 14.0;
         let (r, _) = ui.allocate_exact_size(
             vec2(ui.available_width(), 110.0),
@@ -499,7 +525,7 @@ impl Gui {
             .get_or_insert_with(|| {
                 ui.ctx().load_texture(
                     "big",
-                    Cloud::load().image(256),
+                    Logo::load().image(256),
                     TextureOptions::LINEAR,
                 )
             })
@@ -522,9 +548,13 @@ impl Gui {
                 r.right_bottom() - vec2(20.0, 12.0),
             )));
         text.label(
-            RichText::new("Your Google Drive, on this computer")
-                .font(bold(19.0))
-                .color(Color32::WHITE),
+            RichText::new(if onedrive {
+                "Your Google Drive or OneDrive, on this computer"
+            } else {
+                "Your Google Drive, on this computer"
+            })
+            .font(bold(19.0))
+            .color(Color32::WHITE),
         );
         text.label(
             RichText::new(
@@ -546,8 +576,15 @@ impl Gui {
                 if self.closing.is_some() {
                     ui.spinner();
                     dim(ui, "Finishing the last transfer");
-                } else if primary(ui, "Sign in with Google").clicked() {
-                    self.sign_in_button();
+                } else {
+                    if primary(ui, "Sign in with Google").clicked() {
+                        self.sign_in_button(Cloud::Google);
+                    }
+                    if onedrive
+                        && primary(ui, "Sign in with Microsoft").clicked()
+                    {
+                        self.sign_in_button(Cloud::OneDrive);
+                    }
                 }
                 #[cfg(any(test, debug_assertions))]
                 if ui.button("Try the demo").clicked() {

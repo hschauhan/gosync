@@ -14,28 +14,28 @@ const ICON: &[u8] = include_bytes!("../../../assets/GoSyncIcon.png");
 const TRAY: &[u8] = include_bytes!("../../../assets/GoSyncTray.png");
 
 /// The icon, as pixels.
-pub struct Cloud {
+pub struct Logo {
     /// RGBA, one byte each.
     px: Vec<u8>,
     /// Width in pixels.
     w: usize,
 }
 
-impl Cloud {
+impl Logo {
     /// Unpacks the icon that is built into the program.
-    pub fn load() -> Cloud {
-        Cloud::from(ICON)
+    pub fn load() -> Logo {
+        Logo::from(ICON)
     }
 
     /// The one for the tray.
-    pub fn tray() -> Cloud {
-        Cloud::from(TRAY)
+    pub fn tray() -> Logo {
+        Logo::from(TRAY)
     }
 
-    fn from(png: &[u8]) -> Cloud {
+    fn from(png: &[u8]) -> Logo {
         let i = eframe::icon_data::from_png_bytes(png)
             .expect("the icon is part of the program");
-        Cloud {
+        Logo {
             px: i.rgba,
             w: i.width as usize,
         }
@@ -139,13 +139,13 @@ mod tests {
     #[test]
     fn the_tray_icon_fills_its_place() {
         // How many of 16 lines have something solid in them.
-        let high = |c: Cloud| {
+        let high = |c: Logo| {
             let px = c.rgba(16);
             let lines = px.chunks_exact(16 * 4);
             let solid = |l: &&[u8]| l.chunks_exact(4).any(|p| p[3] > 128);
             lines.filter(solid).count()
         };
-        assert!(high(Cloud::load()) < 13);
-        assert!(high(Cloud::tray()) == 16);
+        assert!(high(Logo::load()) < 13);
+        assert!(high(Logo::tray()) == 16);
     }
 }

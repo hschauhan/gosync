@@ -4,6 +4,7 @@
 //! The questions of the first run, the same in every front end.
 
 use crate::account::{DELETED_HERE, DELETED_ON_DRIVE, EDITED_ON_BOTH};
+use crate::cloud::Cloud;
 use crate::words::size;
 use gosync_core::{BothChanged, OneSide, Rules};
 
@@ -248,12 +249,18 @@ pub fn fits(need: u64, free: Option<u64>) -> bool {
 }
 
 /// "12 GB to download, 200 GB free on this disk"
-pub fn room(need: u64, free: Option<u64>, on_demand: bool) -> String {
+pub fn room(
+    need: u64,
+    free: Option<u64>,
+    on_demand: bool,
+    cloud: Cloud,
+) -> String {
     let (need, free) = (size(need), free.map_or("?".into(), size));
     if on_demand {
+        let there = cloud.say("on Drive");
         format!(
-            "{need} on Drive, downloaded only when you open it. {free} free \
-                on this disk"
+            "{need} {there}, downloaded only when you open it. {free} free on \
+                this disk"
         )
     } else {
         format!("{need} to download, {free} free on this disk")

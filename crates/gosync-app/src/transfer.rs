@@ -7,13 +7,14 @@ use crate::icons::Icon;
 use crate::theme::*;
 use crate::ui::size;
 use eframe::egui::*;
+use gosync_service::cloud::Cloud;
 pub use gosync_service::transfer::*;
 use gosync_service::worker::Row;
 
 /// The first rows under "Recent activity": the files that are on their way,
 /// each with a ring around its arrow that fills up. Once done, they become
 /// ordinary rows.
-pub fn current_row(ui: &mut Ui, s: &Row, speed: Option<&Speed>) {
+pub fn current_row(ui: &mut Ui, s: &Row, speed: Option<&Speed>, cloud: Cloud) {
     let p = pal(ui);
     let (size_all, moved) = (s.size, s.moved());
     // Turns while there is nothing to measure: at the start, and while the
@@ -30,7 +31,7 @@ pub fn current_row(ui: &mut Ui, s: &Row, speed: Option<&Speed>) {
         ui,
         |ui| progress_badge(ui, s.icon, sign_colour(&p, s.icon), 34.0, part),
         &s.path,
-        what,
+        &cloud.say(what),
         true,
         |ui| {
             if size_all == 0 {

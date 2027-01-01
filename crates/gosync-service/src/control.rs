@@ -4,6 +4,7 @@
 //! Answers the front ends that come through the socket, see `link`.
 
 use crate::autostart;
+use crate::cloud::Cloud;
 use crate::daemon::{Daemon, CALM};
 use crate::emblems::Emblems;
 use crate::files;
@@ -60,6 +61,7 @@ pub struct Status {
     pub active: Vec<Transfer>,
     pub waiting_deletions: usize,
     pub problems: Vec<String>,
+    pub cloud: Cloud,
     pub account: String,
     pub folder: PathBuf,
     pub two_way: bool,
@@ -82,6 +84,7 @@ pub struct Status {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Choices {
+    pub cloud: Cloud,
     pub email: String,
     /// Chosen before. The folder stays: the record belongs to it.
     pub again: bool,
@@ -515,18 +518,19 @@ impl Control {
             ["choices"] => {
                 let v = w.view();
                 json!(Choices {
+                    cloud: v.cloud,
                     email: v.about.email.clone(),
                     again: v.ready,
                     folder: v.folder.clone(),
                     rows: v.folders.to_vec(),
                     trouble: match v.phase {
                         Phase::Paused => STOPPED.into(),
-                        Phase::Offline => "Google cannot be reached. Please \
-                            try again later"
-                            .into(),
-                        Phase::SignedOut => "Google signed you out. Please \
-                            run: gosync login"
-                            .into(),
+                        Phase::Offline => v.cloud.say(
+                            "Google cannot be reached. Please try again later",
+                        ),
+                        Phase::SignedOut => v.cloud.say(
+                            "Google signed you out. Please run: gosync login",
+                        ),
                         Phase::Stuck => v.error.clone(),
                         _ => String::new(),
                     },
@@ -599,19 +603,21 @@ impl Control {
                 w.sync_now();
                 json!("Looking for changes.")
             }
-            ["log"] => json!(w
-                .view()
-                .events
-                .iter()
-                .take(40)
-                .filter_map(|e| {
+            ["log"] => {
+                let v = w.view();
+                let line = |e: &crate::worker::Event| {
                     let (_, what, path) = describe(&e.what)?;
-                    Some(format!(
-                        "{:>16}  {what}: {path}",
-                        ago(e.at.elapsed().as_secs())
-                    ))
-                })
-                .collect::<Vec<_>>()),
+                    let what = v.cloud.say(what);
+                    let ago = ago(e.at.elapsed().as_secs());
+                    Some(format!("{ago:>16}  {what}: {path}"))
+                };
+                json!(v
+                    .events
+                    .iter()
+                    .take(40)
+                    .filter_map(line)
+                    .collect::<Vec<_>>())
+            }
             ["deletions"] => json!(w
                 .view()
                 .held
@@ -620,7 +626,7 @@ impl Control {
                     format!(
                         "{}: {}",
                         if matches!(a, gosync_core::Action::TrashLocal { .. }) {
-                            "gone from Drive"
+                            "gone from the drive"
                         } else {
                             "gone from this computer"
                         },
@@ -822,7 +828,7 @@ impl Control {
             _ => {}
         }
         if let Some(s) = &v.progress {
-            detail = summary(s, &speed)
+            detail = v.cloud.say(&summary(s, &speed))
         }
         Status {
             state: match v.phase {
@@ -855,7 +861,7 @@ impl Control {
                 .chain(&v.arriving)
                 .filter(|r| !r.path.is_empty())
                 .map(|r| Transfer {
-                    what: r.doing().into(),
+                    what: v.cloud.say(r.doing()),
                     path: r.path.clone(),
                     moved: r.moved(),
                     size: r.size,
@@ -863,6 +869,7 @@ impl Control {
                 .collect(),
             waiting_deletions: v.held.len(),
             problems: v.issues.clone(),
+            cloud: v.cloud,
             account: v.about.email.clone(),
             folder: v.folder.clone(),
             two_way: v.two_way,

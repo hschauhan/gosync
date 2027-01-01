@@ -5,6 +5,7 @@
 
 use crate::account::{free_space, read_key};
 use crate::autostart;
+use crate::cloud::Cloud;
 use crate::control::{Choices, Status};
 use crate::files::{Far, Outcome};
 use crate::link::{call, call_with, stop_old, Link};
@@ -82,9 +83,15 @@ impl Io {
 
     /// Asks until one of the choices is picked. There is no default. None: the
     /// user wants to go back.
-    fn choose<T: Copy>(&self, all: &[Choice<T>]) -> Result<Option<T>, String> {
-        let wide = all.iter().map(|c| c.1.len()).max().unwrap_or(0);
-        for (i, (_, name, about)) in all.iter().enumerate() {
+    fn choose<T: Copy>(
+        &self,
+        all: &[Choice<T>],
+        cloud: Cloud,
+    ) -> Result<Option<T>, String> {
+        let names: Vec<_> = all.iter().map(|c| cloud.say(c.1)).collect();
+        let wide = names.iter().map(String::len).max().unwrap_or(0);
+        for (i, (name, c)) in names.iter().zip(all).enumerate() {
+            let about = cloud.say(c.2);
             self.say(&format!("  {}) {name:wide$}  {about}", i + 1))
         }
         loop {
@@ -135,6 +142,7 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
         words,
         ["login"]
             | ["login", "--key", _]
+            | ["login", "--onedrive"]
             | ["setup" | "logout" | "start" | "stop" | "pause" | "resume"]
             | ["sync" | "log" | "autostart" | "limit" | "deletions", ..]
             | ["folders" | "status" | "on-demand", ..]
@@ -153,8 +161,14 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
         ["--headless", "--demo"] | ["--demo", "--headless"] => {
             stay(env, io, true)
         }
-        ["login"] => login(env, io, None),
-        ["login", "--key", key] => login(env, io, Some(key)),
+        ["login"] => login(env, io, Value::Null),
+        ["login", "--onedrive"] => {
+            login(env, io, json!({"cloud": Cloud::OneDrive}))
+        }
+        // The file is looked for here: gosyncd is in another folder.
+        ["login", "--key", key] => {
+            read_key(key).and_then(|k| login(env, io, json!(k)))
+        }
         ["quit"] => quit(env, io),
         ["setup"] => setup(env, io),
         ["status"] => return status(env, io),
@@ -189,8 +203,8 @@ fn run(words: &[&str], env: &Env, io: &Io) -> i32 {
                 Err(e) => Err(e),
             }
         }
-        ["delete", ..] => Err("this deletes on Google Drive too, so please \
-            say it: gosync delete --remote PATH\nOnly to make room on this \
+        ["delete", ..] => Err("this deletes online too, so please say it: \
+            gosync delete --remote PATH\nOnly to make room on this \
             computer: gosync free PATH"
             .into()),
         ["keep", "--off", paths @ ..] => {
@@ -450,12 +464,14 @@ fn show(s: &Status, io: &Io) -> i32 {
     }
     match (s.drive_used, s.drive_limit) {
         (Some(used), Some(limit)) => io.say(&format!(
-            "Drive storage: {} of {} used",
+            "{}: {} of {} used",
+            s.cloud.say("Drive storage"),
             size(used),
             size(limit)
         )),
         (Some(used), None) => {
-            io.say(&format!("Drive storage: {} used", size(used)))
+            let what = s.cloud.say("Drive storage");
+            io.say(&format!("{what}: {} used", size(used)))
         }
         _ => {}
     }
@@ -555,12 +571,11 @@ pub fn end(env: &Env) -> Result<(), String> {
 }
 
 /// `gosync login`: signs in with a browser that may be on another computer.
-fn login(env: &Env, io: &Io, key: Option<&str>) -> Result<(), String> {
-    // The file is looked for here: gosyncd is in another folder.
-    let key = key.map(read_key).transpose()?;
+/// `how`: see `Daemon::login`.
+fn login(env: &Env, io: &Io, how: Value) -> Result<(), String> {
     let lost = |e: io::Error| unreachable(&e);
     let mut l = Link::open(env).map_err(lost)?;
-    l.ask(&["login"], json!(key)).map_err(lost)?;
+    l.ask(&["login"], how).map_err(lost)?;
     let mut to = l.patient().map_err(lost)?;
     // The news come in on a thread, while this one passes on what the user
     // types.
@@ -658,6 +673,7 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
             large Drive.\n",
     ));
     let Choices {
+        cloud,
         again,
         folder,
         rows,
@@ -686,12 +702,12 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
             "\nStep {} of {}: {}",
             at + 1,
             steps.len(),
-            step.question()
+            cloud.say(step.question())
         ));
         let answered = match step {
-            Step::Way => io.choose(WAYS)?.map(|v| a.two_way = Some(v)),
+            Step::Way => io.choose(WAYS, cloud)?.map(|v| a.two_way = Some(v)),
             Step::Files => {
-                let answer = io.choose(FILES)?;
+                let answer = io.choose(FILES, cloud)?;
                 if answer == Some(true) {
                     if let Err(why) = crate::worker::can_show() {
                         io.say(&format!("\n{why}"));
@@ -705,21 +721,24 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
             }
             Step::Place => {
                 let two_way = a.two_way == Some(true);
-                ask_place(env, io, &s.folder, two_way, email)?.map(|p| {
+                ask_place(env, io, &s.folder, two_way, email, cloud)?.map(|p| {
                     a.taken = p.taken;
                     a.keep = p.taken.then_some(two_way);
                     s.folder = p.folder.clone();
                     place = p
                 })
             }
-            Step::Edited => {
-                io.choose(&questions::edited())?.map(|v| a.edited = Some(v))
-            }
+            Step::Edited => io
+                .choose(&questions::edited(), cloud)?
+                .map(|v| a.edited = Some(v)),
             Step::DeletedHere => io
-                .choose(&questions::deleted_here())?
+                .choose(&questions::deleted_here(), cloud)?
                 .map(|v| a.deleted_here = Some(v)),
             Step::DeletedOnDrive => io
-                .choose(&questions::deleted_on_drive(a.two_way == Some(true)))?
+                .choose(
+                    &questions::deleted_on_drive(a.two_way == Some(true)),
+                    cloud,
+                )?
                 .map(|v| a.deleted_on_drive = Some(v)),
             Step::Summary => {
                 steps.pop(); // the summary itself
@@ -733,12 +752,16 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
                             place.number()
                         ),
                         Step::Place => s.folder.display().to_string(),
-                        other => a.told(*other),
+                        other => cloud.say(&a.told(*other)),
                     };
-                    io.say(&format!("  {}) {:18} {text}", n + 1, q.short()))
+                    io.say(&format!(
+                        "  {}) {:20} {text}",
+                        n + 1,
+                        cloud.say(q.short())
+                    ))
                 }
                 let (need, free) = (chosen.total(), free_space(&s.folder));
-                io.say(&questions::room(need, free, a.demand()));
+                io.say(&questions::room(need, free, a.demand(), cloud));
                 // Better to say it now than to stop half way.
                 let fits = again || a.demand() || questions::fits(need, free);
                 if !fits {
@@ -776,7 +799,7 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
     if let Some(e) = v["error"].as_str() {
         return Err(e.into());
     }
-    let two_way = ask_to_send(env, io, &v["to_send"])?;
+    let two_way = ask_to_send(env, io, &v["to_send"], cloud)?;
     if !two_way {
         io.say("Nothing is sent. It stays with \"Download only\".")
     }
@@ -792,7 +815,12 @@ fn setup(env: &Env, io: &Io) -> Result<(), String> {
 }
 
 /// Shows what would be sent, and asks. False: the user does not want that.
-fn ask_to_send(env: &Env, io: &Io, v: &Value) -> Result<bool, String> {
+fn ask_to_send(
+    env: &Env,
+    io: &Io,
+    v: &Value,
+    cloud: Cloud,
+) -> Result<bool, String> {
     let mut v = v.clone();
     while !v.is_null() {
         let q: ToSend = serde_json::from_value(v).map_err(|e| e.to_string())?;
@@ -808,13 +836,15 @@ fn ask_to_send(env: &Env, io: &Io, v: &Value) -> Result<bool, String> {
         });
         for l in &q.lines {
             let deep = if l.what.is_some() { "  " } else { "      " };
-            io.say(format!("{deep}{:24} {}", l.text, l.note).trim_end())
+            let (text, note) = (cloud.say(&l.text), cloud.say(&l.note));
+            io.say(format!("{deep}{text:24} {note}").trim_end())
         }
         let yes = loop {
-            let text = "Send them to Drive now? [y/N, or \"show\"]\n> ";
+            let text =
+                cloud.say("Send them to Drive now? [y/N, or \"show\"]\n> ");
             // Whoever just presses Enter sends nothing. The same without an
             // answer at all.
-            let answer = io.ask(text).unwrap_or_default().to_lowercase();
+            let answer = io.ask(&text).unwrap_or_default().to_lowercase();
             if answer == "show" {
                 for (what, path) in &q.paths {
                     io.say(&format!("  {what}: {path}"))
@@ -846,10 +876,11 @@ fn ask_to_delete(env: &Env, io: &Io, paths: &[&str]) -> Result<bool, String> {
         io.say(&format!("  {n}"))
     }
     let text = format!(
-        "Delete this here and on Google Drive, {} ({})? It goes to Drive's \
-            trash. [y/N]\n> ",
+        "{}, {} ({})? {} [y/N]\n> ",
+        q.cloud.say("Delete this here and on Google Drive"),
         count(q.files, "file", "files"),
-        size(q.bytes)
+        size(q.bytes),
+        q.cloud.say("It goes to Drive's trash.")
     );
     let answer = io.ask(&text).unwrap_or_default().to_lowercase();
     Ok(matches!(answer.as_str(), "y" | "yes"))
@@ -940,6 +971,7 @@ fn ask_place(
     now: &Path,
     two_way: bool,
     email: &str,
+    cloud: Cloud,
 ) -> Result<Option<Place>, String> {
     let mut usual = now.to_path_buf();
     loop {
@@ -975,7 +1007,7 @@ fn ask_place(
                 files and sync them\n  2) Use another folder  {}, or type one",
             to.display(),
             p.holds(),
-            meaning(two_way, email),
+            meaning(two_way, email, cloud),
             p.other.display()
         ));
         // Enter chooses nothing: neither answer is harmless for everybody.
@@ -1001,6 +1033,7 @@ mod tests {
     use super::*;
     use crate::control::Transfer;
     use crate::server::{pairs, Server};
+    use crate::server_onedrive as microsoft;
     use crate::worker::Row;
     use gosync_core::Action;
     use std::sync::mpsc::Sender;
@@ -1250,6 +1283,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = Env {
             google: s.endpoints(),
+            microsoft: Default::default(),
+            app: None,
             open: Arc::new(|_| panic!("there is no browser here")),
             open_in: Arc::new(|_, _| panic!("there is no browser here")),
             browsers: vec![],
@@ -1333,6 +1368,149 @@ mod tests {
         );
     }
 
+    /// The same with OneDrive, from the sign-in to the sign-out. Google is not
+    /// mentioned anywhere.
+    #[test]
+    fn everything_with_onedrive() {
+        let s = microsoft::Server::start();
+        s.state.lock().unwrap().token_uses = 10;
+        {
+            let mut d = s.drive.d();
+            let a = d.mkdir("root", "Keep");
+            for i in 0..15 {
+                d.add(&a, &format!("a{i}.txt"), &format!("aaa{i}"));
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            google: gosync_google::Endpoints {
+                token: "http://127.0.0.1:1/nobody".into(),
+                ..Default::default()
+            },
+            microsoft: s.endpoints(),
+            app: Some(gosync_onedrive::AppId("x".into())),
+            open: Arc::new(|_| panic!("there is no browser here")),
+            open_in: Arc::new(|_, _| panic!("there is no browser here")),
+            browsers: vec![],
+            config: dir.path().join("config"),
+            data: dir.path().join("data"),
+            folder: dir.path().join("Google Drive"),
+            downloads: None,
+        };
+        // The user's files for Google, from before.
+        std::fs::create_dir(&env.folder).unwrap();
+        std::fs::write(env.folder.join("old.txt"), "old").unwrap();
+        let top = dir.path().join("OneDrive");
+        let said = Mutex::new(String::new());
+        let go = |words: &[&str], typed: &[&str]| {
+            let (code, text) = go(&env, words, typed);
+            *said.lock().unwrap() += &text;
+            (code, text)
+        };
+        let run = |act: &(dyn Fn(&Paper) + Sync)| {
+            std::thread::scope(|t| {
+                let (_keep, paper, io) = io();
+                let e = &env;
+                let run = t.spawn(move || super::run(&["--headless"], e, &io));
+                let _end = Stop(e);
+                paper.wait("GoSync is running");
+                act(&paper);
+                assert_eq!(go(&["quit"], &[]).0, 0);
+                assert_eq!(run.join().unwrap(), 0);
+                *said.lock().unwrap() += &paper.text()
+            })
+        };
+        let tree = || s.drive.d().tree();
+        let sign_in = |words: &[&str]| {
+            std::thread::scope(|t| {
+                let (send, paper, io) = io();
+                let e = &env;
+                let run = t.spawn(move || super::run(words, e, &io));
+                let text = paper.wait("press Enter.");
+                let link = text.lines().find(|l| l.contains("/consent?"));
+                let q = pairs(link.unwrap().split_once('?').unwrap().1);
+                s.code("good", &q["code_challenge"], &q["redirect_uri"]);
+                let (back, state) = (&q["redirect_uri"], &q["state"]);
+                send.send(format!("{back}/?code=good&state={state}"))
+                    .unwrap();
+                assert_eq!(run.join().unwrap(), 0, "{}", paper.text());
+                assert!(paper.text().contains("Signed in as john@example.org"))
+            })
+        };
+        run(&|paper| {
+            sign_in(&["login", "--onedrive"]);
+            // Both ways, everything here, all folders, the usual place.
+            let typed = ["1", "2", "all", "", "1", "1", "1", "save"];
+            let (code, text) = go(&["setup"], &typed);
+            assert!(code == 0 && text.contains("OneDrive"), "{text}");
+            paper.wait("Everything is up to date");
+            assert_eq!(
+                std::fs::read(top.join("Keep/a7.txt")).unwrap(),
+                b"aaa7"
+            );
+            std::fs::write(top.join("new.txt"), "new").unwrap();
+            until("the new file there", || tree().contains_key("new.txt"));
+            std::fs::remove_file(top.join("Keep/a3.txt")).unwrap();
+            until("the deletion", || !tree().contains_key("Keep/a3.txt"));
+            assert_eq!(s.drive.d().trashed(), 1);
+            assert!(go(&["status"], &[]).1.contains("OneDrive storage: "));
+            until("the log", || {
+                go(&["log"], &[])
+                    .1
+                    .contains("Moved to OneDrive's recycle bin")
+            });
+        });
+        // Each token was good for one time. So this only works if the newest
+        // one was saved.
+        assert_eq!(env.load_account().unwrap().cloud(), Cloud::OneDrive);
+        let on_drive = top.join("Keep/a1.txt").display().to_string();
+        run(&|paper| {
+            paper.wait("Everything is up to date");
+            let (code, text) = go(&["on-demand", "on"], &[]);
+            assert!(
+                code == 0 && text.contains("nothing on OneDrive"),
+                "{text}"
+            );
+            until("it is idle", || {
+                go(&["status"], &[]).1.contains("up to date")
+            });
+            let (code, text) = go(&["free", &on_drive], &[]);
+            assert!(code == 0 && text.contains("on OneDrive only"), "{text}");
+            let real = crate::demand::hidden(&top).join("Keep/a1.txt");
+            let mark = gosync_core::local::Mark::read(&real);
+            assert_eq!(mark.unwrap().size, 4);
+            let (code, text) = go(&["fetch", &on_drive], &[]);
+            assert_eq!(code, 0, "{text}");
+            assert_eq!(std::fs::read(&real).unwrap(), b"aaa1");
+            let (code, text) = go(&["delete", "--remote", &on_drive], &["y"]);
+            assert!(
+                code == 0
+                    && text.contains("here and on OneDrive")
+                    && text.contains("OneDrive's recycle bin for 30 days"),
+                "{text}"
+            );
+            assert!(!tree().contains_key("Keep/a1.txt"));
+            // Microsoft ends the sign-in. The next one is there too.
+            s.state.lock().unwrap().revoked = true;
+            until("it says so", || {
+                let _ = go(&["sync"], &[]);
+                go(&["status"], &[]).1.contains("sign in again")
+            });
+            s.state.lock().unwrap().revoked = false;
+            sign_in(&["login"]);
+            paper.wait("Everything is up to date");
+        });
+        let said = said.into_inner().unwrap();
+        for word in ["Google", "on Drive", "Drive's trash", "refresh-"] {
+            let line = said.lines().find(|l| l.contains(word));
+            assert_eq!(line, None, "{word}")
+        }
+        let old = std::fs::read(env.folder.join("old.txt")).unwrap();
+        assert_eq!(old, b"old");
+        assert_eq!(std::fs::read_dir(&env.folder).unwrap().count(), 1);
+        assert!(!tree().contains_key("old.txt"));
+    }
+
     /// Files on demand, with the commands. Nothing is shown here, so the files
     /// are looked at where they really are.
     fn on_demand(s: &Server, env: &Env) {
@@ -1399,7 +1577,7 @@ mod tests {
         for (bad, why) in [
             (dir_beside(env), "is not in"),
             (env.folder.join("nope"), "not synced yet"),
-            (env.folder.join(".gosync"), "is not on Drive"),
+            (env.folder.join(".gosync"), "is not synced"),
         ] {
             let (code, text) = go(&["fetch", bad.to_str().unwrap()]);
             assert!(code == 1 && text.contains(why), "{text}");
