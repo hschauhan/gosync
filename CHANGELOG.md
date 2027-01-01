@@ -18,6 +18,9 @@ Two things about each release: what's new, and what's fixed.
   "Free up space", or when you opened their folder.
 - **Folders show the cloud again** if they contain an empty file, or if there
   are more than 20,000 files (#109). Only the icon was missing.
+- **Folders get their new icon by themselves** on Linux (#117), without F5.
+- **Dolphin of KDE 5** shows the clouds and has the menu too (#118), for example
+  on Zorin OS 18 and Ubuntu 24.04.
 - **The icon in the tray is larger** (#112), with bolder arrows.
 
 ## 1.0.0-alpha.4 (2026-12-31)
