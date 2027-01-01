@@ -104,7 +104,9 @@ impl Source for Content {
 
     fn safe(&self, mark: &Mark) -> io::Result<bool> {
         self.ask(|d| match d.get(&mark.id) {
-            Ok(f) => Ok(!f.trashed && f.md5.as_ref() == Some(&mark.md5)),
+            Ok(f) => {
+                Ok(!f.trashed && f.has_version(&mark.md5, mark.modified_ms))
+            }
             Err(RemoteError::NotFound) => Ok(false),
             Err(e) => Err(e),
         })

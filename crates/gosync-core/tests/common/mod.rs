@@ -58,6 +58,8 @@ impl World {
             drive: Fake::default(),
             dir: tempfile::tempdir().unwrap(),
         };
+        // All tests run a second time from onedrive.rs.
+        w.drive.d().like_onedrive = module_path!().starts_with("onedrive");
         fs::create_dir(w.folder()).unwrap();
         w
     }

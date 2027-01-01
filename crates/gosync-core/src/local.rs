@@ -3,11 +3,11 @@
 
 //! Reading the local folder.
 
-use crate::store::Base;
-use md5::{Digest, Md5};
+use crate::store::{Base, BaseEntry};
+use crate::sum::{self, SumKind, Sums};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, Metadata};
-use std::io::{self, Read};
+use std::fs::{self, Metadata};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -28,6 +28,9 @@ const IGNORED: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
 pub struct LocalEntry {
     pub is_dir: bool,
     pub md5: String,
+    /// A second checksum, if the first is a weak one, see `sum`. Empty: not
+    /// needed, or not known.
+    pub strong: String,
     pub size: u64,
     pub mtime_ns: i64,
     /// When size and time were read.
@@ -69,13 +72,9 @@ impl Mark {
             size: parts.next()?.parse().ok()?,
             modified_ms: parts.next()?.parse().ok()?,
         };
-        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
         // Only what `text` would write, to the last letter.
-        (mark.text() == text
-            && !mark.id.is_empty()
-            && mark.md5.len() == 32
-            && mark.md5.bytes().all(hex))
-        .then_some(mark)
+        (mark.text() == text && !mark.id.is_empty() && sum::is_sum(&mark.md5))
+            .then_some(mark)
     }
 
     /// The mark at this path, if there is one.
@@ -99,6 +98,7 @@ impl Mark {
         LocalEntry {
             is_dir: false,
             md5: self.md5.clone(),
+            strong: String::new(),
             size: self.size,
             mtime_ns: self.modified_ms.saturating_mul(1_000_000),
             checked_ns: 0,
@@ -215,40 +215,6 @@ pub fn full(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
     p.extend(rel.split('/').filter(|s| !s.is_empty()));
     p
-}
-
-/// The checksum of what is in memory.
-pub fn hash(data: &[u8]) -> String {
-    let all = Md5::digest(data);
-    all.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Reads in small pieces, so that large files need no more memory than small
-/// ones.
-pub fn hash_file(path: &Path) -> io::Result<String> {
-    hash_told(path, |_| {})
-}
-
-/// The same, and `tell` hears about every piece that was read.
-fn hash_told(path: &Path, tell: impl Fn(u64)) -> io::Result<String> {
-    let mut f = File::open(path)?;
-    let mut h = Md5::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        match f.read(&mut buf)? {
-            0 => {
-                return Ok(h
-                    .finalize()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect())
-            }
-            n => {
-                h.update(&buf[..n]);
-                tell(n as u64)
-            }
-        }
-    }
 }
 
 /// What a pass is busy with before its first step, for whoever wants to show
@@ -402,10 +368,11 @@ pub fn scan(
     cache: &mut HashCache,
     looking: &Looking,
     calm: i64,
+    kind: SumKind,
 ) -> io::Result<Local> {
     let mut out = Local::default();
     let own = own_disk(root)?;
-    walk(root, "", own, base, cache, looking, calm, &mut out)?;
+    walk(root, "", own, base, cache, looking, calm, kind, &mut out)?;
     cache.retain(|p, _| out.entries.contains_key(p));
     Ok(out)
 }
@@ -419,6 +386,7 @@ fn walk(
     cache: &mut HashCache,
     looking: &Looking,
     calm: i64,
+    kind: SumKind,
     out: &mut Local,
 ) -> io::Result<()> {
     for item in fs::read_dir(full(root, rel))? {
@@ -454,6 +422,7 @@ fn walk(
                 LocalEntry {
                     is_dir: true,
                     md5: String::new(),
+                    strong: String::new(),
                     size: 0,
                     mtime_ns: 0,
                     checked_ns,
@@ -461,7 +430,7 @@ fn walk(
                 },
             );
             if let Err(e) =
-                walk(root, &path, own, base, cache, looking, calm, out)
+                walk(root, &path, own, base, cache, looking, calm, kind, out)
             {
                 out.unreadable.insert(path, e.to_string());
             }
@@ -475,46 +444,69 @@ fn walk(
             let settled = |s: u64, m: i64, c: i64| {
                 s == size && m == mtime && mtime < c - FRESH_NS && touched <= c
             };
+            let old = base.by_path.get(&path).filter(|b| !b.is_dir);
             // The checksum, if there is no need to read the file.
-            let known = match base.by_path.get(&path) {
-                Some(b)
-                    if !b.is_dir
-                        && settled(b.size, b.mtime_ns, b.checked_ns) =>
-                {
-                    Some((b.md5.clone(), b.checked_ns))
-                }
-                _ => cache
-                    .get(&path)
-                    .filter(|c| settled(c.size, c.mtime_ns, c.checked_ns))
-                    .map(|c| (c.md5.clone(), c.checked_ns)),
-            };
-            let (md5, checked_ns) = match known {
+            if let Some(b) =
+                old.filter(|b| settled(b.size, b.mtime_ns, b.checked_ns))
+            {
+                let e = LocalEntry {
+                    is_dir: false,
+                    md5: b.md5.clone(),
+                    strong: b.strong.clone(),
+                    size,
+                    mtime_ns: mtime,
+                    checked_ns: b.checked_ns,
+                    away: None,
+                };
+                out.entries.insert(path, e);
+                continue;
+            }
+            let known = cache
+                .get(&path)
+                .filter(|c| settled(c.size, c.mtime_ns, c.checked_ns))
+                .map(|c| {
+                    let sums = Sums {
+                        sum: c.md5.clone(),
+                        strong: c.strong.clone(),
+                    };
+                    (sums, c.checked_ns)
+                });
+            let (sums, checked_ns) = match known {
                 Some(k) => k,
                 None if is_fresh(mtime, checked_ns, calm) => {
                     out.writing.insert(path);
                     continue;
                 }
-                None => match hash_told(&item.path(), |n| looking.add(0, n)) {
-                    Ok(h) => {
-                        looking.add(1, 0);
-                        (h, checked_ns)
+                None => {
+                    let tell = |n| looking.add(0, n);
+                    match sum::of_file(&item.path(), kind, tell) {
+                        Ok(h) => {
+                            looking.add(1, 0);
+                            (h, checked_ns)
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            continue
+                        }
+                        Err(e) => {
+                            out.unreadable.insert(path, e.to_string());
+                            continue;
+                        }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => {
-                        out.unreadable.insert(path, e.to_string());
-                        continue;
-                    }
-                },
+                }
             };
-            let e = LocalEntry {
+            let mut e = LocalEntry {
                 is_dir: false,
-                md5,
+                md5: sums.sum,
+                strong: sums.strong,
                 size,
                 mtime_ns: mtime,
                 checked_ns,
                 away: None,
             };
             cache.insert(path.clone(), e.clone());
+            if let Some(b) = old {
+                e.md5 = version(&e, b)
+            }
             out.entries.insert(path, e);
         } else if let Some(mark) = Mark::read(&item.path()) {
             out.entries.insert(path, mark.entry());
@@ -524,6 +516,25 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// The checksum of a file that was read, as the planner has to see it. If it is
+/// a weak one and the same as before, only the strong one can tell whether the
+/// content is. In doubt it counts as edited: to send a file once more does no
+/// harm, but an edit that nobody notices does.
+fn version(e: &LocalEntry, old: &BaseEntry) -> String {
+    if e.strong.is_empty() || e.size != old.size || !sum::same(&e.md5, &old.md5)
+    {
+        e.md5.clone()
+    } else if e.strong == old.strong
+        // Opened with files on demand: that checks the content and sets the
+        // date, and an edit changes it.
+        || old.strong.is_empty() && e.mtime_ns == old.mtime_ns
+    {
+        old.md5.clone()
+    } else {
+        format!("{}~{}", e.md5, e.strong)
+    }
 }
 
 /// "docs" and "a.txt" make "docs/a.txt". The top folder is "".
@@ -591,7 +602,7 @@ mod tests {
         fs::write(dir.path().join("a/one"), vec![1; 600_000]).unwrap();
         fs::write(dir.path().join("two"), b"12345").unwrap();
         for p in ["a/one", "two"] {
-            File::options()
+            fs::File::options()
                 .write(true)
                 .open(dir.path().join(p))
                 .unwrap()
@@ -605,12 +616,28 @@ mod tests {
         looking.ask();
         assert!(looking.get().asking.is_some());
         looking.read();
-        scan(dir.path(), &Base::default(), &mut cache, &looking, 0).unwrap();
+        scan(
+            dir.path(),
+            &Base::default(),
+            &mut cache,
+            &looking,
+            0,
+            SumKind::Md5,
+        )
+        .unwrap();
         let l = looking.get();
         assert!(l.asking.is_none());
         assert_eq!((l.files, l.bytes), (2, 600_005));
         looking.read();
-        scan(dir.path(), &Base::default(), &mut cache, &looking, 0).unwrap();
+        scan(
+            dir.path(),
+            &Base::default(),
+            &mut cache,
+            &looking,
+            0,
+            SumKind::Md5,
+        )
+        .unwrap();
         assert_eq!(
             (looking.get().files, looking.get().bytes),
             (0, 0),

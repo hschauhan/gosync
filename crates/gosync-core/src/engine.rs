@@ -10,6 +10,7 @@ use crate::local::{
 use crate::plan::{plan, Action, NameRules, Picks, RemoteView, Rules};
 use crate::remote::{Remote, RemoteError, RemoteFile, Transfer};
 use crate::store::{self, Base, BaseEntry, Store};
+use crate::sum::{self, SumKind, Sums};
 use crate::turn::Turn;
 use crate::unsent::{Paper, Unsent};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -524,7 +525,7 @@ enum Job {
 
 /// What a thread brings back: a checksum, or Drive's answer to an upload.
 enum Got {
-    Fetched(String),
+    Fetched(Sums),
     Sent(std::result::Result<RemoteFile, RemoteError>),
 }
 
@@ -680,8 +681,8 @@ pub fn part_name(id: &str, md5: &str) -> String {
     )
 }
 
-/// Returns the checksum of what is in the file at the end.
-fn fetch_file(remote: &mut dyn Remote, job: &Fetch) -> Result<String> {
+/// Returns the checksums of what is in the file at the end.
+fn fetch_file(remote: &mut dyn Remote, job: &Fetch) -> Result<Sums> {
     let size = job.known.size;
     let mut f = File::options()
         .read(true)
@@ -701,7 +702,7 @@ fn fetch_file(remote: &mut dyn Remote, job: &Fetch) -> Result<String> {
         UNIX_EPOCH + Duration::from_millis(job.known.modified_ms.max(0) as u64),
     )?;
     f.sync_all()?;
-    Ok(local::hash_file(&job.tmp)?)
+    Ok(sum::of_file(&job.tmp, SumKind::of(&job.md5), |_| {})?)
 }
 
 /// What the record says to those who only ask.
@@ -1660,6 +1661,7 @@ impl<R: Remote> Engine<R> {
                 &mut self.cache,
                 &self.looking,
                 calm,
+                self.remote.sums(),
             )?;
             if renames(&self.turn()?)? == before {
                 return Ok(found);
@@ -1673,6 +1675,7 @@ impl<R: Remote> Engine<R> {
             &mut self.cache,
             &self.looking,
             calm,
+            self.remote.sums(),
         )?)
     }
 
@@ -1718,10 +1721,16 @@ impl<R: Remote> Engine<R> {
             Ok(f) => {
                 // The time alone does not count: Google changes it without a
                 // new version.
-                let same = RemoteFile {
-                    modified_ms: known.modified_ms,
-                    ..f.clone()
-                } == *known;
+                let version = match &known.md5 {
+                    Some(m) => f.has_version(m, known.modified_ms),
+                    None => f.md5.is_none(),
+                };
+                let same = version
+                    && RemoteFile {
+                        modified_ms: known.modified_ms,
+                        md5: known.md5.clone(),
+                        ..f.clone()
+                    } == *known;
                 if !same {
                     self.store.put_remote(&f)?;
                 }
@@ -1765,6 +1774,7 @@ impl<R: Remote> Engine<R> {
             path: path.into(),
             is_dir: e.is_dir,
             md5: md5.into(),
+            strong: e.strong.clone(),
             size: e.size,
             mtime_ns: e.mtime_ns,
             checked_ns: e.checked_ns,
@@ -1844,7 +1854,11 @@ impl<R: Remote> Engine<R> {
                 {
                     return Ok(Changed);
                 }
-                let f = self.remote.move_to(id, &home, name(to))?;
+                let f = match self.remote.move_to(id, &home, name(to)) {
+                    // Somebody has just made something with this name there.
+                    Err(RemoteError::AlreadyExists) => return Ok(Changed),
+                    r => r?,
+                };
                 self.step()?;
                 self.store.put_remote(&f)?;
                 self.store.move_base(from, to)?;
@@ -1984,6 +1998,7 @@ impl<R: Remote> Engine<R> {
             path: path.into(),
             is_dir: false,
             md5: mark.md5,
+            strong: String::new(),
             size: e.size,
             mtime_ns: e.mtime_ns,
             checked_ns: e.checked_ns,
@@ -1997,7 +2012,9 @@ impl<R: Remote> Engine<R> {
         e: &LocalEntry,
         now: &Now,
     ) -> Result<Option<RemoteFile>> {
-        let good = |f: &RemoteFile| f.md5.as_ref() == Some(&e.md5);
+        let good = |f: &RemoteFile| {
+            f.has_version(&e.md5, e.mtime_ns.div_euclid(1_000_000))
+        };
         match self.remote.get(e.away.as_deref().unwrap_or_default()) {
             Ok(f) if good(&f) => return Ok(Some(f)),
             Ok(_) | Err(RemoteError::NotFound) => {}
@@ -2028,9 +2045,10 @@ impl<R: Remote> Engine<R> {
     }
 
     /// Made earlier. Let the planner compare it like any other item.
-    fn made_before(&mut self, id: &str, path: &str) -> Result<Outcome> {
-        let f = self.remote.get(id);
-        self.store.clear_pending_create(path)?;
+    fn made_before(&mut self, s: &Post) -> Result<Outcome> {
+        let home = s.home.as_deref().unwrap_or_default();
+        let f = self.remote.made(&s.id, home, name(&s.path));
+        self.store.clear_pending_create(&s.path)?;
         self.store.put_remote(&f?)?;
         Ok(Changed)
     }
@@ -2045,7 +2063,7 @@ impl<R: Remote> Engine<R> {
         f: &RemoteFile,
     ) -> Outcome {
         // A file that was edited meanwhile differs for a good reason.
-        if f.md5.as_ref().is_some_and(|m| *m != seen.md5)
+        if f.md5.as_ref().is_some_and(|m| !sum::same(m, &seen.md5))
             && self.untouched(path, seen)
         {
             Damaged
@@ -2172,7 +2190,7 @@ impl<R: Remote> Engine<R> {
         // meanwhile. Something new gets its ID here and now.
         let (id, home) = match id {
             Some(id) if self.unchanged_on_drive(&now.mirror[id])? => {
-                self.store.set_pending_edit(id, &seen.md5)?;
+                self.store.set_pending_edit(id, &seen.md5, &seen.strong)?;
                 (id.clone(), None)
             }
             Some(_) => return Ok(None),
@@ -2219,18 +2237,19 @@ impl<R: Remote> Engine<R> {
     /// Finishes a transfer: the record, and the file in its place.
     fn arrange(&mut self, job: &Job, got: Got) -> Result<Outcome> {
         match (job, got) {
-            (Job::Fetch(f), Got::Fetched(md5)) => self.put_in_place(f, &md5),
+            (Job::Fetch(f), Got::Fetched(sums)) => self.put_in_place(f, &sums),
             (Job::Post(s), Got::Sent(answer)) => {
                 let f = match answer {
                     Err(RemoteError::AlreadyExists) if s.home.is_some() => {
-                        return self.made_before(&s.id, &s.path)
+                        return self.made_before(s)
                     }
                     r => r?,
                 };
                 self.step()?;
                 self.store.put_remote(&f)?;
+                // Not every drive lets us choose the ID.
                 self.agree(
-                    &s.id,
+                    &f.id,
                     &s.path,
                     f.md5.as_deref().unwrap_or(""),
                     &if s.seen.is_dir {
@@ -2246,7 +2265,7 @@ impl<R: Remote> Engine<R> {
     }
 
     /// Swaps a complete download in for the real file.
-    fn put_in_place(&mut self, job: &Fetch, found: &str) -> Result<Outcome> {
+    fn put_in_place(&mut self, job: &Fetch, found: &Sums) -> Result<Outcome> {
         let Fetch {
             known,
             path,
@@ -2256,7 +2275,7 @@ impl<R: Remote> Engine<R> {
             seen,
             record,
         } = job;
-        if found != md5 {
+        if found.sum != sum::plain(md5) {
             fs::remove_file(tmp)?;
             // After a power cut the first part may be damaged: once more, from
             // the start.
@@ -2271,6 +2290,7 @@ impl<R: Remote> Engine<R> {
         let mut entry = LocalEntry {
             is_dir: false,
             md5: md5.clone(),
+            strong: found.strong.clone(),
             size: m.len(),
             mtime_ns: local::mtime_ns(&m),
             checked_ns: local::now_ns(),
@@ -2455,6 +2475,7 @@ fn folder() -> LocalEntry {
     LocalEntry {
         is_dir: true,
         md5: String::new(),
+        strong: String::new(),
         size: 0,
         mtime_ns: 0,
         checked_ns: 0,

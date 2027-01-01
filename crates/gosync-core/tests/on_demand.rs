@@ -12,7 +12,7 @@ use gosync_core::{Deletes, Engine, Mode, Report, SyncError};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 fn engine(w: &World) -> Engine<Fake> {
     let mut e = w.engine();
@@ -43,6 +43,9 @@ fn open(w: &World, path: &str) {
     let data = w.drive.d().items[&m.id].1.clone();
     let tmp = w.dir.path().join("opened");
     fs::write(&tmp, data).unwrap();
+    let at = UNIX_EPOCH + Duration::from_millis(m.modified_ms as u64);
+    let f = fs::File::options().write(true).open(&tmp).unwrap();
+    f.set_modified(at).unwrap();
     fs::rename(tmp, w.at(path)).unwrap();
 }
 

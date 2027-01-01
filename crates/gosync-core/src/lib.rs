@@ -14,6 +14,7 @@ pub mod plan;
 pub mod pretend;
 pub mod remote;
 pub mod store;
+pub mod sum;
 pub mod turn;
 pub mod unsent;
 
@@ -26,4 +27,5 @@ pub use plan::{
     is_kept, Action, BothChanged, NameRules, OneSide, Picks, Rules,
 };
 pub use remote::{Changes, Kind, Remote, RemoteError, RemoteFile, Transfer};
+pub use sum::SumKind;
 pub use unsent::{Sends, Unsent};

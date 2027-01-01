@@ -5,7 +5,7 @@
 //! Used by the tests, and by the app's demo mode.
 
 use crate::remote::*;
-use md5::{Digest, Md5};
+use crate::sum::{self, Hasher, SumKind};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 /// What is on the pretend Drive, and which faults it should have.
 #[derive(Default)]
 pub struct Drive {
+    /// Behaves like OneDrive: its checksum, no reserved IDs, and never two
+    /// items with one name in a folder.
+    pub like_onedrive: bool,
     /// What `get` last said about a file, and versions that an upload replaced
     /// although they were newer than that. Drive cannot prevent this.
     pub checked: BTreeMap<String, Vec<u8>>,
@@ -53,15 +56,19 @@ pub struct Drive {
 }
 
 /// The checksum, as Drive gives it.
-fn md5(data: &[u8]) -> String {
-    let mut s = Sum::default();
-    s.add(data);
-    s.text()
+fn checksum(data: &[u8], kind: SumKind) -> String {
+    sum::of_data(data, kind).sum
 }
 
 /// The checksum of something that comes in pieces.
-#[derive(Clone, Default)]
-pub struct Sum(Md5);
+#[derive(Clone)]
+pub struct Sum(Hasher);
+
+impl Default for Sum {
+    fn default() -> Sum {
+        Sum(Hasher::new(SumKind::Md5))
+    }
+}
 
 impl Sum {
     pub fn add(&mut self, data: &[u8]) {
@@ -69,12 +76,40 @@ impl Sum {
     }
 
     pub fn text(&self) -> String {
-        let hash = self.0.clone().finalize();
-        hash.iter().map(|b| format!("{b:02x}")).collect()
+        self.0.finish().sum
     }
 }
 
 impl Drive {
+    /// The checksum that its files have.
+    pub fn sums(&self) -> SumKind {
+        if self.like_onedrive {
+            SumKind::QuickXor
+        } else {
+            SumKind::Md5
+        }
+    }
+
+    /// What OneDrive says if the name is taken in this folder by something
+    /// other than `id`.
+    fn name_is_free(&self, id: &str, parent: &str, name: &str) -> Result<()> {
+        let taken = self.like_onedrive
+            && self.child(parent, name).is_some_and(|f| f.id != id);
+        if taken {
+            Err(RemoteError::AlreadyExists)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The item with this name, in whatever letters.
+    fn child(&self, parent: &str, name: &str) -> Option<RemoteFile> {
+        let name = name.to_lowercase();
+        self.live().into_iter().find(|f| {
+            f.parent.as_deref() == Some(parent) && f.name.to_lowercase() == name
+        })
+    }
+
     /// Reads a file that is being uploaded, and damages it if asked to.
     fn receive(&mut self, mut from: fs::File) -> Result<Vec<u8>> {
         let mut data = vec![];
@@ -144,11 +179,24 @@ impl Drive {
             kind,
             size: data.len() as u64,
             modified_ms,
-            md5: (kind == Kind::File).then(|| md5(data)),
+            md5: (kind == Kind::File).then(|| checksum(data, self.sums())),
             trashed: false,
         };
         self.items.insert(id.into(), (f, data.to_vec()));
         self.touched(id)
+    }
+
+    /// The ID for something new, if there is a place for it.
+    fn place(&mut self, id: &str, home: &str, name: &str) -> Result<String> {
+        self.name_is_free("", home, name)?;
+        if self.items.contains_key(id) {
+            return Err(RemoteError::AlreadyExists);
+        }
+        Ok(if self.like_onedrive {
+            self.fresh_id()
+        } else {
+            id.into()
+        })
     }
 
     /// An ID that was never used.
@@ -174,7 +222,7 @@ impl Drive {
     /// Gives a file new content.
     pub fn edit(&mut self, id: &str, data: &[u8]) -> RemoteFile {
         let modified_ms = self.stamp();
-        let hash = md5(data);
+        let hash = checksum(data, self.sums());
         let (f, d) = self.items.get_mut(id).unwrap();
         (f.md5, f.size, f.modified_ms) =
             (Some(hash), data.len() as u64, modified_ms);
@@ -221,7 +269,8 @@ impl Drive {
     /// Whether a file is there in this version, and not in the trash.
     pub fn is_safe(&self, id: &str, md5: &str) -> bool {
         let f = self.items.get(id).filter(|_| !self.in_trash(id));
-        f.is_some_and(|f| f.0.md5.as_deref() == Some(md5))
+        f.and_then(|f| f.0.md5.as_deref())
+            .is_some_and(|m| sum::same(m, md5))
     }
 
     /// Where an item is, with the names of the folders above it.
@@ -274,8 +323,10 @@ impl Fake {
     pub fn version(&self, id: &str, md5: &str) -> Result<Vec<u8>> {
         self.call(false, |d| {
             let found = d.items.get(id).map(|f| f.1.clone());
-            let data =
-                found.filter(|_| d.items[id].0.md5.as_deref() == Some(md5));
+            let data = found.filter(|_| {
+                let there = d.items[id].0.md5.as_deref();
+                there.is_some_and(|m| sum::same(m, md5))
+            });
             let data = data.ok_or(RemoteError::NotFound)?;
             d.sent += data.len();
             Ok(data)
@@ -333,6 +384,24 @@ fn open(from: &Path) -> Result<fs::File> {
 }
 
 impl Remote for Fake {
+    fn sums(&self) -> SumKind {
+        self.d().sums()
+    }
+
+    fn made(
+        &mut self,
+        id: &str,
+        parent: &str,
+        name: &str,
+    ) -> Result<RemoteFile> {
+        if !self.d().like_onedrive {
+            return self.get(id);
+        }
+        self.call(false, |d| {
+            let f = d.child(parent, name).ok_or(RemoteError::NotFound)?;
+            Ok(d.effective(&f.id))
+        })
+    }
     fn helper(&self, t: &Transfer) -> Box<dyn Remote + Send> {
         Box::new(Fake(self.0.clone(), t.clone()))
     }
@@ -419,7 +488,13 @@ impl Remote for Fake {
     }
 
     fn new_id(&mut self) -> Result<String> {
-        self.call(false, |d| Ok(d.fresh_id()))
+        self.call(false, |d| {
+            Ok(if d.like_onedrive {
+                String::new()
+            } else {
+                d.fresh_id()
+            })
+        })
     }
 
     fn create_folder(
@@ -429,10 +504,8 @@ impl Remote for Fake {
         name: &str,
     ) -> Result<RemoteFile> {
         self.call(true, |d| {
-            if d.items.contains_key(id) {
-                return Err(RemoteError::AlreadyExists);
-            }
-            Ok(d.put(id, parent, name, Kind::Folder, b""))
+            let id = d.place(id, parent, name)?;
+            Ok(d.put(&id, parent, name, Kind::Folder, b""))
         })
     }
 
@@ -447,11 +520,9 @@ impl Remote for Fake {
         let slow = self.d().slow;
         self.wait(slow)?;
         self.call(true, |d| {
-            if d.items.contains_key(id) {
-                return Err(RemoteError::AlreadyExists);
-            }
+            let id = d.place(id, parent, name)?;
             let data = d.receive(from)?;
-            Ok(d.put(id, parent, name, Kind::File, &data))
+            Ok(d.put(&id, parent, name, Kind::File, &data))
         })
     }
 
@@ -475,7 +546,10 @@ impl Remote for Fake {
         parent: &str,
         name: &str,
     ) -> Result<RemoteFile> {
-        self.call(true, |d| Ok(d.mv(id, parent, name)))
+        self.call(true, |d| {
+            d.name_is_free(id, parent, name)?;
+            Ok(d.mv(id, parent, name))
+        })
     }
 
     fn trash(&mut self, id: &str) -> Result<RemoteFile> {

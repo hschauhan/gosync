@@ -11,6 +11,7 @@
 use crate::local::{join, name, parent, within, Local, LocalEntry};
 use crate::remote::{Kind, RemoteFile};
 use crate::store::{Base, BaseEntry};
+use crate::sum::{plain, same, same_for_sure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -613,7 +614,7 @@ pub fn plan(
     let mut fresh: HashMap<(&str, u64), Vec<&str>> = HashMap::new();
     for (path, e) in &local.entries {
         if !e.is_dir && e.size > 0 && p.new_locally(path) && !p.skip(path) {
-            fresh.entry((&e.md5, e.size)).or_default().push(path);
+            fresh.entry((plain(&e.md5), e.size)).or_default().push(path);
         }
     }
 
@@ -640,7 +641,7 @@ pub fn plan(
         for (path, f) in &files {
             let tail = &path[b.path.len()..];
             for cand in
-                fresh.get(&(f.md5.as_str(), f.size)).into_iter().flatten()
+                fresh.get(&(plain(&f.md5), f.size)).into_iter().flatten()
             {
                 if let Some(dir) =
                     cand.strip_suffix(tail).filter(|d| !d.is_empty())
@@ -774,7 +775,7 @@ pub fn plan(
             continue;
         }
         let cands = fresh
-            .get(&(b.md5.as_str(), b.size))
+            .get(&(plain(&b.md5), b.size))
             .into_iter()
             .flatten()
             .filter(|c| !p.skip(c));
@@ -833,7 +834,10 @@ pub fn plan(
                     }
                     None => files.push(TrashRemote { id, path }),
                     Some(e)
-                        if edited_here && edited_there && e.md5 == there =>
+                        if edited_here
+                            && edited_there
+                            && same(&e.md5, there)
+                            && !same(&e.md5, &b.md5) =>
                     {
                         files.push(Adopt { id, path })
                     }
@@ -879,7 +883,12 @@ pub fn plan(
         files.push(match local.entries.get(path) {
             None => p.get(&id, &to),
             Some(e) if e.away.as_ref() == Some(&id) => p.get(&id, &to),
-            Some(e) if !e.is_dir && Some(&e.md5) == f.md5.as_ref() => {
+            Some(e)
+                if !e.is_dir
+                    && f.md5
+                        .as_ref()
+                        .is_some_and(|m| same_for_sure(&e.md5, m)) =>
+            {
                 Adopt { id, path: to }
             }
             Some(e) if e.is_dir => KeepBoth { path: to },

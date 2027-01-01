@@ -134,6 +134,7 @@ impl Paper<'_> {
             path: path.into(),
             is_dir,
             md5: file.md5.clone().unwrap_or_default(),
+            strong: String::new(),
             size: file.size,
             mtime_ns: 0,
             checked_ns: 0,
@@ -191,6 +192,7 @@ impl Paper<'_> {
         let e = LocalEntry {
             is_dir,
             md5: f.md5.clone().unwrap_or_default(),
+            strong: String::new(),
             size: f.size,
             mtime_ns: f.modified_ms * 1_000_000,
             checked_ns: 0,

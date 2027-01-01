@@ -3,7 +3,8 @@
 
 //! Content that is on its way from Drive, and who waits for it.
 
-use gosync_core::local::{hash, Mark};
+use gosync_core::local::Mark;
+use gosync_core::sum::data_fits;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -296,7 +297,9 @@ impl Way {
             // Less than asked for would look like the end of the file.
             // A whole file may be copied from here, so it is checked.
             let whole = size == self.mark.size;
-            if d.len() as u64 == size && (!whole || hash(&d) == self.mark.md5) {
+            if d.len() as u64 == size
+                && (!whole || data_fits(&d, &self.mark.md5))
+            {
                 Ok(Arc::new(d))
             } else {
                 Err(io::Error::from_raw_os_error(libc::EIO))

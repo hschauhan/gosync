@@ -9,7 +9,8 @@ use crate::arrive::{read_at, Source, Way};
 use crate::echo::{Found, Names};
 use crate::opened::{day, Day, Opened};
 use gosync_core::engine::part_name;
-use gosync_core::local::{hash_file, Mark, OWN_DIR};
+use gosync_core::local::{Mark, OWN_DIR};
+use gosync_core::sum::fits;
 use gosync_core::turn::Turn;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
@@ -1030,7 +1031,7 @@ impl Tree {
             mark.modified_ms.rem_euclid(1000) * 1_000_000,
         ))?;
         f.sync_all()?;
-        if f.metadata()?.len() != mark.size || hash_file(&part)? != mark.md5 {
+        if f.metadata()?.len() != mark.size || !fits(&part, &mark.md5)? {
             fs::remove_file(&part)?;
             return err(libc::EIO);
         }
@@ -1137,7 +1138,7 @@ impl Tree {
             return Ok(());
         }
         let f = self.open_here(&path, true)?;
-        if hash_file(&self.full(&path))? != mark.md5 {
+        if !fits(&self.full(&path), &mark.md5)? {
             return Ok(());
         }
         let _turn = Turn::take(&self.0.root)?;
@@ -1185,7 +1186,7 @@ impl Tree {
             return Ok(Some(Freed::Open));
         }
         // What is in it now, and not what was noted at some time.
-        if hash_file(&self.full(path))? != mark.md5 {
+        if !fits(&self.full(path), &mark.md5)? {
             return Ok(Some(Freed::Changed));
         }
         if !self.0.source.safe(mark)? {

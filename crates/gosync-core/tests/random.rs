@@ -682,13 +682,16 @@ fn switch(seed: u64) -> usize {
                 // The list has the name that it will get. If it was moved on
                 // Drive too, it still has another one here.
                 let sum = |t: &Option<String>| {
-                    let mut s = gosync_core::pretend::Sum::default();
-                    s.add(t.as_deref().unwrap_or_default().as_bytes());
-                    s.text()
+                    let text = t.as_deref().unwrap_or_default();
+                    let kind = w.drive.d().sums();
+                    gosync_core::sum::of_data(text.as_bytes(), kind).sum
                 };
                 let text = here
                     .get(&u.path)
-                    .or_else(|| here.values().find(|t| sum(t) == u.md5))
+                    .or_else(|| {
+                        here.values()
+                            .find(|t| gosync_core::sum::same(&sum(t), &u.md5))
+                    })
                     .unwrap_or_else(|| {
                         panic!("seed {seed}: {u:?} is not here {story:#?}")
                     });

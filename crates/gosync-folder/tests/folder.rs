@@ -234,7 +234,9 @@ impl World {
             md5: {
                 let at = self.dir.path().join("known");
                 fs::write(&at, known).unwrap();
-                gosync_core::local::hash_file(&at).unwrap()
+                gosync_core::sum::of_file(&at, Default::default(), |_| {})
+                    .unwrap()
+                    .sum
             },
             size: known.len() as u64,
             modified_ms: f.modified_ms,

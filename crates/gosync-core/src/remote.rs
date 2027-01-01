@@ -3,6 +3,7 @@
 
 //! What the engine needs from a cloud drive.
 
+use crate::sum::{self, SumKind};
 use std::fmt;
 use std::fs::File;
 use std::path::Path;
@@ -26,7 +27,8 @@ pub struct RemoteFile {
     /// The ID of the folder it is in. None if it lies outside "My Drive".
     pub parent: Option<String>,
     pub kind: Kind,
-    /// Drive's checksum. Folders and Google Docs have none.
+    /// The checksum, of the kind that this drive has. Folders and Google Docs
+    /// have none.
     pub md5: Option<String>,
     pub size: u64,
     /// Milliseconds since 1970.
@@ -36,6 +38,19 @@ pub struct RemoteFile {
 }
 
 impl RemoteFile {
+    /// Whether the content is still the one that was noted with this checksum
+    /// and this date.
+    pub fn has_version(&self, sum: &str, modified_ms: i64) -> bool {
+        self.md5.as_deref().is_some_and(|m| {
+            // The date only counts beside a weak checksum: Google changes it
+            // without a new version.
+            m == sum && !sum::is_weak(sum)
+                || sum::is_weak(sum)
+                    && sum::same(m, sum)
+                    && self.modified_ms == modified_ms
+        })
+    }
+
     /// A file such as Thumbs.db, which is never synced. Nobody misses it when
     /// its folder is deleted.
     pub fn is_system_file(&self) -> bool {
@@ -112,6 +127,10 @@ pub struct Transfer {
 
 /// A cloud drive. Google Drive is one, and the pretend one for tests another.
 pub trait Remote {
+    /// Which checksum its files have.
+    fn sums(&self) -> SumKind {
+        SumKind::Md5
+    }
     /// A second connection to the same drive, for one transfer beside others.
     fn helper(&self, t: &Transfer) -> Box<dyn Remote + Send>;
     /// The ID of the top folder.
@@ -131,7 +150,18 @@ pub trait Remote {
     /// this fails.
     fn download(&mut self, id: &str, to: &mut File) -> Result<()>;
     /// Reserves an ID, so that a repeated create cannot make a duplicate.
+    /// Empty: this drive gives the ID later. Then it must refuse a second item
+    /// with the same name in a folder.
     fn new_id(&mut self) -> Result<String>;
+    /// What is there after `AlreadyExists`, for the same item.
+    fn made(
+        &mut self,
+        id: &str,
+        _parent: &str,
+        _name: &str,
+    ) -> Result<RemoteFile> {
+        self.get(id)
+    }
     /// Makes a folder with a reserved ID.
     fn create_folder(
         &mut self,

@@ -4,8 +4,9 @@
 //! The local record (SQLite): Drive as last seen, and the base.
 
 use crate::remote::{Kind, RemoteFile};
+use crate::sum;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 pub type Result<T> = rusqlite::Result<T>;
@@ -17,6 +18,8 @@ pub struct BaseEntry {
     pub path: String,
     pub is_dir: bool,
     pub md5: String,
+    /// A second checksum, if the first is a weak one. Empty: not known.
+    pub strong: String,
     pub size: u64,
     pub mtime_ns: i64,
     /// When size and mtime were read; 0 forces the content to be read again.
@@ -46,6 +49,9 @@ pub struct Store {
 /// `meta` holds single values, such as the token for changes. `remote` is Drive
 /// as last seen, `base` what both sides agreed on. The three `pending` tables
 /// note what is about to be done, so that it can be completed after a crash.
+/// `strong` has the second checksums of what is in `base`, and of pending edits
+/// with "edit:" before the ID. It is a table of its own because older versions
+/// expect the others as they are.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS remote(
@@ -60,12 +66,53 @@ CREATE TABLE IF NOT EXISTS pending_create(
   path TEXT PRIMARY KEY, id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_edit(
   id TEXT PRIMARY KEY, md5 TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS strong(id TEXT PRIMARY KEY, md5 TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pending_rename(
   one INTEGER PRIMARY KEY CHECK(one=1), src TEXT NOT NULL, dst TEXT NOT NULL);
 ";
 
+/// Notes the second checksum for an ID, or that there is none.
+fn put_strong(db: &Connection, id: &str, md5: &str) -> Result<()> {
+    if md5.is_empty() {
+        db.execute("DELETE FROM strong WHERE id=?", [id])?;
+    } else {
+        db.execute("INSERT OR REPLACE INTO strong VALUES(?,?)", [id, md5])?;
+    }
+    Ok(())
+}
+
+/// The checksum of an item on Drive, and behind it the date if that is the only
+/// sign of a new version: see `sum`.
+fn version(db: &Connection, f: &RemoteFile) -> Result<Option<String>> {
+    let Some(new) = f.md5.as_ref().filter(|m| sum::is_weak(m)) else {
+        return Ok(f.md5.clone());
+    };
+    let old = db
+        .query_row(
+            "SELECT md5,size,modified_ms FROM remote WHERE id=?",
+            [&f.id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(Some(match old {
+        Some((md5, size, _)) if size != f.size || !sum::same(&md5, new) => {
+            new.clone()
+        }
+        Some((md5, _, at)) if at == f.modified_ms => md5,
+        Some(_) => format!("{}~{:x}", sum::plain(new), f.modified_ms),
+        None => new.clone(),
+    }))
+}
+
 /// Adds or replaces an item on Drive, inside a transaction or not.
 fn put_remote(db: &Connection, f: &RemoteFile) -> Result<()> {
+    let md5 = version(db, f)?;
     let kind = match f.kind {
         Kind::Folder => 0,
         Kind::File => 1,
@@ -78,7 +125,7 @@ fn put_remote(db: &Connection, f: &RemoteFile) -> Result<()> {
             f.name,
             f.parent,
             kind,
-            f.md5,
+            md5,
             f.size as i64,
             f.modified_ms,
             f.trashed
@@ -106,6 +153,7 @@ fn read_base(r: &Row) -> Result<BaseEntry> {
         size: r.get::<_, i64>(4)? as u64,
         mtime_ns: r.get(5)?,
         checked_ns: r.get(6)?,
+        strong: String::new(),
     })
 }
 
@@ -188,9 +236,17 @@ impl Store {
         token: &str,
     ) -> Result<()> {
         let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM remote", [])?;
+        // Before the old rows go, for they say what is a new version.
         for f in all {
             put_remote(&tx, f)?;
+        }
+        let listed: HashSet<&str> = all.iter().map(|f| f.id.as_str()).collect();
+        let known: Vec<String> = tx
+            .prepare("SELECT id FROM remote")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_>>()?;
+        for id in known.iter().filter(|id| !listed.contains(id.as_str())) {
+            tx.execute("DELETE FROM remote WHERE id=?", [id])?;
         }
         put_meta(&tx, "token", token)?;
         tx.commit()
@@ -244,7 +300,32 @@ impl Store {
             base.path_of.insert(e.id.clone(), e.path.clone());
             base.by_path.insert(e.path.clone(), e);
         }
+        for (id, md5) in self.strong()? {
+            if let Some(e) =
+                base.path_of.get(&id).and_then(|p| base.by_path.get_mut(p))
+            {
+                e.strong = md5
+            }
+        }
         Ok(base)
+    }
+
+    /// The second checksums, by ID.
+    fn strong(&self) -> Result<Vec<(String, String)>> {
+        // Whoever only looks may find a record of an older version.
+        let has: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                WHERE type='table' AND name='strong')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has {
+            return Ok(vec![]);
+        }
+        self.db
+            .prepare("SELECT id,md5 FROM strong")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
     }
 
     /// Both sides now agree on this item. Also clears a reserved ID for it.
@@ -258,13 +339,25 @@ impl Store {
         let tx = self.db.transaction()?;
         for e in all {
             tx.execute("DELETE FROM base WHERE id=?", [&e.id])?;
+            // What Drive has is a version, and this is the same one.
+            let there: Option<String> = tx
+                .query_row("SELECT md5 FROM remote WHERE id=?", [&e.id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            let md5 = there
+                .filter(|t| sum::is_weak(t) && sum::same(t, &e.md5))
+                .unwrap_or_else(|| e.md5.clone());
+            put_strong(&tx, &e.id, &e.strong)?;
+            put_strong(&tx, &format!("edit:{}", e.id), "")?;
             tx.execute(
                 "INSERT INTO base VALUES(?,?,?,?,?,?,?)",
                 params![
                     e.id,
                     e.path,
                     e.is_dir,
-                    e.md5,
+                    md5,
                     e.size as i64,
                     e.mtime_ns,
                     e.checked_ns
@@ -287,12 +380,14 @@ impl Store {
                 "UPDATE base SET size=?, mtime_ns=?, checked_ns=? WHERE id=?",
                 params![e.size as i64, e.mtime_ns, e.checked_ns, id],
             )?;
+            put_strong(&tx, id, &e.strong)?;
         }
         tx.commit()
     }
 
     /// Drops an item from the base. Files are not touched.
     pub fn forget(&self, id: &str) -> Result<()> {
+        put_strong(&self.db, id, "")?;
         self.db.execute("DELETE FROM base WHERE id=?", [id])?;
         self.clear_pending_edit(id)
     }
@@ -355,12 +450,17 @@ impl Store {
     }
 
     /// Notes the content of an edit before it is sent.
-    pub fn set_pending_edit(&self, id: &str, md5: &str) -> Result<()> {
+    pub fn set_pending_edit(
+        &self,
+        id: &str,
+        md5: &str,
+        strong: &str,
+    ) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO pending_edit VALUES(?,?)",
-            [id, md5],
+            [id, sum::plain(md5)],
         )?;
-        Ok(())
+        put_strong(&self.db, &format!("edit:{id}"), strong)
     }
 
     /// The edit is recorded, or is not what Drive has.
@@ -375,11 +475,23 @@ impl Store {
     /// Otherwise it would look like an edit that somebody made on Drive.
     pub fn finish_edits(&mut self) -> Result<()> {
         let tx = self.db.transaction()?;
+        // What is behind a "~" does not count here.
+        const ARRIVED: &str = "r.id=p.id AND base.id=r.id AND \
+            substr(r.md5,1,length(p.md5))=p.md5 AND base.md5<>r.md5";
+        tx.execute(
+            &format!(
+                "INSERT OR REPLACE INTO strong SELECT base.id, s.md5 \
+                    FROM base, remote r, pending_edit p, strong s \
+                    WHERE s.id='edit:' || p.id AND {ARRIVED}"
+            ),
+            [],
+        )?;
         // `checked_ns` 0: the content here is read again.
         tx.execute(
-            "UPDATE base SET md5=r.md5, size=r.size, checked_ns=0 \
-                FROM remote r JOIN pending_edit p ON p.id=r.id \
-                WHERE base.id=r.id AND r.md5=p.md5 AND base.md5<>r.md5",
+            &format!(
+                "UPDATE base SET md5=r.md5, size=r.size, checked_ns=0 \
+                    FROM remote r, pending_edit p WHERE {ARRIVED}"
+            ),
             [],
         )?;
         // Not needed any more: it is in the base now, or Drive has something
@@ -389,6 +501,11 @@ impl Store {
                 SELECT 1 FROM remote r JOIN base b ON b.id=r.id \
                 WHERE r.id=pending_edit.id AND r.md5=b.md5 \
                 AND r.md5<>pending_edit.md5)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM strong WHERE id LIKE 'edit:%' AND NOT EXISTS(\
+                SELECT 1 FROM pending_edit p WHERE 'edit:' || p.id=strong.id)",
             [],
         )?;
         tx.commit()
