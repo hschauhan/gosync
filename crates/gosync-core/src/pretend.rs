@@ -47,6 +47,9 @@ pub struct Drive {
     pub sent: usize,
     /// Transfers that were broken off on their way.
     pub broken: usize,
+    /// Downloads that are running, and the most at the same time.
+    pub running: usize,
+    pub most: usize,
 }
 
 /// The checksum, as Drive gives it.
@@ -397,7 +400,12 @@ impl Remote for Fake {
             let d = self.d();
             d.fail_in == Some(0) && d.fail_after
         };
-        self.call(false, |d| {
+        {
+            let mut d = self.d();
+            d.running += 1;
+            d.most = d.most.max(d.running)
+        }
+        let done = self.call(false, |d| {
             let other = |e: std::io::Error| RemoteError::Other(e.to_string());
             let data = &d.items.get(id).ok_or(RemoteError::NotFound)?.1;
             let at = to.seek(SeekFrom::End(0)).map_err(other)? as usize;
@@ -405,7 +413,9 @@ impl Remote for Fake {
             d.sent += rest.len();
             to.write_all(if cut { &rest[..rest.len() / 2] } else { rest })
                 .map_err(other)
-        })
+        });
+        self.d().running -= 1;
+        done
     }
 
     fn new_id(&mut self) -> Result<String> {
