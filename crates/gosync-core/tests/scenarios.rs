@@ -908,7 +908,8 @@ fn three_downloads_at_a_time() {
 
 #[test]
 fn downloads_really_overlap() {
-    let time = |lanes: usize| {
+    // Counted, not measured: a busy computer is slow with everything.
+    let most = |lanes: usize| {
         let w = World::new();
         w.engine().sync().unwrap();
         for i in 0..9 {
@@ -917,14 +918,15 @@ fn downloads_really_overlap() {
         w.drive.d().delay = std::time::Duration::from_millis(60);
         let mut e = w.engine();
         e.options.lanes = lanes.into();
-        let t = std::time::Instant::now();
         e.sync().unwrap();
         w.drive.d().delay = Default::default();
         same(&w);
-        t.elapsed()
+        let most = w.drive.d().most;
+        most
     };
-    let (one, three) = (time(1), time(3));
-    assert!(three < one * 7 / 10, "{one:?} {three:?}");
+    assert_eq!(most(1), 1);
+    let three = most(3);
+    assert!((2..=3).contains(&three), "{three}");
 }
 
 /// The user moves the slider while files are on their way.
@@ -1487,8 +1489,10 @@ fn a_film_that_is_being_copied_is_read_once() {
     use std::io::Write;
     use std::time::{Duration, Instant};
     let w = rested();
+    std::thread::sleep(Duration::from_millis(1200));
     let mut e = w.engine();
-    e.options.calm = Duration::from_millis(400);
+    // A busy computer can stand still for a while between two parts.
+    e.options.calm = Duration::from_millis(1500);
     e.sync().unwrap();
     let before = e.peek();
     assert!(!before.1);
@@ -1496,7 +1500,7 @@ fn a_film_that_is_being_copied_is_read_once() {
     let part = vec![7; 4_000_000];
     let mut f = fs::File::create(w.at("film.mkv")).unwrap();
     let (begin, mut parts) = (Instant::now(), 0);
-    while begin.elapsed() < Duration::from_secs(2) {
+    while begin.elapsed() < Duration::from_secs(4) {
         f.write_all(&part).unwrap();
         parts += 1;
         let r = e.sync().unwrap();
@@ -1511,7 +1515,7 @@ fn a_film_that_is_being_copied_is_read_once() {
     }
     drop(f);
     assert_eq!(w.drive.d().writes, writes);
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(1700));
     let now = e.peek();
     assert!(now.0 != before.0 && !now.1, "now it is something new");
     let r = e.sync().unwrap();

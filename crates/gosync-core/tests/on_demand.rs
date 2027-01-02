@@ -497,12 +497,23 @@ fn a_rename_during_the_scan() {
             at = to;
             std::thread::sleep(Duration::from_micros(n as u64 * 7 % 900));
         }
-        // It is the one that was moved all the time.
+        // It is the one that was moved all the time. Like every rename in the
+        // shown folder, it is announced, or a scan could take it back.
+        let turn = Turn::take(&w.folder()).unwrap();
+        turn.count_rename().unwrap();
         fs::rename(w.at(&at), w.at("last")).unwrap();
     });
     for _ in 0..4 {
         sync(&w);
     }
+    let x = |all: std::collections::BTreeMap<String, Option<String>>| {
+        let old = |t: &Option<String>| t.as_deref() == Some("old");
+        all.into_iter()
+            .filter(|(p, t)| !p.contains('/') || p.contains("/x") || old(t))
+            .collect::<Vec<_>>()
+    };
+    let (here, there) = (x(w.tree()), x(w.drive.d().tree()));
+    assert!(w.at("last").exists(), "here: {here:?}\nthere: {there:?}");
     if mark(&w, "last").is_some() {
         open(&w, "last")
     }
