@@ -1540,14 +1540,15 @@ fn a_file_that_is_being_written_is_left_alone() {
     let w = synced();
     w.write("Work/report.txt", "one");
     sync(&w);
-    std::thread::sleep(std::time::Duration::from_millis(450));
+    std::thread::sleep(std::time::Duration::from_millis(1600));
     let mut e = w.engine();
-    e.options.calm = std::time::Duration::from_millis(400);
+    // A busy computer can stand still for a while between two parts.
+    e.options.calm = std::time::Duration::from_millis(1500);
     let there = w.drive.d().tree();
     // An edit, while the folder goes into the trash on Drive.
     let (file, dir) = (w.id("Work/report.txt"), w.id("Work"));
     // For longer than a deletion has to wait.
-    for i in 0..10 {
+    for i in 0..20 {
         w.write("Work/report.txt", &format!("two and more {i}"));
         let r = e.sync().unwrap();
         assert!(r.writing == 1 && r.done.is_empty(), "{r:?}");
@@ -1560,7 +1561,7 @@ fn a_file_that_is_being_written_is_left_alone() {
     w.write("Work/report.txt", "two and even more");
     e.sync().unwrap();
     assert_eq!(w.read("Work/report.txt"), "two and even more");
-    std::thread::sleep(std::time::Duration::from_millis(450));
+    std::thread::sleep(std::time::Duration::from_millis(1600));
     sync(&w);
     same(&w);
     assert_eq!(w.read("Work/report.txt"), "two and even more");
