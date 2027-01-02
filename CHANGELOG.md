@@ -2,6 +2,16 @@
 
 Two things about each release: what's new, and what's fixed.
 
+## 1.0.0-alpha.6 (not released yet)
+
+### What's new
+
+Nothing yet.
+
+### What's fixed
+
+Nothing yet.
+
 ## 1.0.0-alpha.5 (2027-01-02)
 
 ### What's new
