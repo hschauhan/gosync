@@ -1,6 +1,6 @@
 [package]
 name = "gosync-core"
-version = "1.0.0-alpha.5"
+version = "1.0.0-alpha.6"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "The sync engine of GoSync. Knows nothing about Google or any GUI."
