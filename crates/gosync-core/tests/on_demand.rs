@@ -12,7 +12,7 @@ use gosync_core::{Deletes, Engine, Mode, Report, SyncError};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 fn engine(w: &World) -> Engine<Fake> {
     let mut e = w.engine();
@@ -576,6 +576,47 @@ fn what_is_kept_comes_here() {
     sync(&[]);
     assert!(here("a.txt") && here("dir/b.txt") && here("dir/c.txt"));
     assert_eq!(traffic(&w), before);
+}
+
+/// The content that comes beside a pass is no news. Everything else is.
+#[test]
+fn what_arrives_starts_no_pass() {
+    let w = world();
+    let mut e = engine(&w);
+    e.sync().unwrap();
+    let before = e.peek().0;
+    let arrivals = e.arrivals.clone();
+    let m = mark(&w, "a.txt").unwrap();
+    let at = w.at("a.txt");
+    let arrive = || {
+        let part = w.at("../part");
+        fs::write(&part, "aaa").unwrap();
+        let time = UNIX_EPOCH + Duration::from_millis(m.modified_ms as u64);
+        let f = fs::File::options().write(true).open(&part).unwrap();
+        f.set_modified(time).unwrap();
+        fs::rename(&part, &at).unwrap();
+    };
+    arrivals.begins(&at);
+    arrive();
+    assert_ne!(e.peek().0, before, "nobody has said where it is from");
+    arrivals.ends(&at, &m, true);
+    assert_eq!(e.peek().0, before);
+    // Renamed.
+    fs::rename(&at, w.at("new.txt")).unwrap();
+    assert_ne!(e.peek().0, before);
+    fs::rename(w.at("new.txt"), &at).unwrap();
+    // Edited.
+    fs::write(&at, "bbb").unwrap();
+    assert_ne!(e.peek().0, before);
+    // Edited before it was noted.
+    fs::remove_file(&at).unwrap();
+    m.write(&at).unwrap();
+    let before = e.peek().0;
+    arrivals.begins(&at);
+    arrive();
+    fs::write(&at, "bbb").unwrap();
+    arrivals.ends(&at, &m, true);
+    assert_ne!(e.peek().0, before);
 }
 
 /// With "Download only", a new copy of a mark stays a mark. But not if there

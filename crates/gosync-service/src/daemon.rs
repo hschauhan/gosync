@@ -396,7 +396,7 @@ impl Daemon {
                     .map(|(_, what, path)| format!("{what}: {path}")),
             );
             h.logged = v.logged;
-            let state = match v.phase {
+            let state = match v.shown_phase() {
                 Phase::Syncing => h.state.clone(),
                 Phase::Setup => "Waiting for choices: gosync setup".into(),
                 Phase::Paused => "Stopped. It waits for: gosync start".into(),

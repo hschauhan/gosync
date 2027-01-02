@@ -661,6 +661,59 @@ fn not_allowed_after_a_restart() {
     quit(&mut w);
 }
 
+/// #126: killed while a folder is downloaded that stays here from now on. The
+/// rest of it comes after the next start, and nobody has to ask again.
+#[test]
+#[ignore = "needs a computer that may show a folder"]
+fn killed_while_a_folder_comes() {
+    let mut w = world();
+    w.start();
+    until(&w, "the first sync", || {
+        w.status()["state"] == "idle" && w.at("big.bin").exists()
+    });
+    let all = on_drive(&w);
+    ask(&w, &["on-demand", "on"]);
+    shown(&w);
+    idle(&w);
+    assert!(files(&w, "free", "").unwrap().skipped.is_empty());
+    idle(&w);
+    let real = hidden(&w.e.folder);
+    let docs: Vec<_> = all
+        .iter()
+        .filter(|(p, d)| p.starts_with("docs/") && !d.is_empty())
+        .map(|(p, _)| real.join(p))
+        .collect();
+    let here = || docs.iter().filter(|p| p.is_file()).count();
+    assert!(here() == 0 && docs.len() >= 20, "{}", docs.len());
+    w.s.drive.d().delay = Duration::from_millis(300);
+    std::thread::scope(|t| {
+        let wr = &w;
+        t.spawn(move || {
+            files(wr, "keep", "docs");
+        });
+        until(&w, "some of it", || here() > 2);
+        let s = w.status();
+        println!("{}: {}", s["headline"], s["detail"]);
+        let head = s["headline"].as_str().unwrap();
+        assert!(head.starts_with("Downloading ") && s["state"] == "syncing");
+        // The settings are saved within a moment.
+        std::thread::sleep(Duration::from_millis(600));
+        let pid = w.run.as_ref().unwrap().id() as i32;
+        // SAFETY: a signal to our own child, which was not waited for.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    });
+    w.kill();
+    println!("killed when {} of {} were here", here(), docs.len());
+    assert!(here() < docs.len());
+    w.s.drive.d().delay = Duration::ZERO;
+    w.start();
+    shown(&w);
+    until(&w, "the rest", || here() == docs.len());
+    assert!(!real.join("big.bin").is_file(), "only what was asked for");
+    same("in the end", &read(&w.e.folder), &all);
+    assert!(on_drive(&w) == all);
+}
+
 /// Killed again and again, in the middle of everything. Nothing on either side
 /// may be lost or changed.
 #[test]
