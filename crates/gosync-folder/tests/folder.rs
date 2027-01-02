@@ -1187,6 +1187,8 @@ fn what_is_here_and_what_is_not() {
     let mode = w.attr("a").unwrap().mode;
     w.tree.change(ino, None, &rights(mode)).unwrap();
     assert_eq!(times("a"), old);
+    // Linux moves this clock forward only every few milliseconds.
+    std::thread::sleep(Duration::from_millis(20));
     w.tree.change(ino, None, &rights(mode ^ 0o100)).unwrap();
     assert_ne!(times("a"), old);
 }
