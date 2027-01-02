@@ -199,15 +199,22 @@ In the terminal:
     gosync delete --remote Old   # delete it here and on Drive
     gosync on-demand off         # downloads everything that is missing
 
-**FreeBSD** has to allow it once. As root:
+**FreeBSD** has to allow it once. You need no other package. As root:
 
-    sysrc kld_list+=fusefs
-    kldload -n fusefs
     echo vfs.usermount=1 >> /etc/sysctl.conf
     sysctl vfs.usermount=1
 
-The last two lines let every user of this computer mount file systems, not only
-GoSync. **Linux** needs the package `fuse3`, which comes with GoSync's packages.
+This lets every user of this computer mount file systems, not only GoSync. It also
+needs the kernel module `fusefs`, which is part of FreeBSD. The service `gosyncd`
+loads it. If you do not use the service:
+
+    sysrc kld_list+=fusefs
+    kldload -n fusefs
+
+On FreeBSD 15.1, file managers cannot watch such a folder: press F5 to see what is
+new. FreeBSD 15.2 does not have this limit.
+
+**Linux** needs the package `fuse3`, which comes with GoSync's packages.
 
 Good to know:
 

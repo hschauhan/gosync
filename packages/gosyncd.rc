@@ -18,6 +18,17 @@ pidfile=/var/run/gosyncd.pid
 procname=/usr/local/bin/gosyncd
 command=/usr/sbin/daemon
 command_args="-c -f -S -T $name -p $pidfile $procname"
+start_precmd=gosyncd_prestart
+
+# Files on demand need the module fusefs, which is part of FreeBSD. Everything
+# else works without it, for example in a jail where it cannot be loaded. That is
+# why it is not in required_modules: then gosyncd would not start at all.
+gosyncd_prestart()
+{
+	kldstat -q -m fusefs || kldload -n fusefs >/dev/null 2>&1 ||
+	    warn "fusefs cannot be loaded: no files on demand"
+	return 0
+}
 
 load_rc_config $name
 : ${gosyncd_enable:=NO}

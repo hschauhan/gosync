@@ -159,6 +159,21 @@ freebsd() {
         how=" with"
         [ $name != gosync ] || window_on_freebsd
         [ $name != gosync ] || how=", in the window or with"
+        demand="Files on demand are off until you switch them on. They need no \
+other package,
+only two things:
+
+- The kernel module fusefs. It is part of FreeBSD, and the service gosyncd loads
+  it. Without the service:
+
+    sysrc kld_list+=fusefs
+    kldload -n fusefs
+
+- Users have to be allowed to mount file systems. This is not changed for you,
+  because it is then allowed to every user of this computer, not only to GoSync:
+
+    echo vfs.usermount=1 >> /etc/sysctl.conf
+    sysctl vfs.usermount=1"
         cat <<END
 messages: [{
   type: install
@@ -169,6 +184,8 @@ To let GoSync start with this computer, for every user who sets it up:
     service gosyncd start
 
 Each user then signs in$how: gosync login
+
+$demand
 EOS
 }, {
   type: upgrade
@@ -182,6 +199,8 @@ it up:
 
     sysrc gosyncd_enable=YES
     service gosyncd start
+
+$demand
 EOS
 }]
 END
