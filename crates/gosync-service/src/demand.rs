@@ -11,7 +11,7 @@
 
 use crate::drives::Drive;
 use crate::worker::{Row, View, Wake};
-use gosync_core::local::{Mark, OWN_DIR};
+use gosync_core::local::{Arrivals, Mark, OWN_DIR};
 use gosync_core::{Action, Engine, Remote, RemoteError};
 use gosync_folder::opened::Opened;
 use gosync_folder::{serve, Source, Tree};
@@ -37,6 +37,9 @@ struct Content {
     /// then too.
     over: Arc<AtomicBool>,
     seen: Seen,
+    /// The hidden folder.
+    root: PathBuf,
+    arrivals: Arc<Arrivals>,
 }
 
 /// Where it is told which files arrive. The view knows the tree, so the tree
@@ -111,6 +114,7 @@ impl Source for Content {
     }
 
     fn begins(&self, path: &Path, mark: &Mark) -> Arc<AtomicU64> {
+        self.arrivals.begins(&self.root.join(path));
         let moved = Arc::new(AtomicU64::new(0));
         let row = Row::new(&arrival(path, mark), mark.size, moved.clone());
         self.seen.change(|v| v.arriving.push(row));
@@ -118,6 +122,7 @@ impl Source for Content {
     }
 
     fn ends(&self, path: &Path, mark: &Mark, here: bool) {
+        self.arrivals.ends(&self.root.join(path), mark, here);
         let what = arrival(path, mark);
         self.seen.change(|v| {
             v.arriving.retain(|r| r.what != what);
@@ -605,6 +610,8 @@ impl Demand {
                 idle: Mutex::default(),
                 over: over.clone(),
                 seen: self.seen.clone(),
+                root: hidden(folder),
+                arrivals: engine.arrivals.clone(),
             };
             match Tree::new(&hidden(folder), Box::new(content)) {
                 // Downloads of the last one need a moment to end.

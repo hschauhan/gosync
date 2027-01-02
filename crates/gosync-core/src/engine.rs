@@ -316,6 +316,8 @@ pub struct Engine<R: Remote> {
     root_id: String,
     /// What `peek` said right before the last comparison.
     pub looked: u64,
+    /// Whoever replaces marks by their files beside the passes notes it here.
+    pub arrivals: Arc<local::Arrivals>,
     /// What is gone from the folder but still on Drive, and when the last one
     /// was noticed.
     gone: (HashSet<String>, Instant),
@@ -797,6 +799,7 @@ impl<R: Remote> Engine<R> {
             root: folder.to_path_buf(),
             root_id: String::new(),
             looked: 0,
+            arrivals: Arc::default(),
             gone: (HashSet::new(), Instant::now()),
             cache: HashMap::new(),
             looking: Arc::default(),
@@ -1241,7 +1244,7 @@ impl<R: Remote> Engine<R> {
     /// Something that changes when the folder does, for a quick look between
     /// passes.
     pub fn peek(&self) -> (u64, bool) {
-        local::fingerprint(&self.root, self.calm())
+        local::fingerprint_but(&self.root, self.calm(), &self.arrivals)
     }
 
     /// `Options::calm` in nanoseconds.
@@ -1594,6 +1597,7 @@ impl<R: Remote> Engine<R> {
         self.store.finish_edits()?;
         let mut base = self.store.base()?;
         let mirror = self.store.remote()?;
+        self.arrivals.forget();
         self.looked = self.peek().0;
         self.looking.read();
         let local = self.scan(&base, calm)?;

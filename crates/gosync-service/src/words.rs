@@ -86,6 +86,11 @@ pub fn headline(v: &View) -> (String, String) {
     let last = v.synced_at.map_or("Not synced yet".into(), |t| {
         format!("Last synced {}", ago(t.elapsed().as_secs()))
     });
+    // Beside the pass, which has little to say meanwhile.
+    if let Some(f) = v.downloading() {
+        let far = transfer::how_far(&f, &Default::default());
+        return (transfer::downloading(&f), far);
+    }
     match v.phase {
         Phase::Syncing => match &v.progress {
             Some(s) => (transfer::title(s), s.rows[0].path.clone()),

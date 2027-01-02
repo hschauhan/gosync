@@ -4,7 +4,7 @@
 //! How fast it goes, and how long it will take.
 
 use crate::words::{count, size};
-use crate::worker::{Row, Step};
+use crate::worker::{Far, Row, Step};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -134,12 +134,34 @@ pub fn title(s: &Step) -> String {
     }
 }
 
+/// The part of the downloads that is done, from 0 to 1.
+pub fn part(f: &Far) -> f32 {
+    match f.of_bytes {
+        0 => f.files as f32 / f.of.max(1) as f32,
+        all => (f.bytes as f64 / all as f64).min(1.0) as f32,
+    }
+}
+
+/// The headline while they are on their way.
+pub fn downloading(f: &Far) -> String {
+    format!("Downloading {} of {}", (f.files + 1).min(f.of), f.of)
+}
+
+/// As `summary`.
+pub fn how_far(f: &Far, speed: &Speed) -> String {
+    amount(f.bytes, f.of_bytes, speed)
+}
+
 /// "12.3 GB of 120.7 GB, about 6 hours left"
 pub fn summary(s: &Step, speed: &Speed) -> String {
     let (done, all) = bytes(s);
     if all == 0 {
         return s.rows[0].words.into();
     }
+    amount(done, all, speed)
+}
+
+fn amount(done: u64, all: u64, speed: &Speed) -> String {
     let left = speed
         .get()
         .and_then(|r| time_left(all.saturating_sub(done), r));

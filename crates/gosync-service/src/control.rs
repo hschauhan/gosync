@@ -13,7 +13,7 @@ use crate::place;
 use crate::settings::{Env, Settings, MONTHS, MOST_LANES};
 use crate::to_send::ToSend;
 use crate::transfer::{
-    limit_words, overall, parse_limit, percent, summary, Speed,
+    self, limit_words, overall, parse_limit, percent, summary, Speed,
 };
 use crate::tree::{pick, Chosen, Mark};
 use crate::words::{ago, headline, months};
@@ -821,11 +821,15 @@ impl Control {
             Phase::SignedOut => detail = format!("{detail}. {LOGIN}"),
             _ => {}
         }
-        if let Some(s) = &v.progress {
+        let coming = v.downloading();
+        if let Some(f) = &coming {
+            detail = transfer::how_far(f, &speed)
+        } else if let Some(s) = &v.progress {
             detail = summary(s, &speed)
         }
+        let moves = coming.is_some() || v.progress.is_some();
         Status {
-            state: match v.phase {
+            state: match v.shown_phase() {
                 Phase::Idle => "idle",
                 Phase::Syncing => "syncing",
                 Phase::Paused => "stopped",
@@ -842,12 +846,12 @@ impl Control {
                     v.phase,
                     Phase::Setup | Phase::SignedOut | Phase::Stuck
                 ),
-            percent: v.progress.as_ref().map(|s| percent(overall(s))),
-            bytes_per_second: v
-                .progress
+            percent: coming
                 .as_ref()
-                .and(speed.get())
-                .map(|s| s as u64),
+                .map(transfer::part)
+                .or(v.progress.as_ref().map(overall))
+                .map(percent),
+            bytes_per_second: speed.get().filter(|_| moves).map(|s| s as u64),
             active: v
                 .progress
                 .iter()

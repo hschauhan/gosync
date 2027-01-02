@@ -348,16 +348,98 @@ fn is_fresh(mtime: i64, now: i64, calm: i64) -> bool {
     calm > 0 && (now - calm..=now).contains(&mtime)
 }
 
+/// Size, time, and when anything about it was last changed.
+type Stamp = (u64, i64, i64);
+
+fn stamp(m: &Metadata) -> Stamp {
+    (m.len(), mtime_ns(m), touched_ns(m))
+}
+
+/// Files whose content has just come from Drive, in the place of their marks.
+/// For the fingerprint they still are the marks, so that they are no news.
+#[derive(Default)]
+pub struct Arrivals {
+    /// Marks whose files are on their way.
+    marks: Mutex<HashMap<PathBuf, Stamp>>,
+    /// By the number of the file: what it is now, and what its mark was.
+    here: Mutex<HashMap<u64, (Stamp, Stamp)>>,
+}
+
+impl Arrivals {
+    /// UFS writes out a rename some seconds later, and notes that time.
+    const LATE: i64 = 60_000_000_000;
+
+    /// The file of the mark at this path is on its way.
+    pub fn begins(&self, path: &Path) {
+        if let Ok(m) = fs::symlink_metadata(path) {
+            let mut marks = self.marks.lock().unwrap();
+            marks.insert(path.into(), stamp(&m));
+        }
+    }
+
+    /// The end of that. Whatever somebody has changed since then is news.
+    pub fn ends(&self, path: &Path, mark: &Mark, here: bool) {
+        let was = self.marks.lock().unwrap().remove(path);
+        let (Some(was), true) = (was, here) else {
+            return;
+        };
+        let Ok(m) = fs::symlink_metadata(path) else {
+            return;
+        };
+        let time = mark.modified_ms.saturating_mul(1_000_000);
+        if m.is_file() && m.len() == mark.size && mtime_ns(&m) == time {
+            let now = (stamp(&m), was);
+            self.here.lock().unwrap().insert(number_of(&m), now);
+        }
+    }
+
+    /// Before everything is compared anyway.
+    pub fn forget(&self) {
+        self.here.lock().unwrap().clear()
+    }
+
+    /// What the mark was, if this is such a file, and untouched.
+    fn mark_of(&self, m: &Metadata) -> Option<Stamp> {
+        let here = self.here.lock().unwrap();
+        let (then, mark) = here.get(&number_of(m))?;
+        let now = stamp(m);
+        let late = now.2.saturating_sub(then.2);
+        let same = (now.0, now.1) == (then.0, then.1);
+        (same && (0..=Self::LATE).contains(&late)).then_some(*mark)
+    }
+}
+
+/// The number that the file has on its disk.
+fn number_of(m: &Metadata) -> u64 {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::ino(m);
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        0
+    }
+}
+
 /// Changes whenever a file is added, edited, renamed or deleted. Much cheaper
 /// than a scan. A file that is still being written only counts once it rests;
 /// the second answer is whether there is one.
 pub fn fingerprint(root: &Path, calm: i64) -> (u64, bool) {
+    fingerprint_but(root, calm, &Arrivals::default())
+}
+
+/// The same, but what has just come from Drive changes nothing.
+pub fn fingerprint_but(
+    root: &Path,
+    calm: i64,
+    arrivals: &Arrivals,
+) -> (u64, bool) {
     /// One folder, and everything below it.
     fn walk(
         dir: &Path,
         top: bool,
         own: Option<u64>,
         calm: i64,
+        arrivals: &Arrivals,
         writing: &mut bool,
         h: &mut impl std::hash::Hasher,
     ) {
@@ -369,7 +451,11 @@ pub fn fingerprint(root: &Path, calm: i64) -> (u64, bool) {
                 continue;
             }
             let Ok(m) = e.metadata() else { continue }; // does not follow links
-            if m.is_file() && is_fresh(mtime_ns(&m), now_ns(), calm) {
+            let mark = arrivals.mark_of(&m).filter(|_| m.is_file());
+            if mark.is_none()
+                && m.is_file()
+                && is_fresh(mtime_ns(&m), now_ns(), calm)
+            {
                 *writing = true;
                 continue;
             }
@@ -378,17 +464,18 @@ pub fn fingerprint(root: &Path, calm: i64) -> (u64, bool) {
                 let same = own == Some(disk(&e.path(), &m));
                 same.hash(h);
                 if same {
-                    walk(&e.path(), false, own, calm, writing, h)
+                    walk(&e.path(), false, own, calm, arrivals, writing, h)
                 }
             } else {
-                (m.len(), mtime_ns(&m), touched_ns(&m)).hash(h)
+                mark.unwrap_or_else(|| stamp(&m)).hash(h)
             }
             0u8.hash(h);
         }
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut writing = false;
-    walk(root, true, own_disk(root).ok(), calm, &mut writing, &mut h);
+    let own = own_disk(root).ok();
+    walk(root, true, own, calm, arrivals, &mut writing, &mut h);
     (std::hash::Hasher::finish(&h), writing)
 }
 

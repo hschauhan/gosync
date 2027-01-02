@@ -18,7 +18,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed,
+};
 use std::sync::mpsc::channel;
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
@@ -172,8 +174,65 @@ fn known(w: &Handle, paths: &[String]) -> Result<Found, String> {
     Ok(found)
 }
 
+/// Downloads that the view shows until this is dropped, whatever happens.
+struct Coming<'a> {
+    w: &'a Handle,
+    id: u64,
+    keep: Vec<String>,
+}
+
+impl Coming<'_> {
+    /// `keep`: what stays here from now on. It is noted before the first byte,
+    /// so that the sync gets the rest if this does not come to its end.
+    fn new(w: &Handle, far: Far, keep: Option<Vec<String>>) -> Coming<'_> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Relaxed);
+        {
+            let mut v = w.view();
+            v.fetching.push((id, far));
+            v.coming.extend(keep.iter().flatten().cloned())
+        }
+        if let Some(keep) = &keep {
+            w.send(Cmd::Keep(keep.clone(), true))
+        }
+        w.wake();
+        Coming {
+            w,
+            id,
+            keep: keep.unwrap_or_default(),
+        }
+    }
+
+    fn is_at(&self, far: Far) {
+        let mut v = self.w.view();
+        if let Some(f) = v.fetching.iter_mut().find(|f| f.0 == self.id) {
+            f.1 = far
+        }
+        drop(v);
+        self.w.wake()
+    }
+}
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        {
+            let mut v = self.w.view();
+            v.fetching.retain(|f| f.0 != self.id);
+            v.coming.retain(|id| !self.keep.contains(id))
+        }
+        // One pass for all of it. From now on it also looks after what is kept.
+        self.w.send(Cmd::Keep(vec![], true));
+        self.w.wake()
+    }
+}
+
 /// Gets everything in these places that is only on Drive.
-fn fetch(w: &Handle, found: &Found, tell: Tell) -> Result<Outcome, String> {
+fn fetch(
+    w: &Handle,
+    found: &Found,
+    keep: Option<Vec<String>>,
+    tell: Tell,
+) -> Result<Outcome, String> {
     let mut all = BTreeMap::new();
     for k in found.files.iter().flatten().filter(|k| k.mark.is_some()) {
         if let Some(m) = found.tree.away(Path::new(&k.path)) {
@@ -191,10 +250,37 @@ fn fetch(w: &Handle, found: &Found, tell: Tell) -> Result<Outcome, String> {
     }
     let all: Vec<_> = all.into_iter().map(|(p, n)| (p, n, ())).collect();
     let lanes = w.view().pace.lanes.get();
-    let skipped = each(&all, lanes, tell, |path, _, count| {
+    let (kept, held) = (keep.is_some(), w.paused());
+    let far = Far {
+        of: all.len(),
+        of_bytes: need,
+        ..Default::default()
+    };
+    let coming = Coming::new(w, far, keep);
+    let stopped = || !held && w.paused();
+    let tell = |now: Value| {
+        if let Ok(f) = serde_json::from_value(now["far"].clone()) {
+            coming.is_at(f)
+        }
+        // "Stop syncing" is for this too, unless it was asked for after that.
+        if stopped() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        tell(now)
+    };
+    let skipped = each(&all, lanes, &tell, |path, _, count| {
         let news = |have, _| count(have);
         let done = found.tree.fetch(Path::new(path), &news);
         done.map_err(|e| reason(&e))
+    });
+    let skipped = skipped.map_err(|e| match (stopped(), kept) {
+        (true, true) => "Syncing was stopped. The rest is downloaded when you \
+            start it again."
+            .into(),
+        (true, false) => {
+            "Syncing was stopped, so not everything was downloaded.".into()
+        }
+        _ => e,
     })?;
     let missing: u64 = all
         .iter()
@@ -447,12 +533,9 @@ pub fn run(
     let found = known(w, &paths)?;
     let ids = || found.files.iter().map(|f| f[0].id.clone()).collect();
     let done = match how {
-        "fetch" => fetch(w, &found, tell)?,
+        "fetch" => fetch(w, &found, None, tell)?,
         "keep" => {
-            let mut done = fetch(w, &found, tell)?;
-            // Afterwards, or the sync would get the same files too. What did
-            // not come now, it gets later.
-            w.send(Cmd::Keep(ids(), true));
+            let mut done = fetch(w, &found, Some(ids()), tell)?;
             done.text += " From now on it stays here.";
             done
         }

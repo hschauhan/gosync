@@ -151,6 +151,7 @@ impl Teller {
                 "kept_paths": v.kept_paths,
                 "handling": v.handling,
                 "handled": v.handled,
+                "fetching": v.all_fetching(),
                 "every_min": v.every_min,
                 "lanes": v.pace.lanes.get(),
                 "down": v.pace.limits.down.get(),
@@ -288,6 +289,9 @@ fn apply(h: &Handle, m: &mut Map<String, Value>) {
         "place" v.place,
         "files" v.files,
         "held" v.held,
+    }
+    if let Some(f) = get::<Option<crate::worker::Far>>(m, "fetching") {
+        v.fetching = f.map(|f| (0, f)).into_iter().collect()
     }
     if let Some(p) = get::<Picks>(m, "picks") {
         v.picks = p

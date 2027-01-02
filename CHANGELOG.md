@@ -10,7 +10,13 @@ Nothing yet.
 
 ### What's fixed
 
-Nothing yet.
+- **The headline says "Downloading 12 of 340"** while a folder that you have marked
+  as "Always available offline" is downloaded (#126). It jumped between "Looking
+  for changes" and "Everything is up to date", and GoSync compared the whole
+  folder again for the files that it had just downloaded itself.
+- **"Always available offline" counts at once** (#126), and no longer only when
+  everything has arrived. After a restart in between, the rest is downloaded.
+- "Stop syncing" stops these downloads too (#126).
 
 ## 1.0.0-alpha.5 (2027-01-02)
 

@@ -610,15 +610,21 @@ impl Gui {
         let c = Color32::from_rgb;
         let (phase, waiting, progress, (head, mut sub), step) = {
             let v = self.w().view();
+            let coming = v.downloading();
             (
-                v.phase,
+                v.shown_phase(),
                 !v.held.is_empty(),
-                v.progress.as_ref().map(overall),
+                coming
+                    .as_ref()
+                    .map(transfer::part)
+                    .or(v.progress.as_ref().map(overall)),
                 headline(&v),
-                v.progress.clone(),
+                (coming, v.progress.clone()),
             )
         };
-        if let Some(s) = &step {
+        if let Some(f) = &step.0 {
+            sub = transfer::how_far(f, &self.speed)
+        } else if let Some(s) = &step.1 {
             sub = summary(s, &self.speed)
         }
         let (from, to) = match phase {
@@ -1574,13 +1580,14 @@ impl Gui {
         } else {
             let v = self.w().view();
             let (head, sub) = headline(&v);
-            let text = if v.phase == Phase::Syncing {
+            let phase = v.shown_phase();
+            let text = if phase == Phase::Syncing {
                 head
             } else {
                 format!("{head}\n{sub}")
             };
             Look {
-                phase: v.phase,
+                phase,
                 attention: !v.held.is_empty() || !v.issues.is_empty(),
                 text,
             }

@@ -426,6 +426,11 @@ pub struct View {
     pub kept_paths: HashSet<String>,
     /// What `Cmd::Files` is doing, and how far it is.
     pub handling: Option<(String, Far)>,
+    /// Downloads that somebody has asked for, beside the pass.
+    pub fetching: Vec<(u64, Far)>,
+    /// What is kept from now on, while its files are downloaded beside the
+    /// pass. The pass would get the same ones.
+    pub coming: HashSet<String>,
     /// What came out of the last one, and how many there were.
     pub handled: Option<(usize, Outcome)>,
     pub every_min: u64,
@@ -501,6 +506,33 @@ impl std::ops::Deref for Worker {
 }
 
 impl View {
+    /// How far the downloads are that somebody has asked for, all together.
+    pub fn all_fetching(&self) -> Option<Far> {
+        let mut all = self.fetching.iter().map(|f| &f.1);
+        let first = all.next()?.clone();
+        Some(all.fold(first, |a, b| Far {
+            files: a.files + b.files,
+            of: a.of + b.of,
+            bytes: a.bytes + b.bytes,
+            of_bytes: a.of_bytes + b.of_bytes,
+        }))
+    }
+
+    /// The same, unless there is something more important to say.
+    pub fn downloading(&self) -> Option<Far> {
+        let calm = matches!(self.phase, Phase::Idle | Phase::Syncing);
+        self.all_fetching()
+            .filter(|f| calm && self.held.is_empty() && f.of > 0)
+    }
+
+    /// As it is shown: those downloads are a sync too.
+    pub fn shown_phase(&self) -> Phase {
+        match self.downloading() {
+            Some(_) => Phase::Syncing,
+            None => self.phase,
+        }
+    }
+
     /// With the parts of the files that are arriving.
     pub fn usage_now(&self) -> crate::usage::Usage {
         let mut u = self.usage;
@@ -1191,7 +1223,14 @@ impl Loop {
                     Cmd::OnDemand(_) => {}
                     // `Handle::send` has noted it.
                     Cmd::Keep(..) => {
-                        let keep = self.view.lock().unwrap().keep.clone();
+                        let keep = {
+                            let v = self.view.lock().unwrap();
+                            // At the end of that there is another one of these.
+                            if !v.coming.is_empty() {
+                                due = planned
+                            }
+                            v.keep.difference(&v.coming).cloned().collect()
+                        };
                         engine.options.keep = keep;
                         let at = engine.kept_paths().unwrap_or_default();
                         self.set(|v| {
@@ -2018,6 +2057,101 @@ mod tests {
         until(&w, "the upload", on_its_way);
         w.pause(true);
         until(&w, "it was broken off", |_| drive.d().broken > 0);
+    }
+
+    /// #126: the headline jumped, each file started a pass, and what was asked
+    /// for was only noted at the end.
+    #[test]
+    fn a_folder_that_is_kept_comes_steadily() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let drive = crate::demo::quick();
+        let w = Worker::demo(drive.clone(), home, Arc::new(|| {}));
+        let idle = |v: &View| v.phase == Phase::Idle && v.synced_at.is_some();
+        until(&w, "the first sync", idle);
+        w.send(Cmd::OnDemand(true));
+        until(&w, "it is on", |v| v.on_demand && idle(v) && v.shown);
+        let names: Vec<_> = (0..8).map(|n| format!("{n}.txt")).collect();
+        let ids: Vec<String> = ["Trip", "Later"]
+            .iter()
+            .map(|dir| {
+                let id = drive.d().mkdir("root", dir);
+                for name in &names {
+                    drive.d().add(&id, name, name);
+                }
+                id
+            })
+            .collect();
+        w.send(Cmd::Sync);
+        let folder = w.view().folder.clone();
+        let hidden = crate::demand::hidden(&folder);
+        let here = |dir: &str| {
+            let there = |n: &&String| hidden.join(dir).join(n).exists();
+            names.iter().filter(there).count()
+        };
+        until(&w, "the marks", |_| {
+            hidden.join("Later/7.txt").symlink_metadata().is_ok()
+                && hidden.join("Trip/7.txt").symlink_metadata().is_ok()
+        });
+        // Longer than it takes to notice a change.
+        let rest = || {
+            std::thread::sleep(CALM * 4);
+            until(&w, "a rest", idle)
+        };
+        rest();
+        w.send(Cmd::Pace {
+            lanes: 1,
+            down: 0,
+            up: 0,
+        });
+        drive.d().delay = Duration::from_millis(300);
+        let before = w.view().synced_at;
+        let keep = |dir: &str| {
+            let paths = serde_json::json!({ "paths": [folder.join(dir)] });
+            crate::files::run(&w, "keep", &paths, &|_| Ok(()))
+        };
+        let noted = |id: &String| {
+            let mut s = Settings::default();
+            w.view().keep(&mut s);
+            s.always_here.contains(id)
+        };
+        std::thread::scope(|t| {
+            let job = t.spawn(|| keep("Trip"));
+            until(&w, "the first file", |_| here("Trip") > 0);
+            assert!(noted(&ids[0]), "a restart would forget it");
+            while here("Trip") < names.len() {
+                let (head, _) = crate::words::headline(&w.view());
+                // Read before that, so the last one may be here by now.
+                if here("Trip") < names.len() {
+                    assert!(head.starts_with("Downloading "), "{head}");
+                    assert!(w.view().shown_phase() == Phase::Syncing);
+                    assert!(w.view().synced_at == before, "a pass for nothing")
+                }
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            job.join().unwrap().unwrap();
+        });
+        assert!(w.view().fetching.is_empty() && w.view().coming.is_empty());
+        until(&w, "one pass at the end", |v| v.synced_at != before);
+        rest();
+        // What somebody writes meanwhile does not wait for the end, and what
+        // is stopped goes on later.
+        std::thread::scope(|t| {
+            let job = t.spawn(|| keep("Later"));
+            until(&w, "the first file", |_| here("Later") > 0);
+            std::fs::write(hidden.join("mine.txt"), "mine").unwrap();
+            until(&w, "the upload", |_| {
+                drive.d().tree().contains_key("mine.txt")
+            });
+            assert!(here("Later") < names.len(), "it has waited");
+            w.pause(true);
+            let end = job.join().unwrap().unwrap_err();
+            assert!(end.contains("start it again"), "{end}");
+        });
+        assert!(here("Later") < names.len() && noted(&ids[1]));
+        drive.d().delay = Duration::ZERO;
+        w.pause(false);
+        until(&w, "the rest", |_| here("Later") == names.len());
     }
 
     /// The files cannot be shown, so nothing may be synced: what is missing in
