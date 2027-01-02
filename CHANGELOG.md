@@ -22,6 +22,8 @@ Two things about each release: what's new, and what's fixed.
 - **Dolphin of KDE 5** shows the clouds and has the menu too (#118), for example
   on Zorin OS 18 and Ubuntu 24.04.
 - **The icon in the tray is larger** (#112), with bolder arrows.
+- **FreeBSD: the package says what files on demand need** (#122), and the service
+  `gosyncd` loads the kernel module for them by itself.
 
 ## 1.0.0-alpha.4 (2026-12-31)
 
